@@ -1,20 +1,22 @@
-"""Supplied-document input binding owned by the autoformalize workflow.
-
-Autoformalize consumes the existing `unity source add` tree and UNITY.md scope.
-It never materializes an English solution or treats supplied text as reviewed.
+"""Record the supplied documents and scope for Autoformalize. Check that the inputs stay the same
+when a run continues.
 """
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
-import re
 import time
 import uuid
 
 from . import artifacts
+from .core import input as _input_core
+from .core.input import (_digest, _source_files)
+
+_hooks = sys.modules[__name__]
 
 
 def autoformalize_paths(paths):
@@ -35,46 +37,9 @@ def store_bytes(
 
     This workflow owns binary ingestion; the shared text-artifact API is unchanged.
     """
-    if not isinstance(payload, bytes):
-        raise TypeError("artifact payload must be bytes")
-    kind = re.sub(r"\s+", "_", kind.strip().casefold())
-    if not kind:
-        raise ValueError("artifact kind must be non-empty")
-    digest = hashlib.sha256(payload).hexdigest()
-    artifact_id = "artifact-" + uuid.uuid4().hex[:12]
-    record = {
-        "artifact_id": artifact_id, "sha256": digest, "kind": kind,
-        "producer": producer.strip(), "source": source.strip(),
-        "bytes": len(payload), "lines": len(payload.decode("utf-8", errors="replace").splitlines()),
-        "created_at": time.time(), "metadata": metadata or {},
-    }
-    encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    with artifacts._store_lock(artifacts_dir):
-        blob = artifacts._blob_path(artifacts_dir, digest)
-        if not blob.exists():
-            artifacts._atomic_write(blob, payload)
-        artifacts._atomic_write(artifacts._record_path(artifacts_dir, artifact_id), encoded)
-    return record
-
-
-def _source_files(paths) -> list[Path]:
-    root = paths.unity / "source"
-    if not root.is_dir() or root.is_symlink():
-        raise ValueError("Add source documents first with `unity source add <file-or-folder>`")
-    files = []
-    for path in sorted(root.rglob("*")):
-        # Do not snapshot arbitrary external files through source symlinks.
-        if path.is_symlink():
-            raise ValueError(f"source symlinks are not supported: {path.relative_to(root)}")
-        if path.is_file() and path.name != ".DS_Store":
-            files.append(path)
-    if not files or not any(path.stat().st_size for path in files):
-        raise ValueError("Add nonempty source documents with `unity source add <file-or-folder>`")
-    return files
-
-
-def _digest(files: dict[str, str]) -> str:
-    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return _input_core.store_bytes(
+        _hooks, artifacts_dir, payload, kind=kind, producer=producer, source=source, metadata=metadata,
+    )
 
 
 def source_digest(paths) -> str:
@@ -87,25 +52,7 @@ def source_digest(paths) -> str:
 
 def snapshot_sources(paths) -> dict:
     """Record a byte-preserving document bundle without changing the source tree."""
-    refs = []
-    files = {}
-    for path in _source_files(paths):
-        relative = path.relative_to(paths.unity / "source").as_posix()
-        record = store_bytes(
-            paths.artifacts, path.read_bytes(), kind="autoformalize_source",
-            producer="Unity", source=f".unity/source/{relative}",
-        )
-        files[relative] = record["sha256"]
-        refs.append({
-            "ref_id": f"source:{relative}", "kind": "supplied_file",
-            "path": f".unity/source/{relative}", "sha256": record["sha256"],
-            "artifact_id": record["artifact_id"], "bytes": record["bytes"],
-        })
-    sha256 = _digest(files)
-    if source_digest(paths) != sha256:
-        raise ValueError("source documents changed while taking the input snapshot; retry")
-    return {"kind": "supplied_sources", "candidate_id": f"source-{sha256}",
-            "sha256": sha256, "source_refs": refs}
+    return _input_core.snapshot_sources(_hooks, 'autoformalize', paths)
 
 
 def source_matches(paths, state: dict) -> bool:

@@ -1,4 +1,4 @@
-"""Parse `agents.yaml` into a validated roster of agents to spawn."""
+"""Read the agent list from agents.yaml and check its configuration."""
 
 import os
 import re

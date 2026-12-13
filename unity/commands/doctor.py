@@ -1,3 +1,5 @@
+"""Start a session with the primary agent to find and correct project problems."""
+
 import asyncclick as click
 
 from ..config import load_paths

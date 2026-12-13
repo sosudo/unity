@@ -1,4 +1,6 @@
-"""Per-agent git worktrees for formalization. Ported from unity_agent/pipeline.py."""
+"""Manage Git worktrees for agents. Check proposed commits before you merge them into the main
+branch.
+"""
 
 import logging
 import json

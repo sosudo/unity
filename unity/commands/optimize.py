@@ -1,4 +1,4 @@
-"""Metric-driven optimization with durable same-project continuation."""
+"""Start or continue an Optimize run for the selected metric in the same project."""
 import math
 import os
 import asyncclick as click

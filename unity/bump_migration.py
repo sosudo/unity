@@ -1,8 +1,5 @@
-"""Migration checks around the copied Formalize orchestration.
-
-A declaration repair receipt records checked compiler progress. It is not a
-kernel certificate. Acceptance always builds and compares the complete original
-declaration universe, followed by the inherited independent semantic review.
+"""Check migration work against the original declarations. A repair record shows compiler progress
+only.
 """
 from __future__ import annotations
 

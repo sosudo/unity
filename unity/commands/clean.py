@@ -1,3 +1,5 @@
+"""Remove empty or invalid entries from the shared Unity library."""
+
 import re
 import shutil
 import asyncclick as click

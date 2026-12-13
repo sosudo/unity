@@ -1,8 +1,9 @@
-"""``unity solve``: solve a problem in English, then formalize that solution."""
+"""Find an informal solution and review it before you verify it in Lean."""
 
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 
@@ -38,83 +39,22 @@ from ..solve_formal_runtime import (
     recover_interrupted_formal_merges, run_formalizing_runtime,
     write_formalization_plan, _merge_lock, refresh_replanned_worktrees,
 )
+from ..core import command as _command_core
+from ..core.command import (
+    _attempt_limit, _retrospective_enabled, _save_retrospective_result, _validate_retrospective_result,
+)
+
+_hooks = sys.modules[__name__]
 
 PIPELINE = "solve"
 
 
 def _formal_round_attempted(state: dict, previous_round: str | None) -> bool:
     """An empty scheduler pass is a blocker, not a spent proof attempt."""
-    summary = state.get("formalization", {}).get("last_round") or {}
-    if not summary.get("round_id") or summary["round_id"] == previous_round:
-        return False
-    if summary.get("outcome") == "blocked":
-        pending = ", ".join(row["task_id"] for row in summary.get("pending_tasks", [])) or "unknown"
-        reasons = "; ".join(summary.get("blocked_launches", {}).values())
-        raise click.ClickException(
-            f"solve formalization blocked: no worker, review, repair or integration was dispatched; "
-            f"pending tasks: {pending}. "
-            + (reasons + ". " if reasons else "")
-            + "State and proof work were preserved. Inspect formalization.last_round in solve-state.json; "
-              "no proof attempt was charged and no unchanged critic snapshot was requested."
-        )
-    # Older recorded rounds lack activity metadata; retain their prior accounting.
-    return "activity" not in summary or any(summary["activity"].values())
-
-
-def _retrospective_enabled() -> bool:
-    return os.getenv("RETROSPECTIVE", "true").strip().lower() != "false"
-
-
-def _validate_retrospective_result(report_path: Path, run_id: str, library_root: Path) -> dict:
-    """Check the saved outcome, not a model's claim that it wrote useful lessons."""
-    report = json.loads(report_path.read_text())
-    if not isinstance(report, dict) or report.get("run_id") != run_id:
-        raise ValueError("retrospective report has a missing or stale run_id")
-    status = report.get("status")
-    if status == "no_changes":
-        reason = report.get("reason")
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValueError("no_changes requires a concrete reason")
-        return {"run_id": run_id, "status": status, "reason": reason.strip()}
-    if status != "written" or not isinstance(report.get("entries"), list) or not report["entries"]:
-        raise ValueError("retrospective must report written entries or no_changes with a reason")
-
-    root = library_root.resolve(strict=True)
-    entries = []
-    for entry in report["entries"]:
-        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
-            raise ValueError("each retrospective entry requires a library Markdown path")
-        path = Path(entry["path"]).expanduser()
-        path = (path if path.is_absolute() else root / path).resolve(strict=True)
-        if not path.is_relative_to(root) or path.suffix.lower() != ".md" or not path.is_file():
-            raise ValueError("retrospective entries must be Markdown files inside the library")
-        content = path.read_bytes()
-        if not content.decode("utf-8").strip():
-            raise ValueError("retrospective library entries must not be empty")
-        evidence = entry.get("evidence")
-        if (not isinstance(evidence, list) or not evidence
-                or any(not isinstance(item, str) or not item.strip() for item in evidence)):
-            raise ValueError("each retrospective entry requires nonempty evidence references")
-        entries.append({
-            "path": str(path),
-            "evidence": [item.strip() for item in evidence],
-            "sha256": hashlib.sha256(content).hexdigest(),
-        })
-    return {"run_id": run_id, "status": status, "entries": entries}
-
-
-def _save_retrospective_result(path: Path, result: dict) -> None:
-    """Replace the run report atomically, including when an agent left a symlink."""
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as file:
-            temporary = Path(file.name)
-            json.dump(result, file, indent=2)
-            file.write("\n")
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    return _command_core._formal_round_attempted(
+        'solve',
+        state, previous_round,
+    )
 
 
 async def _run_retrospective(roster, paths) -> dict:
@@ -175,19 +115,6 @@ def _review_quorum() -> int:
         return max(1, int(os.getenv("UNITY_SOLVE_REVIEW_QUORUM", "1")))
     except ValueError:
         return 1
-
-
-def _attempt_limit() -> int | float:
-    raw = os.getenv("MAX_ATTEMPTS", "").strip()
-    if not raw:
-        return float("inf")
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise click.ClickException("MAX_ATTEMPTS must be a positive integer or blank") from exc
-    if value < 1:
-        raise click.ClickException("MAX_ATTEMPTS must be a positive integer or blank")
-    return value
 
 
 def _brief_provider(paths, profile: str):
@@ -562,30 +489,7 @@ def _prepare_critic_snapshot(paths) -> bool:
 
 def _accept_current_critic(paths) -> bool:
     """An LLM verdict is not authority to accept stale or edited sources."""
-    if stop_requested(paths.project_root):
-        return False
-    with _merge_lock(paths.project_root):
-        state = solve_state.load_state(paths.forum)
-        formal = state["formalization"]
-        if (formal.get("status") != "approval_pending" or solve_state.pending_replan(state)
-                or solve_state.open_source_issues(state)):
-            return False
-        snapshot = formal.get("review_snapshot") or {}
-        if not solve_contract.snapshot_is_current(paths, state, snapshot):
-            # Recompute and require a new semantic review even when the new bytes
-            # still pass machine checks. Never stamp old evidence with a new SHA.
-            report = solve_contract.verify_final_project(paths, state)
-            if report["main_sha"] != formal["main_sha"]:
-                raise click.ClickException(
-                    "main changed during critic review; request_rechunk before acceptance"
-                )
-            solve_state.record_review_snapshot(paths.forum, report)
-            click.echo("critic approval became stale; the changed revision needs a new review")
-            return False
-        solve_state.complete_critic_review(
-            paths.forum, snapshot["snapshot_id"], formal["pending_verdict_id"],
-        )
-        return True
+    return _command_core._accept_current_critic(_hooks, solve_contract, solve_state, paths)
 
 
 async def _run_critic(roster, paths, *, critic, attempt: int = 1) -> None:

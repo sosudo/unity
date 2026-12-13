@@ -1,3 +1,5 @@
+"""Ask for confirmation before you remove Unity data and worktrees from the project."""
+
 import shutil
 import asyncclick as click
 

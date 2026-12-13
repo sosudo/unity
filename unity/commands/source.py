@@ -1,3 +1,5 @@
+"""Manage the files and directories that supply source material to the project."""
+
 import shutil
 from pathlib import Path
 

@@ -1,8 +1,4 @@
-"""Verifier-owned scoring of one exact Optimize source snapshot.
-
-Metric prose remains prose. Only an explicit Evaluator protocol executes a
-helper. An existing-roster assessment remains agent_judged, even if numeric.
-"""
+"""Measure one fixed source revision for Optimize. Identify scores from agent reviews separately."""
 from __future__ import annotations
 
 import asyncio

@@ -1,3 +1,5 @@
+"""Prepare the .unity directory for an existing Lean project."""
+
 import shutil
 import asyncclick as click
 import yaml

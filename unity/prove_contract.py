@@ -1,4 +1,6 @@
-"""Prove-only structural target contracts and kernel-checked candidate assignment."""
+"""Record the original type of each Prove target. Use the Lean kernel to check the type of each
+proposed proof.
+"""
 from __future__ import annotations
 
 import hashlib

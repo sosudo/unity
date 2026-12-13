@@ -1,17 +1,12 @@
-"""Optimize-owned build, preservation and snapshot-bound completion evidence.
-
-File identity and completion_report are read-only and never run Lean/Lake.
-Builds are explicit operations. Lexical headers and holes are conservative
-evidence, not an elaborated semantic equivalence checker: the primary still
-reviews the actual patch and the claimed metric improvement.
+"""Check Optimize builds and record the results for each source revision. The primary agent reviews
+the actual changes.
 """
+
 from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
 import hashlib
-import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +15,7 @@ import uuid
 
 from . import artifacts
 from .optimize_metrics import compare_measurements, digest, load_metric, validate_measurement_binding
+from .core import verification as _verification_core
 
 _RUNTIME = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
 _CONFIG = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
@@ -57,20 +53,8 @@ def _relative(root, name):
 
 
 def _files(root, build_dir=".lake/build"):
-    files = {}
-    names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", binary=True)
-    for raw in names.split(b"\x00"):
-        if not raw:
-            continue
-        name = raw.decode()
-        if any(part in _RUNTIME for part in Path(name).parts) or name.startswith(build_dir.rstrip("/") + "/"):
-            continue
-        path = _relative(root, name)
-        if path.is_symlink():
-            files[name] = "symlink:" + hashlib.sha256(os.readlink(path).encode()).hexdigest()
-        elif path.is_file():
-            files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return dict(sorted(files.items()))
+    """Hash the project inputs outside the build and runtime directories."""
+    return _verification_core.file_hashes(root, build_dir, git=_git, relative=_relative, runtime_dirs=_RUNTIME)
 
 
 def file_identity(root, scope=None, *, lake_args=()):
@@ -672,13 +656,8 @@ def completion_report(state, snapshot=None, verdict=None):
 
 
 def persist_report(paths, state, snapshot=None, verdict=None, *, accepted=None):
+    """Check the Optimize report status before the write."""
     report = completion_report(state, snapshot, verdict)
     if accepted is True and report["status"] != "accepted":
         raise ValueError("cannot persist an accepted report for incomplete Optimize")
-    root = Path(paths.project_root) if hasattr(paths, "project_root") else Path(paths)
-    directory = Path(getattr(paths, "artifacts", getattr(paths, "artifacts_dir", root / ".unity" / "artifacts")))
-    refs = {}
-    for key in ("project_changes", "workflow_changes"):
-        refs[key] = artifacts.store_text(directory, json.dumps(report[key], indent=2, sort_keys=True) + "\n", kind="optimize_" + key, producer="Unity")
-    refs["final_report"] = artifacts.store_text(directory, json.dumps(report, indent=2, sort_keys=True) + "\n", kind="optimize_final_report", producer="Unity")
-    return {"report": report, "artifacts": refs, "status": report["status"]}
+    return _verification_core.store_report(paths, report, "optimize")

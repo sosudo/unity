@@ -1,4 +1,4 @@
-"""Read-only restart closure checks for compiler-driven Optimize owned jobs."""
+"""Check the Optimize process records before a restart. Do not change the records."""
 from __future__ import annotations
 
 import hashlib

@@ -1,11 +1,4 @@
-"""Unity Forum Web UI.
-
-A view-only web interface for the unity forum and dependency DAG.
-Reads <forum-dir>/*.json and <root-dir>/dag.json directly. Served by `unity serve`.
-
-    python -m unity.forum.web --forum-dir ./forum --root-dir . --port 8080
-or programmatically via run(forum_dir, root_dir, port).
-"""
+"""Provide the web interface for Unity. Show project data and let the user control a run."""
 
 import argparse
 import asyncio

@@ -1,4 +1,4 @@
-"""Shared Lean declaration extraction and deterministic prove-DAG generation."""
+"""Read Lean declarations and build the dependency graph for Prove."""
 
 import json
 import os

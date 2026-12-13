@@ -1,3 +1,5 @@
+"""Ask for confirmation before you replace the shared Unity library with an empty library."""
+
 import shutil
 import asyncclick as click
 

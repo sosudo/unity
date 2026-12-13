@@ -1,8 +1,5 @@
-"""Frozen Optimize metric definitions and source-bound measurements.
-
-Metric Markdown is a specification. Only an explicit Evaluator section opts
-into helper execution; we never substitute line counts or a lexical tactic
-counter for proof length.
+"""Record the metric definition and its measurements for Optimize. Only an explicit Evaluator
+section can request a helper program.
 """
 from __future__ import annotations
 

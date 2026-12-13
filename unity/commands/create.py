@@ -1,3 +1,5 @@
+"""Create a Lean library from the description in UNITY.md."""
+
 import os
 import json
 import asyncclick as click

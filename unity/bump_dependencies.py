@@ -1,8 +1,5 @@
-"""Dependency resolution and recursive-project coordination for compiler Bump.
-
-These are controller operations, not worker tools.  A configuration transaction
-holds the same lock as authoritative builds across edits, resolution and checks.
-Nothing here installs toolchains, publishes repositories, or calls a model.
+"""Resolve Bump dependencies and coordinate changes to dependent projects. Use the build lock
+during configuration changes.
 """
 from __future__ import annotations
 

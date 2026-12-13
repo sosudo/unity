@@ -1,4 +1,4 @@
-"""Authoritative, file-backed coordination state for the prove runtime."""
+"""Store Prove declarations, strategies, candidates and events. Use a lock for each transaction."""
 
 from __future__ import annotations
 
@@ -6,12 +6,15 @@ import fcntl
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from .core import state as _state_core
+
+_hooks = sys.modules[__name__]
 
 
 SCHEMA_VERSION = 5
@@ -91,22 +94,9 @@ def _write_unlocked(forum_dir: Path, state: dict) -> None:
             pass
 
 
-@contextmanager
 def transaction(forum_dir: Path) -> Iterator[dict]:
     """Lock, load, mutate, and atomically persist the prove state."""
-    forum_dir = Path(forum_dir)
-    forum_dir.mkdir(parents=True, exist_ok=True)
-    with (forum_dir / "prove-state.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            state = _read_unlocked(forum_dir)
-            before = json.dumps(state, sort_keys=True)
-            yield state
-            if json.dumps(state, sort_keys=True) != before:
-                state["revision"] = int(state.get("revision", 0)) + 1
-                _write_unlocked(forum_dir, state)
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+    return _state_core.transaction(_hooks, 'prove', forum_dir)
 
 
 def _event(state: dict, kind: str, **fields) -> dict:

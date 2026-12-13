@@ -1,10 +1,4 @@
-"""`unity mcp` — call an MCP tool from the shell.
-
-Escape hatch for backends whose native MCP passthrough is broken (codex >=0.117 with
-custom Responses-API providers marks MCP servers unsupported: openai/codex#19871,
-#23186, #26977). The forum is called in-process (same file-locked functions, no
-subprocess); other servers get a one-shot stdio client.
-"""
+"""Call an MCP tool from the command line. Use JSON for the tool arguments."""
 
 import json
 import os
@@ -12,6 +6,8 @@ import re
 from pathlib import Path
 
 import asyncclick as click
+
+from ..core import command as _command_core
 
 
 def _solve_shared_paths(paths) -> tuple[Path, Path]:
@@ -21,60 +17,8 @@ def _solve_shared_paths(paths) -> tuple[Path, Path]:
 
 
 async def _call_solve_stdio(paths, server, spec, tool, kwargs):
-    """Keep solve's one-shot server diagnostics out of the tool result."""
-    import tempfile
-    import traceback
-    from fastmcp import Client
-    from fastmcp.client.transports import StdioTransport
-    from .. import artifacts
-
-    error = None
-    with tempfile.TemporaryFile(
-        mode="w+", encoding="utf-8", errors="replace",
-    ) as stderr:
-        transport = StdioTransport(
-            command=spec["command"],
-            args=spec.get("args", []),
-            env=spec.get("env"),
-            cwd=spec.get("cwd"),
-            keep_alive=False,
-            log_file=stderr,
-        )
-        try:
-            async with Client(transport) as client:
-                result = await client.call_tool(tool, kwargs)
-        except Exception as exc:
-            error = exc
-
-        stderr.seek(0)
-        diagnostics = stderr.read()
-
-    if error is not None:
-        diagnostics += "\n" + "".join(traceback.format_exception(error))
-
-    note = ""
-    if diagnostics:
-        try:
-            record = artifacts.store_text(
-                paths.artifacts,
-                diagnostics,
-                kind="mcp_diagnostics",
-                producer=os.getenv("UNITY_AGENT_NAME", ""),
-                source=f"{server}.{tool}",
-            )
-        except OSError as exc:
-            # Diagnostic persistence must not replace the actual tool outcome.
-            note = f"Server diagnostics could not be saved: {artifacts.preview_text(str(exc))}"
-        else:
-            note = f"Server diagnostics: {record['artifact_id']}"
-
-    if error is not None:
-        message = artifacts.preview_text(f"{type(error).__name__}: {error}")
-        raise click.ClickException(
-            f"{server}.{tool} failed: {message}\n{note}"
-        ) from error
-
-    return result, note
+    """Call the MCP server through standard input and output."""
+    return await _command_core.call_stdio(paths, server, spec, tool, kwargs)
 
 
 def _autoformalize_shared_paths(paths) -> tuple[Path, Path]:
@@ -116,60 +60,8 @@ def _bump_shared_paths(paths) -> tuple[Path, Path]:
 
 
 async def _call_autoformalize_stdio(paths, server, spec, tool, kwargs):
-    """Keep autoformalize's one-shot server diagnostics out of the tool result."""
-    import tempfile
-    import traceback
-    from fastmcp import Client
-    from fastmcp.client.transports import StdioTransport
-    from .. import artifacts
-
-    error = None
-    with tempfile.TemporaryFile(
-        mode="w+", encoding="utf-8", errors="replace",
-    ) as stderr:
-        transport = StdioTransport(
-            command=spec["command"],
-            args=spec.get("args", []),
-            env=spec.get("env"),
-            cwd=spec.get("cwd"),
-            keep_alive=False,
-            log_file=stderr,
-        )
-        try:
-            async with Client(transport) as client:
-                result = await client.call_tool(tool, kwargs)
-        except Exception as exc:
-            error = exc
-
-        stderr.seek(0)
-        diagnostics = stderr.read()
-
-    if error is not None:
-        diagnostics += "\n" + "".join(traceback.format_exception(error))
-
-    note = ""
-    if diagnostics:
-        try:
-            record = artifacts.store_text(
-                paths.artifacts,
-                diagnostics,
-                kind="mcp_diagnostics",
-                producer=os.getenv("UNITY_AGENT_NAME", ""),
-                source=f"{server}.{tool}",
-            )
-        except OSError as exc:
-            # Diagnostic persistence must not replace the actual tool outcome.
-            note = f"Server diagnostics could not be saved: {artifacts.preview_text(str(exc))}"
-        else:
-            note = f"Server diagnostics: {record['artifact_id']}"
-
-    if error is not None:
-        message = artifacts.preview_text(f"{type(error).__name__}: {error}")
-        raise click.ClickException(
-            f"{server}.{tool} failed: {message}\n{note}"
-        ) from error
-
-    return result, note
+    """Call the MCP server through standard input and output."""
+    return await _command_core.call_stdio(paths, server, spec, tool, kwargs)
 
 
 @click.command(name="mcp")

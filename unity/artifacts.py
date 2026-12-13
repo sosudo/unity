@@ -1,4 +1,4 @@
-"""Immutable, content-addressed artifacts for Unity run output."""
+"""Store Unity output as immutable files. Use a hash to identify the contents of each file."""
 
 from __future__ import annotations
 

@@ -1,9 +1,4 @@
-"""Persistent dependency-project dispatch for the ordinary Bump controller.
-
-The caller provides the same child workflow used for root projects. This module
-does not invent a second agent loop or call a model; it coordinates source
-identity, recursion, runtime scaffolding, and reviewed vendoring only.
-"""
+"""Use the Bump controller to migrate dependencies and record their source revisions."""
 from __future__ import annotations
 
 import asyncio

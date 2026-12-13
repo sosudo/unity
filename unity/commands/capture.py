@@ -1,4 +1,4 @@
-"""Run a command while externalizing large output to the shared artifact store."""
+"""Run a command and store large amounts of output in the project artifact directory."""
 
 from __future__ import annotations
 

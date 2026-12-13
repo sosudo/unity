@@ -1,7 +1,5 @@
-"""Interactive REPL sessions with the primary agent (used by `unity agent` / `unity doctor`).
-
-One long-lived session per invocation: claude_code via ClaudeSDKClient (multi-turn),
-codex via a single thread with repeated turns. Type 'exit' or 'quit' (or Ctrl-D) to leave.
+"""Start an interactive session with the primary agent. Keep the session open for subsequent
+requests.
 """
 
 import asyncio

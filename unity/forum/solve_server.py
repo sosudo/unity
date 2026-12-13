@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import stat
+import sys
 import tempfile
 import uuid
 from contextlib import contextmanager, nullcontext
@@ -31,6 +32,9 @@ from ..solve_review import (
 from .. import solve_representation, solve_files
 from ..solve_spec import normalize_outputs
 from . import server as discussion
+from ..core import server as _server_core
+
+_hooks = sys.modules[__name__]
 
 
 FORUM_DIR = Path("forum")
@@ -53,9 +57,7 @@ def configure(forum_dir: Path, project_root: Path, profile: str = "solving") -> 
 
 
 def _root() -> Path:
-    if PROJECT_ROOT is None:
-        raise ValueError("solve Forum requires a configured project root")
-    return PROJECT_ROOT
+    return _server_core._formal_root(_hooks, 'solve')
 
 
 def _artifacts_dir() -> Path:
@@ -63,13 +65,7 @@ def _artifacts_dir() -> Path:
 
 
 def _author(author: str) -> str:
-    value = str(author or "").strip()
-    if not value:
-        raise ValueError("author is required")
-    bound = os.getenv("UNITY_AGENT_NAME", "").strip()
-    if bound and value.casefold() != bound.casefold():
-        raise ValueError(f"this worker is bound to author '{bound}'")
-    return bound or value
+    return _server_core._author(author)
 
 
 def _thread_id(thread_id: str) -> str:
@@ -78,9 +74,7 @@ def _thread_id(thread_id: str) -> str:
 
 
 def _ensure_thread(thread_id: str) -> str:
-    tid = _thread_id(thread_id)
-    discussion.forum_create_thread(tid, f"Solve: {thread_id or 'Global'}")
-    return tid
+    return _server_core._ensure_thread(_hooks, 'Solve', thread_id)
 
 
 def _mirror(author: str, title: str, body: str, target: str = "") -> None:
@@ -89,58 +83,21 @@ def _mirror(author: str, title: str, body: str, target: str = "") -> None:
 
 
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    result = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False,
-    )
-    if check and result.returncode:
-        raise ValueError(
-            result.stderr.strip() or result.stdout.strip()
-            or f"git {' '.join(args)} failed with exit code {result.returncode}"
-        )
-    return result
+    return _server_core._git(cwd, *args, check=check)
 
 
-@contextmanager
 def _finalization_lock(author: str):
-    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", author)
-    path = FORUM_DIR / f"solve-finalize-{safe}.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    return _server_core._finalization_lock(_hooks, 'solve', author)
 
 
-@contextmanager
 def _merge_lock():
     """Serialize contract/source reopen with controller integration and final acceptance."""
-    path = _root() / ".unity" / "forum" / "merge.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    return _server_core._merge_lock(_hooks)
 
 
-@contextmanager
 def _try_merge_lock():
     """Never wait for main while holding a worker's finalization lock."""
-    path = _root() / ".unity" / "forum" / "merge.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    return _server_core._try_merge_lock(_hooks)
 
 
 def _submit_formal_commit(
@@ -157,99 +114,11 @@ def _submit_formal_commit(
     submission_context: dict | None = None,
 ) -> dict:
     from .. import solve_cache, solve_files
-
-    if submission_context is None:
-        preflight = solve_state.preflight_formal_submission(
-            FORUM_DIR, strategy_id, author, task_id, stage=stage, outputs=outputs,
-        )
-        if preflight["status"] == "ok":
-            submission_context = preflight["context"]
-        elif preflight["status"] != "conflict":
-            return preflight
-        # A committed retry has no worktree side effects. Let the state layer
-        # identify its exact existing candidate before enforcing mutable gates.
-    resolved = worktree.verify_candidate_commit(
-        _root(), author, commit_sha, allow_unchanged=True,
+    return _server_core._submit_formal_commit(
+        _hooks, solve_cache, solve_files, solve_contract, solve_state, strategy_id, author, task_id,
+        commit_sha, notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
+        obsolete_files=obsolete_files, submission_context=submission_context,
     )
-    base = _git(_root(), "merge-base", resolved, worktree.main_commit(_root())).stdout.strip()
-    diff = _git(
-        _root(), "diff", "--no-ext-diff", "--no-textconv",
-        "--binary", "--full-index", base, resolved,
-    ).stdout
-    diff_sha = hashlib.sha256(diff.encode()).hexdigest()
-    actual_paths = solve_files.immutable_git_paths(_root(), base, resolved)
-    representation_observation = None
-    if stage == "representation":
-        state = solve_state.load_state(FORUM_DIR)
-        task = state.get("formal_tasks", {}).get(task_id, {})
-        if task.get("representation", {}).get("status") == "adopted":
-            observed = solve_state._representation_submission_context(state, task_id)
-            accepted_main = observed["main_sha"]
-            if accepted_main and re.fullmatch(r"[0-9a-f]{40}", accepted_main):
-                # Compare all tracked files, not only outputs: an unchanged
-                # target file may import a helper that the candidate changed.
-                candidate_tree = _git(_root(), "rev-parse", "--verify", f"{resolved}^{{tree}}").stdout.strip()
-                accepted_tree = _git(_root(), "rev-parse", "--verify", f"{accepted_main}^{{tree}}").stdout.strip()
-                if candidate_tree == accepted_tree:
-                    representation_observation = observed
-    # Normal submissions do not fingerprint dependencies just for a cache lookup.
-    # Only a prior deterministic rejection justifies that read. Acquire main
-    # nonblockingly: sync uses merge -> author locks, and this caller owns author.
-    state = solve_state.load_state(FORUM_DIR)
-    retry = any(item.get("task_id") == task_id
-                and item.get("status") == "failed"
-                and item.get("failure_context", {}).get("cacheable")
-                and solve_state.candidate_is_current(state, item)
-                for item in state.get("formal_candidates", {}).values())
-    bindings = normalize_outputs(outputs) if outputs is not None else state.get("formal_tasks", {}).get(task_id, {}).get("outputs", [])
-    receipt, inventory = None, []
-    policy_sha = solve_contract.policy_hash()
-    for item in state.get("formal_candidates", {}).values():
-        checked = item.get("verification") or {}
-        if (checked.get("status") != "passed" or not checked.get("inventory_artifact")
-                or checked.get("policy_sha256") != policy_sha
-                or checked.get("source_identity", {}).get("main_sha")
-                != state.get("formalization", {}).get("main_sha")):
-            continue
-        names = solve_files.checked_inventory(_artifacts_dir(), checked)
-        if names and solve_files.inventory_blockers(bindings, names):
-            receipt, inventory = checked, names
-            break
-    with (_try_merge_lock() if retry or receipt else nullcontext(False)) as locked:
-        observation = None
-        inventory_observation = None
-        if locked:
-            state = solve_state.load_state(FORUM_DIR)
-            try:
-                if retry:
-                    observation = solve_contract.observe_failure_inputs(
-                        _root(), state["formalization"].get("contract") or {},
-                    )
-                if (receipt and receipt["source_identity"]["main_sha"] == state["formalization"].get("main_sha")
-                        and _git(_root(), "rev-parse", f"{resolved}^{{tree}}").stdout.strip()
-                        == _git(_root(), "rev-parse", f"{receipt['source_identity']['main_sha']}^{{tree}}").stdout.strip()
-                        and solve_contract.source_identity(_root()) == receipt["source_identity"]
-                        and solve_cache.compiled_receipt_current(_root(), receipt.get("compiled_receipt"))):
-                    inventory_observation = {
-                        "state_context": solve_state.failure_state_context(state),
-                        "project_declarations": inventory,
-                    }
-            except (OSError, ValueError):
-                pass  # An unavailable cache observation never establishes rejection.
-        result = solve_state.submit_formal_candidate(
-            FORUM_DIR, strategy_id, author, task_id, resolved, base, diff_sha,
-            notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
-            representation_observation=representation_observation,
-            failure_observation=observation,
-            inventory_observation=inventory_observation,
-            submission_context=submission_context,
-            obsolete_files=obsolete_files, **actual_paths,
-        )
-    if result["status"] == "submitted" and not result.get("idempotent"):
-        candidate = result["candidate"]
-        _mirror(author, f"FORMAL CANDIDATE {candidate['candidate_id']}",
-                f"task {task_id}, commit {resolved}, diff SHA-256 {diff_sha}", task_id)
-    return result
 
 
 def solve_status() -> dict:
@@ -366,32 +235,12 @@ def solve_metrics() -> dict:
 
 def _task_focus(state: dict, author: str, task_id: str = "") -> tuple[set[str], set[str]]:
     """Keep direct assignments distinct from their supporting prerequisites."""
-    tasks = state.get("formal_tasks", {})
-    assigned = task_id or os.getenv("UNITY_SOLVE_TASK_ID", "")
-    if assigned and assigned not in tasks:
-        raise ValueError(f"unknown task '{assigned}'")
-    focus = {assigned} if assigned else {
-        item["target"] for item in state.get("strategies", {}).values()
-        if item.get("target") in tasks and item.get("status") in {"claimed", "paused"}
-        and solve_state.participates(item, author)
-        and solve_state.strategy_is_current(state, item)
-    }
-    return focus, _related_tasks(state, focus)
+    return _server_core._task_focus(_hooks, solve_state, 'SOLVE', state, author, task_id)
 
 
 def _related_tasks(state: dict, task_ids: set[str]) -> set[str]:
     """Include the prerequisite closure without broadening a focused view."""
-    tasks = {**state.get("retired_tasks", {}), **state.get("formal_tasks", {})}
-    related = set(task_ids)
-    while True:
-        dependencies = {
-            dependency for target in related
-            for dependency in tasks.get(target, {}).get("dependencies", [])
-            if dependency in tasks
-        }
-        if dependencies <= related:
-            return related
-        related |= dependencies
+    return _server_core._related_tasks(state, task_ids)
 
 
 def _finding_view(state: dict, finding: dict) -> dict:
@@ -415,60 +264,12 @@ def _finding_view(state: dict, finding: dict) -> dict:
 
 
 def _relevant_findings(state: dict, related: set[str]) -> list[dict]:
-    findings = [
-        _finding_view(state, item) for item in state.get("findings", {}).values()
-        if item.get("status") == "active"
-        and (not related or item.get("target") in related | {"", None})
-    ]
-    findings.sort(key=lambda item: (
-        bool(item.get("code_artifacts")), item.get("target") in related,
-        item.get("context_status") != "potentially stale", bool(item.get("declarations")),
-        item.get("confidence") or 0, item.get("created_at") or 0,
-    ), reverse=True)
-    return findings
+    return _server_core._relevant_findings(_hooks, state, related)
 
 
 def _verified_dependency_outputs(state: dict, task_ids: set[str]) -> list[dict]:
     """Advertise only current controller-verified outputs, never local claims."""
-    contract = state.get("formalization", {}).get("contract") or {}
-    results = []
-    for task_id in sorted(task_ids):
-        task = state.get("formal_tasks", {}).get(task_id, {})
-        verification = task.get("verification") or {}
-        candidate_id = task.get("accepted_candidate")
-        candidate = state.get("formal_candidates", {}).get(candidate_id, {})
-        receipt = candidate.get("verification") or {}
-        outputs = task.get("outputs") or ([
-            {"declaration": task["lean_decl"], "file": task["lean_file"]}
-        ] if task.get("lean_decl") and task.get("lean_file") else [])
-        if (task.get("status") != "complete" or verification.get("status") != "verified"
-                or not candidate_id or verification.get("candidate_id") != candidate_id
-                or candidate.get("status") != "merged" or candidate.get("task_id") != task_id
-                or candidate.get("stage", "complete") != "complete"
-                or not solve_state.candidate_is_current(state, candidate)
-                or receipt.get("status") != "passed" or not outputs or not contract):
-            continue
-        if contract.get("version") == 3:
-            targets = contract.get("targets", {})
-            if (contract.get("bindings", {}).get(task_id) != outputs
-                    or candidate.get("outputs") != outputs
-                    or any(not targets.get(row["declaration"], {}).get("fingerprint")
-                           or receipt.get("verified_targets", {}).get(row["declaration"])
-                           != targets[row["declaration"]]["fingerprint"] for row in outputs)):
-                continue
-        elif receipt.get("contract_sha256") != contract.get("sha256"):
-            revalidation = task.get("revalidation") or {}
-            if (revalidation.get("status") != "passed"
-                    or revalidation.get("contract_sha256") != contract.get("sha256")
-                    or task_id not in revalidation.get("task_ids", [])):
-                continue
-        results.append({
-            "task_id": task_id, "candidate_id": candidate_id, "outputs": outputs,
-            "main_sha": candidate.get("main_sha"),
-            "verification_artifact": receipt.get("artifact_id"),
-            "build_artifact": (candidate.get("build") or {}).get("artifact_id"),
-        })
-    return results
+    return _server_core._verified_dependency_outputs(solve_state, state, task_ids)
 
 
 def _spec(state: dict) -> dict:
@@ -477,92 +278,26 @@ def _spec(state: dict) -> dict:
 
 
 def _detail(payload: dict, source: str) -> str:
-    compacted = artifacts.compact_text(
-        _artifacts_dir(), json.dumps(payload, sort_keys=True),
-        kind="solve_detail", producer="Unity", source=source,
-    )
-    return artifacts.format_compacted(compacted)
+    return _server_core._detail(_hooks, 'solve', payload, source)
 
 
 def _requirement_spec(state: dict, requirements: list[dict]) -> dict:
     """Resolve only the immutable citations/prerequisites needed by these rows."""
-    spec = _spec(state)
-    requirement_ids = {item["id"] for item in requirements}
-    task_ids = {target for item in requirements for target in item.get("tasks", [])}
-    arguments = [item for item in spec.get("arguments", [])
-                 if item.get("requirement_id") in requirement_ids]
-    prerequisite_ids = {key for item in arguments for key in item.get("prerequisites", [])}
-    prerequisites = [item for item in spec.get("prerequisites", [])
-                     if item.get("id") in prerequisite_ids
-                     or task_ids.intersection(item.get("needed_by", []))]
-    anchor_ids = {key for item in requirements + arguments + prerequisites
-                  for key in item.get("anchor_ids", [])}
-    repair_ids = {key for item in arguments for key in item.get("repair_ids", [])}
-    return {
-        "anchors": [item for item in spec.get("anchors", []) if item["id"] in anchor_ids],
-        "arguments": arguments, "prerequisites": prerequisites,
-        "source_repairs": [item for key, item in state.get("source_repairs", {}).items()
-                           if key in repair_ids],
-    }
+    return _server_core._requirement_spec(_hooks, state, requirements)
 
 
 def verification_blockers(state: dict, task_id: str = "") -> list[dict]:
     """Last checked candidate failures, never future global completion conditions."""
-    formal = state.get("formalization", {})
-    contract = formal.get("contract") or {}
-    if contract.get("version") != 3:
-        return []
-    rows = []
-    # Keep exact rejection evidence only for the current task/contract/main.
-    # Its repair can concern another task, but it is not a new dependency edge.
-    latest = {}
-    for candidate in state.get("formal_candidates", {}).values():
-        if not solve_state.candidate_is_current(state, candidate):
-            continue
-        target = candidate.get("task_id")
-        if task_id and target != task_id:
-            continue
-        if candidate.get("updated_at", 0) >= latest.get(target, {}).get("updated_at", 0):
-            latest[target] = candidate
-    for candidate in latest.values():
-        context = candidate.get("failure_context") or {}
-        if (candidate.get("status") != "failed"
-                or context.get("main_sha") != formal.get("main_sha")
-                or context.get("contract_sha256") != contract.get("sha256")):
-            continue
-        rows.extend({**row, "candidate_id": candidate["candidate_id"]}
-                    for row in candidate.get("blockers", []))
-    seen, result = set(), []
-    for row in rows:
-        identity = (row.get("code"), row.get("prerequisite_id"),
-                    tuple(row.get("task_ids", [])), row.get("message"))
-        if identity not in seen:
-            seen.add(identity)
-            result.append(row)
-    return result
+    return _server_core.verification_blockers(solve_state, state, task_id)
 
 
 def global_completion_requirements(state: dict) -> list[dict]:
-    contract = state.get("formalization", {}).get("contract") or {}
-    if contract.get("version") != 3:
-        return []
-    completed = {key for key, task in state.get("formal_tasks", {}).items()
-                 if task.get("status") == "complete"}
-    return [{**row, "scope": "global_completion"} for row in
-            solve_contract.prerequisite_blockers(contract, completed=completed, final=True)]
+    return _server_core.global_completion_requirements(solve_contract, state)
 
 
 def task_readiness(state: dict, task_id: str) -> dict:
     """Expose the actual graph without interpreting free-text obstacle reports."""
-    task = state.get("formal_tasks", {}).get(task_id, {})
-    def dependencies(kind):
-        return [{"task_id": key,
-                 "interface_available": solve_state.interface_available(state, key),
-                 "proof_complete": state.get("formal_tasks", {}).get(key, {}).get("status") == "complete"}
-                for key in task.get(kind, task.get("dependencies", []) if kind == "statement_dependencies" else [])]
-    return {"runnable": solve_state.task_ready(state, task),
-            "statement_dependencies": dependencies("statement_dependencies"),
-            "proof_dependencies": dependencies("proof_dependencies")}
+    return _server_core.task_readiness(solve_state, state, task_id)
 
 
 def solve_requirements(offset: int = 0, limit: int = 20) -> str:
@@ -571,32 +306,7 @@ def solve_requirements(offset: int = 0, limit: int = 20) -> str:
     Continue with next_offset until null. Task-filtered views never establish
     full source coverage. Large pages are stored as exact readable artifacts.
     """
-    if type(offset) is not int or offset < 0:
-        raise ValueError("offset must be a nonnegative integer")
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("limit must be from 1 through 100")
-    state = solve_state.load_state(FORUM_DIR)
-    formal = state["formalization"]
-    rows = sorted(formal.get("requirements", []), key=lambda item: item["id"])
-    end = min(len(rows), offset + limit)
-    spec = _spec(state)
-    scope = spec.get("scope", {})
-    scope_ids = set(scope.get("targets", [])) | set(scope.get("references", []))
-    scope_ids.update(key for item in scope.get("excluded", []) for key in item.get("anchor_ids", []))
-    return _detail({
-        "run_id": state.get("run_id"), "revision": state.get("revision"),
-        "formalization_revision": formal.get("revision"),
-        "contract_sha256": (formal.get("contract") or {}).get("sha256"),
-        "scope": scope if offset == 0 else None,
-        "scope_anchors": [item for item in spec.get("anchors", []) if item["id"] in scope_ids]
-                         if offset == 0 else [],
-        "scope_details_at_offset": 0,
-        "total": len(rows), "offset": offset,
-        "next_offset": end if end < len(rows) else None,
-        "requirements": rows[offset:end],
-        "remaining_global_requirements": global_completion_requirements(state) if offset == 0 else [],
-        **_requirement_spec(state, rows[offset:end]),
-    }, "requirements")
+    return _server_core.requirements(_hooks, solve_state, offset, limit)
 
 
 def solve_task(task_id: str) -> str:
@@ -971,7 +681,6 @@ def _formal_brief(author: str, task_id: str = "") -> str:
     return text if len(text) <= limit else text[:limit - len(suffix)].rstrip() + suffix
 
 
-
 def forum_post(thread_id: str, author: str, content: str, reply_to: list[str] | None = None) -> dict:
     """Post free-form discussion; this does not reserve work or submit results."""
     author = _author(author)
@@ -990,35 +699,12 @@ def artifact_info(artifact_id: str) -> dict:
 
 def artifact_read(artifact_id: str, offset: int = 0, limit: int = 12000) -> dict:
     """Read one bounded page of an immutable artifact."""
-    page = artifacts.read_artifact(_artifacts_dir(), artifact_id, offset=offset, limit=limit)
-    if page["kind"] != "solve_finding_code":
-        return page
-    # Shared byte previews may split a UTF-8 character. Code must roundtrip
-    # exactly; retain byte offsets, but return only whole characters.
-    payload = artifacts.artifact_bytes(_artifacts_dir(), artifact_id)
-    if hashlib.sha256(payload).hexdigest() != page["sha256"]:
-        raise ValueError("Finding code artifact changed; refusing retrieval")
-    start, end = page["offset"], page["offset"] + page["returned_bytes"]
-    if start < len(payload) and payload[start] & 0xC0 == 0x80:
-        raise ValueError("offset must be a UTF-8 boundary; follow next_offset")
-    while end > start and end < len(payload) and payload[end] & 0xC0 == 0x80:
-        end -= 1
-    if end == start and start < len(payload):
-        # A limit smaller than one character returns that character (<=4 bytes).
-        end += 1
-        while end < len(payload) and payload[end] & 0xC0 == 0x80:
-            end += 1
-    return {**page, "content": payload[start:end].decode("utf-8"),
-            "returned_bytes": end - start, "next_offset": end if end < len(payload) else None}
+    return _server_core.formal_artifact_read(_hooks, 'solve', artifact_id, offset, limit)
 
 
 def read_finding(finding_id: str) -> str:
     """Read an exact finding and its immutable code references, including superseded work."""
-    state = solve_state.load_state(FORUM_DIR)
-    finding = state.get("findings", {}).get(finding_id)
-    if finding is None:
-        raise ValueError(f"unknown finding '{finding_id}'")
-    return _detail({"finding": _finding_view(state, finding)}, finding_id)
+    return _server_core.read_finding(_hooks, solve_state, finding_id)
 
 
 def register_strategy(
@@ -1029,15 +715,9 @@ def register_strategy(
     central_claim: str = "",
 ) -> dict:
     """Register one distinct strategy for the current solving or formalization target."""
-    author = _author(author)
-    result = solve_state.register_strategy(
-        FORUM_DIR, author, description, target=target, family=strategy_family,
-        central_claim=central_claim,
+    return _server_core.register_strategy(
+        _hooks, solve_state, author, description, target, strategy_family, central_claim,
     )
-    if result["status"] != "duplicate":
-        item = result["strategy"]
-        _mirror(author, f"STRATEGY {item['strategy_id']}", description, target)
-    return result
 
 
 def claim_strategy(strategy_id: str, author: str) -> dict:
@@ -1049,14 +729,7 @@ def reserve_files(author: str, task_id: str, paths: list[str],
                   share_with: list[str] | None = None) -> dict:
     """Reserve task files; only the owning task can explicitly grant other tasks sharing."""
     from .. import solve_files
-
-    author = _author(author)
-    paths = solve_files.normalize_paths(paths)
-    tree = worktree.agent_worktree(_root(), author).resolve()
-    for path in paths:
-        if not (tree / path).resolve().is_relative_to(tree):
-            raise ValueError("reserved files must stay inside the agent worktree")
-    return solve_files.reserve_files(FORUM_DIR, author, task_id, paths, share_with=share_with)
+    return _server_core.reserve_files(_hooks, solve_files, author, task_id, paths, share_with)
 
 
 def assist_strategy(strategy_id: str, author: str, contribution: str = "") -> dict:
@@ -1066,24 +739,18 @@ def assist_strategy(strategy_id: str, author: str, contribution: str = "") -> di
 
 def unclaim_strategy(strategy_id: str, author: str, reason: str = "") -> dict:
     """Release an owned strategy that may remain viable."""
-    return solve_state.release_strategy(
-        FORUM_DIR, strategy_id, _author(author), reason=reason, incorrect=False,
-    )
+    return _server_core.unclaim_strategy(_hooks, solve_state, strategy_id, author, reason)
 
 
 def yield_task(author: str, task_id: str, reason: str,
                waiting_for: list[str] | None = None) -> dict:
     """End this agent's attempt, preserving work and other agents' approaches."""
-    return solve_state.yield_task(
-        FORUM_DIR, _author(author), task_id, reason, waiting_for=waiting_for,
-    )
+    return _server_core.yield_task(_hooks, solve_state, author, task_id, reason, waiting_for)
 
 
 def mark_strategy_incorrect(strategy_id: str, author: str, reason: str) -> dict:
     """Close an owned strategy after establishing why it cannot work."""
-    return solve_state.release_strategy(
-        FORUM_DIR, strategy_id, _author(author), reason=reason, incorrect=True,
-    )
+    return _server_core.mark_strategy_incorrect(_hooks, solve_state, strategy_id, author, reason)
 
 
 MAX_FINDING_FILES = 8
@@ -1093,98 +760,12 @@ MAX_FINDING_TOTAL_BYTES = 1024 * 1024
 
 def _read_finding_file(tree_fd: int, relative: Path) -> bytes:
     """Read a stable bounded source file, without following any path-component symlink."""
-    directory = os.dup(tree_fd)
-    fd = None
-    try:
-        for part in relative.parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
-        fd = os.open(relative.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
-        before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-            raise ValueError("finding code must be a regular file, not a hardlink or special file")
-        if before.st_size > MAX_FINDING_FILE_BYTES:
-            raise ValueError(f"finding code exceeds {MAX_FINDING_FILE_BYTES} bytes per file")
-        chunks, size = [], 0
-        while size <= MAX_FINDING_FILE_BYTES:
-            chunk = os.read(fd, min(65536, MAX_FINDING_FILE_BYTES + 1 - size))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-        after = os.fstat(fd)
-        current = os.stat(relative.name, dir_fd=directory, follow_symlinks=False)
-        identity = lambda row: (row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns, row.st_ctime_ns, row.st_nlink)
-        if identity(before) != identity(after) or identity(after) != identity(current):
-            raise ValueError("finding code changed during capture; finish editing and retry")
-        if size > MAX_FINDING_FILE_BYTES:
-            raise ValueError(f"finding code exceeds {MAX_FINDING_FILE_BYTES} bytes per file")
-        return b"".join(chunks)
-    except OSError as exc:
-        raise ValueError(f"cannot snapshot {relative}: use an existing private file without symlinks") from exc
-    finally:
-        if fd is not None:
-            os.close(fd)
-        os.close(directory)
+    return _server_core._read_finding_file(_hooks, tree_fd, relative)
 
 
 def _snapshot_finding_files(author: str, files: list[str], target: str) -> tuple[list[dict], dict]:
     """Save explicitly shared source; never create/commit/reset an agent's worktree."""
-    if not isinstance(files, list) or len(files) > MAX_FINDING_FILES:
-        raise ValueError(f"files must be a list of at most {MAX_FINDING_FILES} private Lean paths")
-    names = []
-    for name in files:
-        if not isinstance(name, str):
-            raise ValueError("finding file paths must be strings")
-        path = Path(name)
-        if (path.is_absolute() or ".." in path.parts or path.suffix != ".lean"
-                or any(part in {".git", ".unity", ".lake", ".worktrees"} for part in path.parts)):
-            raise ValueError("finding files must be relative .lean paths outside runtime/build directories")
-        if path not in names:
-            names.append(path)
-    state = solve_state.load_state(FORUM_DIR)
-    if PROFILE != "formalizing" or state.get("phase") != "formalizing":
-        raise ValueError("private code attachments are only available during formalizing")
-    if target and target not in state.get("formal_tasks", {}):
-        raise ValueError(f"unknown finding task '{target}'")
-    source = solve_state.formal_source(state)
-    context = {"run_id": state.get("run_id"), "source_candidate": source.get("candidate_id"),
-               "source_sha256": source.get("sha256"), "task_id": target,
-               "task_revision": state.get("formal_tasks", {}).get(target, {}).get("revision")}
-    tree = worktree.agent_worktree(_root(), author)
-    expected = f"worktree {tree}\0"
-    registered = _git(_root(), "worktree", "list", "--porcelain", "-z").stdout
-    if not any(record.startswith(expected)
-               and f"branch refs/heads/{worktree.agent_branch(author)}" in record.split("\0")
-               for record in registered.split("\0\0")):
-        raise ValueError(f"no registered private worktree for '{author}'")
-    # Anchor traversal at the trusted main root. Even swapping a parent for a
-    # symlink cannot redirect a file read to another worker or outside the repo.
-    directory = os.open(_root(), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    contents, total = [], 0
-    try:
-        for part in (".worktrees", tree.name):
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
-        for path in names:
-            data = _read_finding_file(directory, path)
-            total += len(data)
-            if total > MAX_FINDING_TOTAL_BYTES:
-                raise ValueError(f"finding files exceed {MAX_FINDING_TOTAL_BYTES} combined bytes")
-            contents.append((path.as_posix(), data.decode("utf-8")))
-    except (OSError, UnicodeError) as exc:
-        raise ValueError("finding files must be private UTF-8 Lean source without symlinks") from exc
-    finally:
-        os.close(directory)
-    # Validate every file before storing anything. No source bytes go in state.
-    records = []
-    for name, content in contents:
-        record = artifacts.store_text(_artifacts_dir(), content, kind="solve_finding_code",
-                                      producer=author, source=name, metadata=context)
-        records.append({"path": name, **{key: record[key] for key in ("artifact_id", "sha256", "bytes")}})
-    return records, context
+    return _server_core._snapshot_finding_files(_hooks, solve_state, 'solve', author, files, target)
 
 
 def publish_finding(
@@ -1209,24 +790,10 @@ def publish_finding(
     Include any private imports needed for reuse; files are never auto-imported or merged.
     Attach up to eight files, 256 KiB per file and 1 MiB combined.
     """
-    author = _author(author)
-    if files is not None and not isinstance(files, list):
-        raise ValueError("files must be a list of private Lean paths")
-    if len(evidence) > 4000:
-        record = artifacts.store_text(
-            _artifacts_dir(), evidence, kind="solve_finding_evidence",
-            producer=author, source=title,
-        )
-        evidence = f"artifact {record['artifact_id']} SHA-256 {record['sha256']}"
-    with _finalization_lock(author) if files else nullcontext():
-        code_artifacts, code_context = _snapshot_finding_files(author, files, target) if files else ([], None)
-        result = solve_state.publish_finding(
-            FORUM_DIR, author, kind, title, content, confidence,
-            target=target, strategy_id=strategy_id, evidence=evidence, supersedes=supersedes,
-            declarations=declarations, code_artifacts=code_artifacts, code_context=code_context,
-        )
-    _mirror(author, f"FINDING {result['finding_id']}: {title}", content, target)
-    return result
+    return _server_core.formal_publish_finding(
+        _hooks, solve_state, 'solve', author, kind, title, content, confidence, target, strategy_id,
+        evidence, supersedes, declarations, files,
+    )
 
 
 def report_obstacle(
@@ -1296,116 +863,10 @@ def finalize_formalization(
     the exact resulting commit to main and performs the sole authoritative full
     build and declaration review there.
     """
-    author = _author(author)
-    if stage not in {"representation", "complete"}:
-        raise ValueError("candidate stage must be representation or complete")
-    outputs = normalize_outputs(outputs) if outputs is not None else None
-    with _finalization_lock(author):
-        preflight = solve_state.preflight_formal_submission(
-            FORUM_DIR, strategy_id, author, task_id, stage=stage, outputs=outputs,
-        )
-        if preflight["status"] != "ok":
-            return preflight
-        state = solve_state.load_state(FORUM_DIR)
-        task = state.get("formal_tasks", {}).get(task_id)
-        if state.get("phase") != "formalizing" or not task:
-            raise ValueError("formalization task is unavailable")
-        if task.get("status") != "pending":
-            raise ValueError(f"formalization task is {task.get('status')}, not finalizable")
-        if ((state['formalization'].get('contract') or {}).get('version') == 3
-                and not (outputs or task.get('outputs'))):
-            raise ValueError("a first candidate requires its declaration/file outputs")
-        strategy = state.get("strategies", {}).get(strategy_id)
-        if (
-            not strategy
-            or strategy.get("phase") != "formalizing"
-            or strategy.get("target") != task_id
-            or not solve_state.strategy_is_current(state, strategy)
-            or strategy.get("status") != "claimed"
-            or not solve_state.participates(strategy, author)
-        ):
-            raise ValueError("author must own or assist a strategy for this formal task")
-
-        tree = worktree.agent_worktree(_root(), author).resolve()
-        if not tree.is_dir():
-            raise ValueError(f"no active worktree for agent '{author}'")
-
-        selected: list[str] = []
-        for raw in changed_paths or []:
-            relative = Path(str(raw))
-            if relative.is_absolute():
-                try:
-                    relative = relative.resolve().relative_to(tree)
-                except ValueError as exc:
-                    raise ValueError("changed paths must be inside the agent worktree") from exc
-            resolved = (tree / relative).resolve()
-            try:
-                normalized = resolved.relative_to(tree).as_posix()
-            except ValueError as exc:
-                raise ValueError("changed paths must be inside the agent worktree") from exc
-            if not normalized or normalized.split("/", 1)[0] in {
-                ".git", ".unity", ".lake", ".worktrees",
-            }:
-                raise ValueError(f"runtime/build path cannot be finalized: {normalized}")
-            selected.append(normalized)
-
-        if selected:
-            _git(tree, "add", "--", *selected)
-        else:
-            _git(tree, "add", "--all")
-
-        staged = [
-            item for item in _git(
-                tree, "diff", "--cached", "--name-only", "-z"
-            ).stdout.split("\0") if item
-        ]
-        blocked = [
-            path for path in staged
-            if path.split("/", 1)[0] in {".git", ".unity", ".lake", ".worktrees"}
-        ]
-        if blocked:
-            _git(tree, "reset", check=False)
-            raise ValueError("candidate includes runtime/build paths: " + ", ".join(blocked))
-
-        committed = False
-        if staged:
-            expected_file = str(task.get("lean_file") or "").strip().lstrip("./")
-            # The proof may already be committed; the staged repair can live in
-            # another file. Check the complete candidate, not just this commit.
-            base = _git(tree, "merge-base", "HEAD", worktree.main_commit(_root())).stdout.strip()
-            candidate_paths = _git(
-                tree, "diff", "--cached", "--name-only", "-z", base,
-            ).stdout.split("\0")
-            if ((state['formalization'].get('contract') or {}).get('version') != 3
-                    and expected_file and expected_file not in candidate_paths):
-                _git(tree, "reset", check=False)
-                raise ValueError(
-                    f"candidate does not change the target file '{expected_file}'"
-                )
-            commit = _git(
-                tree,
-                "-c", f"user.name=Unity ({author})",
-                "-c", "user.email=unity@localhost",
-                "commit", "-m", f"UNITY: solve candidate for {task_id}",
-                check=False,
-            )
-            if commit.returncode:
-                raise ValueError(commit.stderr.strip() or "could not commit formalization")
-            committed = True
-
-        head = _git(tree, "rev-parse", "HEAD").stdout.strip()
-        result = _submit_formal_commit(
-            strategy_id, author, task_id, head,
-            notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
-            obsolete_files=obsolete_files,
-            submission_context=preflight["context"],
-        )
-        return {
-            **result,
-            "committed": committed,
-            "changed_paths": staged,
-            "commit_sha": head,
-        }
+    return _server_core.finalize_formalization(
+        _hooks, solve_state, 'solve', strategy_id, author, task_id, changed_paths, notes, supersedes,
+        stage, outputs, obsolete_files,
+    )
 
 
 def _current_formal_candidate(state: dict, candidate: dict) -> bool:
@@ -1414,37 +875,12 @@ def _current_formal_candidate(state: dict, candidate: dict) -> bool:
 
 def has_pending_formal_candidate(state: dict, author: str = "") -> bool:
     """Whether current-revision candidate bytes must remain on an author's branch."""
-    return any(
-        _current_formal_candidate(state, candidate)
-        and candidate.get("status") in {"submitted", "merging"}
-        and (not author or solve_state.author_key(candidate.get("author"))
-             == solve_state.author_key(author))
-        for candidate in state.get("formal_candidates", {}).values()
-    )
+    return _server_core.has_pending_formal_candidate(_hooks, solve_state, state, author)
 
 
 def unresolved_formal_tasks(state: dict, author: str) -> list[str]:
     """Current claimed/assisted work and queued candidate targets for an author."""
-    targets = {
-        strategy.get("target", "")
-        for strategy in state.get("strategies", {}).values()
-        if strategy.get("phase") == "formalizing"
-        and solve_state.strategy_is_current(state, strategy)
-        and strategy.get("status") in {"claimed", "paused"}
-        and solve_state.participates(strategy, author)
-    }
-    targets.update(
-        candidate.get("task_id", "")
-        for candidate in state.get("formal_candidates", {}).values()
-        if _current_formal_candidate(state, candidate)
-        and candidate.get("status") in {"submitted", "merging"}
-        and solve_state.author_key(candidate.get("author")) == solve_state.author_key(author)
-    )
-    return sorted(
-        target for target in targets
-        if target and state.get("formal_tasks", {}).get(target, {}).get("status")
-        in {"pending", "candidate_pending"}
-    )
+    return _server_core.unresolved_formal_tasks(_hooks, solve_state, state, author)
 
 
 def _sync_blocked(reason: str, error: str) -> dict:
@@ -1452,50 +888,17 @@ def _sync_blocked(reason: str, error: str) -> dict:
 
 
 def _accepted_formal_main(state: dict) -> str:
-    target = str(state.get("formalization", {}).get("main_sha") or "")
-    if not re.fullmatch(r"[0-9a-f]{40}", target) or worktree.main_commit(_root()) != target:
-        return ""
-    return target
+    return _server_core._accepted_formal_main(_hooks, state)
 
 
 def ready_statement_prerequisites(state: dict, task_id: str) -> list[dict]:
     """Ready missing interfaces upstream of a blocked informal assignment only."""
-    tasks = state.get("formal_tasks", {})
-    task = tasks.get(task_id, {})
-    if ((state.get("formalization", {}).get("contract") or {}).get("version") != 3
-            or task.get("status") != "pending" or solve_state.task_ready(state, task)
-            or solve_state.source_issues_blocking_task(state, task_id)):
-        return []
-    pending = list(task.get("statement_dependencies", []))
-    seen, ready = {task_id}, []
-    while pending:
-        key = pending.pop()
-        if key in seen:
-            continue
-        seen.add(key)
-        dependency = tasks.get(key, {})
-        if solve_state.interface_available(state, dependency):
-            continue
-        if solve_state.task_ready(state, dependency):
-            ready.append(dependency)
-        else:
-            pending.extend(dependency.get("statement_dependencies", []))
-    return sorted(ready, key=lambda item: item["task_id"])
+    return _server_core.ready_statement_prerequisites(solve_state, state, task_id)
 
 
 def _declared_prerequisite(state: dict, task_id: str, prerequisite_id: str) -> bool:
     """An exact repair may revisit an existing statement or proof prerequisite."""
-    tasks, seen, pending = state.get("formal_tasks", {}), {task_id}, [task_id]
-    while pending:
-        task = tasks.get(pending.pop(), {})
-        for key in set(task.get("dependencies", [])) | set(task.get("statement_dependencies", [])) | set(
-                task.get("proof_dependencies", [])):
-            if key == prerequisite_id and key != task_id:
-                return True
-            if key not in seen:
-                seen.add(key)
-                pending.append(key)
-    return False
+    return _server_core._declared_prerequisite(state, task_id, prerequisite_id)
 
 
 def _worktree_source(state: dict) -> dict:
@@ -1616,59 +1019,15 @@ def _checkpoint_task_worktree(tree: Path, author: str, task_id: str, task_revisi
 
 def _restore_private_files(tree: Path, artifact_id: str) -> list[str]:
     """Restore only private paths; never follow a parent symlink out of the tree."""
-    record = artifacts.artifact_info(_artifacts_dir(), artifact_id)
-    payload = artifacts.artifact_bytes(_artifacts_dir(), artifact_id)
-    if hashlib.sha256(payload).hexdigest() != record["sha256"]:
-        raise ValueError("Private checkpoint artifact changed; refusing restore")
-    entries = json.loads(payload)["files"]
-    conflicts = []
-    for entry in entries:
-        relative = Path(entry["path"])
-        if (relative.is_absolute() or not relative.parts or ".." in relative.parts
-                or relative.parts[0] in {".git", ".unity", ".lake"}):
-            raise ValueError("Private checkpoint contains an unsafe path")
-        path = tree / relative
-        if (not path.parent.resolve().is_relative_to(tree.resolve())
-                or path.exists() or path.is_symlink()):
-            conflicts.append(str(relative))
-            continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if "symlink" in entry:
-            path.symlink_to(entry["symlink"])
-        else:
-            # Exclusive creation also protects newly appeared files.
-            with path.open("xb") as handle:
-                handle.write(base64.b64decode(entry["data"], validate=True))
-            path.chmod(entry["mode"] & 0o777)
-    return conflicts
+    return _server_core._restore_private_files(_hooks, tree, artifact_id)
 
 
 def _restore_task_checkpoint_if_current(
     tree: Path, author: str, task_id: str, task_revision: int | None, state: dict, main_sha: str,
 ) -> dict:
-    identity = solve_state.author_key(author)
-    checkpoint = _saved_task_checkpoint(author, task_id, state)
-    if not checkpoint:
-        return {}
-    state.setdefault("worktree_checkpoints", {}).setdefault(identity, {})[task_id] = checkpoint
-    if (task_revision is None or checkpoint["task_revision"] != task_revision
-            or state.get("formal_tasks", {}).get(task_id, {}).get("revision") != task_revision):
-        return {"checkpoint": checkpoint, "sync_warning":
-                "Saved checkpoint is not bound to the current task revision; reuse it selectively, not as the current specification."}
-    if _git(tree, "rev-parse", checkpoint["ref"]).stdout.strip() != checkpoint["commit_sha"]:
-        raise ValueError("Checkpoint ref changed; refusing restore")
-    _git(tree, "reset", "--hard", checkpoint["commit_sha"])
-    merged = _git(tree, "merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore", main_sha, check=False)
-    conflicts = (_restore_private_files(tree, checkpoint["ignored_artifact"])
-                 if checkpoint.get("ignored_artifact") else [])
-    result = {"checkpoint": checkpoint, "checkpoint_restored": True}
-    if merged.returncode or conflicts:
-        result["sync_warning"] = (
-            "Saved work was restored; resolve preserved merge conflicts or private-file collisions "
-            "before finalizing. Unrestored private files remain in checkpoint artifact "
-            f"{checkpoint.get('ignored_artifact') or checkpoint['manifest_artifact']}."
-        )
-    return result
+    return _server_core._restore_task_checkpoint_if_current(
+        _hooks, solve_state, tree, author, task_id, task_revision, state, main_sha,
+    )
 
 
 def _reset_formal_assignment(tree: Path, author: str, task_id: str, revision: int | None,
@@ -1676,28 +1035,14 @@ def _reset_formal_assignment(tree: Path, author: str, task_id: str, revision: in
     # The previous task is already checkpointed (or complete/clean). Persist
     # the intended assignment BEFORE changing Git, so an interrupted restore
     # cannot subsequently checkpoint the target bytes under the previous task.
-    _record_worktree_assignment(author, task_id, revision, state, pending=True,
-                               repair_handoff=repair_handoff)
-    result = worktree.force_sync_from_main(_root(), author)
-    if result.get("ok"):
-        result.update(_restore_task_checkpoint_if_current(
-            tree, author, task_id, revision, state, main_sha,
-        ))
-        _record_worktree_assignment(author, task_id, revision, state, repair_handoff=repair_handoff)
-    return result
+    return _server_core._reset_formal_assignment(
+        _hooks, tree, author, task_id, revision, state, main_sha, repair_handoff=repair_handoff,
+    )
 
 
 def _finish_repair_handoff(state: dict, author: str, handoff: dict) -> None:
     """Release only the checkpointed related claim, after successful reset."""
-    previous_task = handoff["previous_task"]
-    solve_state._record_yield(
-        state, author, previous_task,
-        "Controller checkpointed this stopped dependent to repair its rejected prerequisite.",
-        [handoff["next_task"]], solve_state.snapshot_attempt(state, author, previous_task),
-    )
-    state["task_yields"][solve_state.author_key(author)][previous_task]["repair_handoff_sha256"] = (
-        solve_state.digest(handoff)
-    )
+    return _server_core._finish_repair_handoff(solve_state, state, author, handoff)
 
 
 def prepare_formal_worktree(
@@ -1910,30 +1255,7 @@ def prepare_formal_worktree(
 
 def sync_from_main(author: str, reason: str = "") -> dict:
     """Merge accepted main without discarding edits, candidate commits, or claims."""
-    author = _author(author)
-    with _merge_lock(), _finalization_lock(author), solve_state.transaction(FORUM_DIR) as state:
-        if state.get("phase") != "formalizing":
-            return _sync_blocked("phase_changed", "Synchronization is only available during formalizing.")
-        if has_pending_formal_candidate(state, author):
-            return _sync_blocked("candidate_pending", "Candidate review is pending; its branch is preserved.")
-        tree = worktree.agent_worktree(_root(), author)
-        if not tree.is_dir():
-            return _sync_blocked("missing_worktree", "The agent has no active worktree.")
-        if _git(tree, "status", "--porcelain", "--untracked-files=no").stdout.strip():
-            return _sync_blocked("dirty_worktree", "Tracked changes preserved. Commit or resolve them before syncing.")
-        main_sha = _accepted_formal_main(state)
-        if not main_sha:
-            return _sync_blocked("main_changed", "Main differs from the accepted formalization revision.")
-        merged = _git(tree, "merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore", main_sha, check=False)
-        if merged.returncode:
-            return {
-                **_sync_blocked("merge_conflict", merged.stderr.strip() or merged.stdout.strip()),
-                "main_sha": main_sha,
-                "worktree": str(tree),
-            }
-        worktree.link_runtime_state(tree, _root())
-        worktree.symlink_lake_cache(tree, _root())
-        return {"ok": True, "main_sha": main_sha, "worktree": str(tree)}
+    return _server_core.sync_from_main(_hooks, solve_state, author, reason)
 
 
 def refine_chunks(author: str, expected_revision: int,
@@ -1943,29 +1265,7 @@ def refine_chunks(author: str, expected_revision: int,
     Upserts are complete informal node rows. Replacements name old_ids, new_ids,
     and a reason. Source obligations and machine-owned status cannot be edited.
     """
-    author = _author(author)
-    with _merge_lock():
-        result = solve_state.refine_chunks(FORUM_DIR, author, expected_revision, changes)
-        if result.get("status") in {"conflict", "noop"}:
-            return result
-        state = solve_state.load_state(FORUM_DIR)
-        formal = state["formalization"]
-        dag = {key: formal[key] for key in ("solution_candidate", "solution_sha256", "requirements", "spec")}
-        dag["chunks"] = list(state["formal_tasks"].values())
-        # This is a recoverable materialized view, not a second source of truth.
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=_root() / ".unity", delete=False) as handle:
-                temporary = Path(handle.name)
-                json.dump(dag, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-            os.replace(temporary, _root() / ".unity" / "dag.json")
-        except OSError as exc:
-            result["view_warning"] = f"State saved; dag.json view could not be refreshed: {exc}"
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-        return result
+    return _server_core.source_refine_chunks(_hooks, solve_state, author, expected_revision, changes)
 
 
 def report_source_issue(
@@ -1977,12 +1277,7 @@ def report_source_issue(
     Cite frozen anchor IDs, or original source-reference IDs before chunking has
     registered anchors; in that case put the precise location in description.
     """
-    author = _author(author)
-    issue = solve_state.report_source_issue(
-        FORUM_DIR, author, anchor_ids, description, task_ids=task_ids,
-    )
-    _mirror(author, f"SOURCE ISSUE {issue['issue_id']}", description)
-    return issue
+    return _server_core.report_source_issue(_hooks, solve_state, author, anchor_ids, description, task_ids)
 
 
 def submit_source_repair(
@@ -2023,27 +1318,17 @@ def request_rechunk(author: str, reason: str, task_ids: list[str] | None = None)
     This does not acquire the merge lock or interrupt verification in progress.
     Unity applies the request safely, preserving unaffected accepted work.
     """
-    author = _author(author)
-    result = solve_state.request_rechunk(FORUM_DIR, author, reason, task_ids=task_ids)
-    if not result.get("idempotent"):
-        _mirror(author, "FORMALIZATION REPLAN REQUESTED", reason)
-    return result
+    return _server_core.request_rechunk(_hooks, solve_state, author, reason, task_ids)
 
 
 def submit_representation_review(author: str, task_id: str, review: RepresentationReview) -> dict:
     """Submit evidence for the exact input assigned to this fresh representation reviewer."""
-    with _merge_lock():
-        return solve_representation.submit_representation_review(
-            FORUM_DIR, _author(author), task_id, RepresentationReview.model_validate(review).model_dump(),
-        )
+    return _server_core.submit_representation_review(_hooks, solve_representation, author, task_id, review)
 
 
 def submit_source_diagnosis(author: str, issue_id: str, review: SourceDiagnosis) -> dict:
     """Diagnose paper versus encoding defects; changed paper bytes still need solution review."""
-    with _merge_lock():
-        return solve_representation.submit_source_diagnosis(
-            FORUM_DIR, _author(author), issue_id, SourceDiagnosis.model_validate(review).model_dump(),
-        )
+    return _server_core.submit_source_diagnosis(_hooks, solve_representation, author, issue_id, review)
 
 
 def submit_formalization_verdict(
@@ -2062,19 +1347,10 @@ def submit_formalization_verdict(
     Approval remains pending until the controller verifies that source bytes are unchanged.
     Optional representation_repairs route focused v3 lean_reopen work; they never approve outputs.
     """
-    author = _author(author)
-    if representation_repairs is not None and not isinstance(representation_repairs, list):
-        raise ValueError("representation_repairs must be a list")
-    repairs = ([RepresentationRepairRequest.model_validate(row).model_dump()
-                for row in representation_repairs] if representation_repairs is not None else None)
-    result = solve_state.submit_critic_verdict(
-        FORUM_DIR, author, verdict, summary,
-        review=SemanticReview.model_validate(review).model_dump(),
-        reopen_tasks=reopen_tasks, evidence=evidence,
-        representation_repairs=repairs,
+    return _server_core.submit_formalization_verdict(
+        _hooks, solve_state, author, verdict, summary, review, reopen_tasks, evidence,
+        representation_repairs,
     )
-    _mirror(author, f"FORMALIZATION VERDICT: {verdict}", summary)
-    return result
 
 
 def _source_path(author: str, path: str, *, default: str) -> Path:
@@ -2632,7 +1908,6 @@ def reopen_solving(author: str, reason: str) -> dict:
     return result
 
 
-
 def solve_brief(author: str, task_id: str = "") -> str:
     """Return the current phase's bounded solve memory without changing forums."""
     if PROFILE in {"solving", "solution_review", "retrospective"}:
@@ -2716,6 +1991,7 @@ def run(forum_dir: Path, project_root: Path, profile: str) -> None:
 
 
 def main() -> None:
+    """Read the command arguments and start the Forum server for the selected profile."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--forum-dir", type=Path, required=True)
     parser.add_argument("--project-root", type=Path, required=True)

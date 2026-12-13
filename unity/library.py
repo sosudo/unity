@@ -1,9 +1,4 @@
-"""Read the global Unity library (~/.unity/library/) for injection into agent prompts.
-
-The library is the shared, cross-run knowledge store the retrospective phase writes to:
-tactics/, lemmas/, references/, and subagents/. `library_context()` is injected into every
-agent's system prompt; `library_subagents()` is registered per backend by the spawners.
-Ported from unity_agent.pipeline (_load_library_context / _load_library_subagents)."""
+"""Read the shared Unity library for agent instructions and subagent definitions."""
 
 import re
 from pathlib import Path

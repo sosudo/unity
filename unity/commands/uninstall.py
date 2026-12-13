@@ -1,3 +1,5 @@
+"""Ask for confirmation before you use uv to remove Unity."""
+
 import subprocess
 import asyncclick as click
 

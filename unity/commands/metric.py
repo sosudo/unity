@@ -1,3 +1,5 @@
+"""Manage metric definitions for Optimize in the project directory."""
+
 import shutil
 from pathlib import Path
 

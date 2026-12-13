@@ -1,9 +1,4 @@
-"""Opt-in execution options for the shared backend loops.
-
-No caller gets a policy implicitly. Pipeline policy owns permissions, local
-configuration and process receipts; this module does not select providers,
-change retries, or run another backend loop.
-"""
+"""Define the options that a pipeline can supply to the common agent launcher."""
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable

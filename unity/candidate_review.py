@@ -1,4 +1,4 @@
-"""Deterministic review of one immutable prove candidate declaration."""
+"""Check one proposed proof against the target declaration at a fixed Git revision."""
 
 from __future__ import annotations
 

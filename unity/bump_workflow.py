@@ -1,9 +1,7 @@
-"""Compiler-driven Bump controller. No original-meaning preservation contract.
-
-The controller owns configuration, builds and Git integration. Agents own leased
-files in private worktrees and communicate through the Bump Forum. This is the
-only workflow selected by ``unity bump``; legacy receipts are not reinterpreted.
+"""Control Bump configuration, builds and Git integration. Workers edit assigned files in private
+worktrees.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -30,6 +28,8 @@ _ASSISTANCE_SECONDS = 300.0
 from . import artifacts, bump_jobs, bump_worktree
 from .bump_spawn import BumpProviderCapacityError, SpawnCleanupError, spawn
 from .config import Paths
+from .core import workflow as _workflow_core
+from .core.workflow import stopped, write_json
 
 
 def paths_for(root):
@@ -99,10 +99,6 @@ def accepted_rename_paths(root, state, task):
     return aliases if set(aliases) == missing else {}
 
 
-def write_json(path, value):
-    artifacts._atomic_write(Path(path), (json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
-
-
 @contextmanager
 def merge_lock(paths):
     paths.forum.mkdir(parents=True, exist_ok=True)
@@ -114,10 +110,6 @@ def merge_lock(paths):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def stopped(paths):
-    return (paths.unity / "stop-requested").exists()
-
-
 def phase(paths, value):
     from . import bump_tasks
     with bump_tasks.transaction(paths.forum) as state:
@@ -127,19 +119,8 @@ def phase(paths, value):
 
 
 def mcp_servers(paths, profile):
-    servers = {
-        "unity-forum": {"command": sys.executable, "args": [
-            "-m", "unity.forum.bump_workflow_server", "--forum-dir", str(paths.forum),
-            "--project-root", str(paths.project_root), "--profile", profile]},
-        "lean-lsp": {"command": "uvx", "args": ["lean-lsp-mcp"]},
-    }
-    if os.environ.get("AXLE_API_KEY"):
-        servers["axle"] = {"command": "uvx", "args": ["--from", "axiom-axle-mcp", "axle-mcp-server"],
-                           "env": {"AXLE_API_KEY": os.environ["AXLE_API_KEY"]}}
-    if os.environ.get("ARISTOTLE_API_KEY"):
-        servers["aristotle"] = {"command": sys.executable, "args": ["-m", "unity.aristotle"],
-                                "env": {"ARISTOTLE_API_KEY": os.environ["ARISTOTLE_API_KEY"]}}
-    return servers
+    """Select the Bump Forum server for this profile."""
+    return _workflow_core.mcp_servers(paths, profile, "unity.forum.bump_workflow_server")
 
 
 def runtime_env(paths, author, task_id, profile, config, *, session_token=None):
@@ -179,12 +160,8 @@ def runtime_env(paths, author, task_id, profile, config, *, session_token=None):
 
 
 def task_worktree(paths, author, task_id):
-    """A new owned attempt never resets or discards another attempt's work."""
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", author)
-    name = safe + "-" + uuid.uuid4().hex[:12]
-    tree = bump_worktree.create_worktree(name, paths.project_root)
-    bump_worktree.symlink_lake_cache(tree, paths.project_root)
-    return tree
+    """Create a separate Bump worktree for this task."""
+    return _workflow_core.task_worktree(bump_worktree, paths, author)
 
 
 async def stop_worker(task, interrupt, *, grace=5.0, hard=35.0):
@@ -355,21 +332,10 @@ class Controller:
         return {**result, "config_revision": state["config"]["revision"]}
 
     async def checked_job(self, function, *args, **kwargs):
-        """Stop markers remain observable during captured builds/integration."""
-        def execute():
-            with bump_jobs.cancellation_scope(self.build_cancel):
-                return function(*args, **kwargs)
-        job = asyncio.create_task(asyncio.to_thread(execute))
-        try:
-            while not job.done():
-                if stopped(self.paths):
-                    self.build_cancel.set()
-                await asyncio.wait({job}, timeout=0.1)
-            return await job
-        except asyncio.CancelledError:
-            self.build_cancel.set()
-            await asyncio.shield(job)
-            raise
+        """Run a Bump job and check for stop requests."""
+        return await _workflow_core.checked_job(
+            self, bump_jobs, lambda: stopped(self.paths), function, args, kwargs,
+        )
 
     async def worker(self, agent, task_id, tree, profile, interrupt):
         state = self.state()

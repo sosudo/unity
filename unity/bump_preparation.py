@@ -1,7 +1,5 @@
-"""Original/target preparation for the declaration migration workflow.
-
-Only this adapter changes the requested toolchain and package configuration.
-Workers inherit the sealed target environment from the copied Bump workflow.
+"""Prepare the original and target projects for declaration migration. Set the target toolchain and
+package configuration.
 """
 from __future__ import annotations
 

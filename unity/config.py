@@ -1,4 +1,4 @@
-"""Locate the project's `.unity/` directory and load its settings."""
+"""Find the .unity directory and read the project settings."""
 
 from dataclasses import dataclass
 from pathlib import Path

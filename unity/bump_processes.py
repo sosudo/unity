@@ -1,4 +1,4 @@
-"""Read-only restart closure checks for compiler-driven Bump owned jobs."""
+"""Check the Bump process records before a restart. Do not change the records."""
 from __future__ import annotations
 
 import hashlib

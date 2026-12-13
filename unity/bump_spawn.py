@@ -1,10 +1,4 @@
-"""Bump-owned agent launcher, copied from the working formalization backend.
-
-Each agent's credentials are turned into a per-process env here and handed only
-to that agent's child — os.environ is never mutated, so a mixed roster can run
-concurrently under asyncio.gather. Callers use this module's spawn(); its backend
-helpers are independent copies, not the solve/prove launch implementation.
-"""
+"""Start Bump agents with separate process environments. Give each agent only its own credentials."""
 
 import asyncio
 import hashlib
@@ -13,13 +7,20 @@ import os
 import signal
 import sys
 import tempfile
-import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
 from rich.console import Console
 
 from .roster import Agent
+from .core import spawn as _spawn_core
+from .core.spawn import (
+    _agent_env, _drain_spawn_cleanup, _idle_guard, _max_retries,
+    _record_process_group_closed, _retry_sleep, _sum_usage, _ts, _worktree_prompt,
+    _write_codex_agents,
+)
+
+_hooks = sys.modules[__name__]
 
 _console = Console()
 
@@ -48,15 +49,7 @@ class _CompletionCallbackError(Exception):
 
 async def _completion_feedback(callback: CompletionCallback, final: str | None,
                                cwd: Path) -> str | None:
-    if _stop_requested(cwd):
-        return None
-    try:
-        feedback = await callback(final)
-        if feedback is not None and not isinstance(feedback, str):
-            raise TypeError("completion feedback must be a string or None")
-    except Exception as exc:
-        raise _CompletionCallbackError(exc) from exc
-    return None if _stop_requested(cwd) else feedback
+    return await _spawn_core._completion_feedback(_hooks, callback, final, cwd)
 
 
 def _worktree_write_roots(cwd: Path) -> tuple[Path, ...]:
@@ -66,47 +59,7 @@ def _worktree_write_roots(cwd: Path) -> tuple[Path, ...]:
     package links: granting their parent would also grant writes to main source.
     This isolates source edits, not mutually distrustful agents' shared state.
     """
-    import shutil
-    import subprocess
-    from .config import find_unity_dir
-
-    cwd = Path(cwd).resolve()
-    unity = find_unity_dir(cwd)
-    if unity is None or unity.resolve().parent == cwd:
-        return ()
-    unity = unity.resolve()
-    git = subprocess.run(
-        ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
-        cwd=cwd, capture_output=True, text=True, check=True,
-    )
-    git_dir, common = (Path(line).resolve() for line in git.stdout.splitlines())
-    # Candidate commits share Git objects/refs/maintenance locks with main.
-    # Grant metadata, never the enclosing source checkout.
-    roots = [cwd, unity, git_dir, common]
-    packages = cwd / ".lake" / "packages"
-    if packages.is_dir():
-        roots.append(packages.resolve())
-    # `unity mcp` uses uvx for local services; keep its existing global cache.
-    uv = shutil.which("uv")
-    if uv:
-        cache = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, check=True)
-        roots.append(Path(cache.stdout.strip()).resolve())
-    if any(path != cwd and cwd.is_relative_to(path) for path in roots):
-        raise ValueError("bump shared write access cannot include the source checkout")
-    return tuple(dict.fromkeys(roots))
-
-
-def _worktree_prompt(cwd: Path) -> str:
-    return (
-        f"\n\nWORKTREE WRITE POLICY: Your source workspace is exactly {Path(cwd).resolve()}. "
-        "Use this directory as workdir/cwd for every shell command and Lean tool. "
-        "Keep all source edits and scratch proofs here. Main and other agents' worktrees "
-        "are read-only to you, including through absolute paths, ../ paths, and symlinks. "
-        "Shared runtime/build directories exist for Unity tools, not as alternate source "
-        "workspaces. Use the Forum tools for shared state, candidate submission, and sync; "
-        "Unity alone integrates candidates into main. If a write is denied, correct its "
-        "destination or report the blocker; do not disable or bypass the restriction."
-    )
+    return _spawn_core._worktree_write_roots('bump', cwd)
 
 
 # ── env (per-agent, never global) ──────────────────────────────────────────────
@@ -147,22 +100,9 @@ def bump_mcp_with_runtime_env(
     Never forward the whole worker environment (which contains credentials) or
     alter shared mappings; retain each service's explicitly configured keys.
     """
-    result = servers
-    for name, env_keys in (
-        ("lean-lsp", _BUMP_MCP_ENV_KEYS),
-        ("axle", _BUMP_UVX_ENV_KEYS),
-        ("unity-forum", _BUMP_MCP_ENV_KEYS),
-    ):
-        server = servers.get(name)
-        if not server or not server.get("command"):
-            continue
-        server_env = {
-            key: value for key, value in (server.get("env") or {}).items()
-            if key not in env_keys
-        }
-        server_env.update({key: environ[key] for key in env_keys if key in environ})
-        result = {**result, name: {**server, "env": server_env}}
-    return result
+    return _spawn_core.formal_mcp_with_runtime_env(
+        _BUMP_MCP_ENV_KEYS, _BUMP_UVX_ENV_KEYS, servers, environ,
+    )
 
 
 # Audited names from BUMP_{LEAN,AXLE,ARISTOTLE}_TOOLS.md. A newly installed
@@ -255,20 +195,7 @@ def _bump_codex_policy_overrides(
     policy: dict[str, tuple[str, ...]], mcp_servers: dict,
 ) -> tuple[str, ...]:
     """Pin scoped approval above project config, without changing shell approvals."""
-    overrides = []
-    for name, names in policy.items():
-        # These identifiers came from the fixed catalog, not user text. Bare
-        # TOML keys also match Codex's dotted CLI override parser exactly.
-        prefix = "mcp_servers." + name
-        overrides.extend((
-            prefix + ".command=" + json.dumps(mcp_servers[name]["command"]),
-            prefix + ".args=" + json.dumps(mcp_servers[name]["args"]),
-            prefix + ".enabled_tools=" + json.dumps(names),
-            prefix + '.default_tools_approval_mode="prompt"',
-        ))
-        overrides.extend(prefix + ".tools." + tool + '.approval_mode="approve"'
-                         for tool in names)
-    return tuple(overrides)
+    return _spawn_core._codex_policy_overrides(policy, mcp_servers)
 
 
 def _bump_codex_shell_overrides(environ: Mapping[str, str]) -> tuple[str, ...]:
@@ -277,38 +204,6 @@ def _bump_codex_shell_overrides(environ: Mapping[str, str]) -> tuple[str, ...]:
         "shell_environment_policy.set." + key + "=" + json.dumps(environ[key])
         for key in _BUMP_MCP_ENV_KEYS if key in environ
     )
-
-
-def _agent_env(
-    agent: Agent,
-    codex_home: Path | None = None,
-    env_overrides: dict[str, str] | None = None,
-) -> dict[str, str]:
-    if agent.backend == "claude_code":
-        # Override keys only; the SDK merges these into the CLI child it spawns.
-        # All three model slots are pinned to agent.model so routing can't cross agents.
-        env = {k: v for k, v in {
-            "ANTHROPIC_BASE_URL": agent.base_url,
-            "ANTHROPIC_API_KEY": agent.api_key,
-            "ANTHROPIC_AUTH_TOKEN": agent.auth_token,
-            "ANTHROPIC_DEFAULT_OPUS_MODEL": agent.model,
-            "ANTHROPIC_DEFAULT_SONNET_MODEL": agent.model,
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": agent.model,
-            "UNITY_AGENT_NAME": agent.name,
-        }.items() if v}
-        env.update(env_overrides or {})
-        return env
-
-    # codex: the child env is replaced wholesale, so start from os.environ and
-    # isolate creds + config under a per-agent CODEX_HOME.
-    env = dict(os.environ)
-    if agent.api_key:
-        env["CODEX_API_KEY"] = agent.api_key
-    if codex_home is not None:
-        env["CODEX_HOME"] = str(codex_home)
-    env["UNITY_AGENT_NAME"] = agent.name
-    env.update(env_overrides or {})
-    return env
 
 
 def _process_group_wrapper(executable: Path, directory: Path, label: str) -> tuple[Path, Path]:
@@ -358,101 +253,22 @@ def _process_group_wrapper(executable: Path, directory: Path, label: str) -> tup
     return wrapper, pid_file
 
 
-def _record_process_group_closed(pid_file: Path, pgid: int) -> None:
-    """Retain immutable birth evidence and append closure only after observation."""
-    breadcrumb = pid_file.with_suffix(".receipt")
-    if not breadcrumb.exists():
-        return  # Older/non-workflow spawns did not request persistent receipts.
-    path = Path(breadcrumb.read_text().strip())
-    if not path.is_absolute() or path.resolve() != path or not path.is_file():
-        raise RuntimeError("owned process receipt path changed")
-    data = path.read_bytes()
-    receipt = json.loads(data)
-    if receipt.get("pgid") != pgid or receipt.get("pid") != pgid or receipt.get("sid") != pgid:
-        raise RuntimeError("owned process receipt identity mismatch")
-    closed = path.with_suffix(".closed.json")
-    value = {"receipt_sha256": hashlib.sha256(data).hexdigest(), "pgid": pgid,
-             "closed_at": time.time(), "group_empty": True}
-    try:
-        fd = os.open(closed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        prior = json.loads(closed.read_text())
-        if prior.get("receipt_sha256") != value["receipt_sha256"] or not prior.get("group_empty"):
-            raise RuntimeError("owned process closure receipt mismatch")
-        return
-    with os.fdopen(fd, "w") as handle:
-        json.dump(value, handle, sort_keys=True)
-        handle.flush()
-        os.fsync(handle.fileno())
-
-
 _PROCESS_GROUP_CLOSE_TIMEOUT = 1.0
 _PROCESS_GROUP_POLL_SECONDS = 0.01
 
 
 def _process_group_alive(pgid: int) -> bool:
-    """Observe running group members; zombies are closed, not retained work."""
-    proc = Path('/proc')
-    if sys.platform.startswith('linux') and proc.is_dir():
-        for directory in proc.iterdir():
-            if not directory.name.isdecimal():
-                continue
-            try:
-                fields = (directory / 'stat').read_text().rsplit(')', 1)[1].split()
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-            except PermissionError:
-                # Inaccessible unrelated processes must not obscure our group.
-                try:
-                    if os.getpgid(int(directory.name)) != pgid:
-                        continue
-                except ProcessLookupError:
-                    continue
-                raise
-            if int(fields[2]) == pgid and fields[0] not in {'Z', 'X'}:
-                return True
-        return False
-    # POSIX hosts without procfs still need an observed non-zombie drain.
-    import subprocess
-    result = subprocess.run(['ps', '-e', '-o', 'pgid=,stat='],
-                            capture_output=True, text=True, check=True, timeout=0.25)
-    return any(int(fields[0]) == pgid and fields[1][0] not in {'Z', 'X'}
-               for line in result.stdout.splitlines() if len(fields := line.split()) >= 2)
+    """Check for a live process in the group."""
+    return _spawn_core._process_group_alive(_hooks, pgid)
 
 
 def _process_group_births(pgid: int) -> set[tuple[int, int]] | None:
-    """Linux birth anchors keep delayed signals off a reused numeric PGID."""
-    if not sys.platform.startswith('linux'):
-        return None
-    members = set()
-    for directory in Path('/proc').iterdir():
-        if not directory.name.isdecimal():
-            continue
-        try:
-            fields = (directory / 'stat').read_text().rsplit(')', 1)[1].split()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except PermissionError:
-            try:
-                if os.getpgid(int(directory.name)) != pgid:
-                    continue
-            except ProcessLookupError:
-                continue
-            raise
-        if int(fields[2]) == pgid and fields[0] not in {'Z', 'X'}:
-            members.add((int(directory.name), int(fields[19])))
-    return members
+    """Read the process IDs and start times for this group on Linux."""
+    return _spawn_core._process_group_births(_hooks, pgid)
 
 
 def _capture_process_group_births(pid_file: Path | None):
-    if pid_file is None or os.name != 'posix':
-        return None
-    try:
-        return _process_group_births(int(pid_file.read_text().strip()))
-    except FileNotFoundError:
-        return None
-    except Exception as exc:
-        raise SpawnCleanupError('owned process group birth could not be verified') from exc
+    return _spawn_core._capture_process_group_births(_hooks, pid_file)
 
 
 async def _terminate_process_group(pid_file: Path | None, *, captured_births=None) -> None:
@@ -463,71 +279,17 @@ async def _terminate_process_group(pid_file: Path | None, *, captured_births=Non
 
 
 async def _terminate_process_group_checked(pid_file: Path | None, *, captured_births=None) -> None:
-    if pid_file is None or os.name != "posix":
-        return
-    try:
-        pgid = int(pid_file.read_text().strip())
-    except FileNotFoundError:
-        return
-    if pgid <= 1 or pgid == os.getpgrp():
-        raise RuntimeError('refusing to terminate an unowned process group')
-    anchors = (_process_group_births(pgid) if captured_births is None
-               else set(captured_births))
-    for sig, delay in ((signal.SIGTERM, 0.25), (signal.SIGKILL, 0.0)):
-        members = _process_group_births(pgid)
-        if anchors is not None and members is not None:
-            if not anchors.intersection(members):
-                if members:
-                    raise RuntimeError('process group birth identity changed during cleanup')
-                break
-            # New children belong to this still-birth-anchored live group.
-            anchors.update(members)
-        if not _process_group_alive(pgid):
-            break
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            break
-        if delay:
-            await asyncio.sleep(delay)
-    # Signal delivery is asynchronous, including SIGKILL. Do not publish spawn
-    # completion or allow replacement until actual owned work has stopped.
-    deadline = asyncio.get_running_loop().time() + _PROCESS_GROUP_CLOSE_TIMEOUT
-    while _process_group_alive(pgid):
-        if asyncio.get_running_loop().time() >= deadline:
-            # Retain the breadcrumb if closure cannot be certified.
-            raise TimeoutError('owned process group did not stop after termination')
-        await asyncio.sleep(_PROCESS_GROUP_POLL_SECONDS)
-    _record_process_group_closed(pid_file, pgid)
-    pid_file.unlink(missing_ok=True)
+    return await _spawn_core._terminate_process_group_checked(
+        _hooks, pid_file, captured_births=captured_births,
+    )
 
 
 # ── stream helpers ──────────────────────────────────────────────────────────────
-
-async def _idle_guard(aiter, timeout: float):
-    """Yield from an async iterator, raising asyncio.TimeoutError if no item
-    arrives within `timeout` seconds (per-item idle, not total runtime)."""
-    it = aiter.__aiter__()
-    while True:
-        try:
-            item = await asyncio.wait_for(it.__anext__(), timeout)
-        except StopAsyncIteration:
-            return
-        yield item
 
 
 # Transient API failures are retried; the cap follows the MAX_ATTEMPTS env flag
 # (blank/unset = retry indefinitely). Rate limits get a short backoff; other
 # failures (overloads, dead providers) wait longer between attempts.
-def _max_retries() -> float:
-    return float(os.getenv("MAX_ATTEMPTS") or "inf")
-
-
-def _retry_sleep(exc) -> float:
-    s = str(exc).lower()
-    if "429" in s or "rate" in s or "too many" in s:
-        return 60.0
-    return 600.0
 
 
 # Signatures of permanent failures (dead CLI, bad/exhausted credentials): retrying
@@ -538,10 +300,7 @@ _PERMANENT = ("exit code 1", "usage limit", "upgrade to", "authentication", "una
 
 
 def _give_up(exc, attempt: int) -> bool:
-    s = str(exc).lower()
-    if any(sig in s for sig in _PERMANENT):
-        return attempt >= 2
-    return attempt >= _max_retries()
+    return _spawn_core._give_up(_hooks, exc, attempt)
 
 # Last-run accounting per agent name, harvested by spawn() into .unity/logs/run.jsonl
 # so benchmark runs can compare cost across rosters.
@@ -552,24 +311,11 @@ _delta_buf: dict[str, str] = {}
 
 
 def _emit_delta(name: str, delta: str) -> None:
-    buf = _delta_buf.get(name, "") + delta
-    while "\n" in buf or len(buf) >= 300:
-        cut = buf.find("\n") if "\n" in buf else 300
-        line, buf = buf[:cut], buf[cut:].lstrip("\n")
-        if line.strip():
-            _console.print(f"[dim]{_ts()} \\[{name}][/dim] {line[:300]}")
-    _delta_buf[name] = buf
+    return _spawn_core._emit_delta(_hooks, name, delta)
 
 
 def _flush_delta(name: str) -> None:
-    tail = _delta_buf.pop(name, "")
-    if tail.strip():
-        _console.print(f"[dim]{_ts()} \\[{name}][/dim] {tail[:300]}")
-
-
-def _ts() -> str:
-    import time
-    return time.strftime("%H:%M:%S")
+    return _spawn_core._flush_delta(_hooks, name)
 
 
 def _stop_requested(cwd) -> bool:
@@ -582,85 +328,11 @@ def _stop_requested(cwd) -> bool:
 def _tool_log(cwd, name: str, tool: str, detail: str = "") -> None:
     """Per-call tool telemetry → .unity/logs/tools.jsonl (best-effort)."""
     from .config import find_unity_dir
-    import json, time
-    u = find_unity_dir(Path(cwd)) if cwd else None
-    if u is None:
-        return
-    try:
-        logs = u / "logs"
-        logs.mkdir(exist_ok=True)
-        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "agent": name, "tool": tool}
-        if detail:
-            entry["detail"] = detail[:160]
-        with (logs / "tools.jsonl").open("a") as f:
-            f.write(json.dumps(entry) + "\n")
-    except OSError:
-        pass
+    return _spawn_core._tool_log(find_unity_dir, cwd, name, tool, detail)
 
 
 def _log(name: str, msg, cwd=None) -> None:
-    content = getattr(msg, "content", None)
-    if isinstance(content, list):  # AssistantMessage-like
-        for b in content:
-            text = getattr(b, "text", "")
-            if isinstance(text, str) and text.strip():
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] {text[:500]}")
-            elif getattr(b, "name", None):
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {b.name}[/cyan]")
-                _tool_log(cwd, name, b.name)
-        return
-    if type(msg).__name__ == "ResultMessage":
-        cost = getattr(msg, "total_cost_usd", None)
-        suffix = f" — ${cost:.4f}" if isinstance(cost, (int, float)) else ""
-        _console.print(f"[green]{_ts()} \\[{name}] ✓ done{suffix}[/green]")
-        return
-    method = getattr(msg, "method", None)
-    if method:  # codex Notification: typed payload objects
-        payload = getattr(msg, "payload", None)
-        if method == "item/agentMessage/delta":
-            # providers stream token-level deltas; buffer per agent and emit whole lines
-            delta = str(getattr(payload, "delta", "") or "")
-            buf = _delta_buf.get(name, "") + delta
-            while "\n" in buf or len(buf) >= 300:
-                cut = buf.find("\n") if "\n" in buf else 300
-                line, buf = buf[:cut], buf[cut:].lstrip("\n")
-                if line.strip():
-                    _console.print(f"[dim]{_ts()} \\[{name}][/dim] {line[:300]}")
-            _delta_buf[name] = buf
-        elif method == "item/started":
-            root = getattr(getattr(payload, "item", None), "root", None)
-            rtype = getattr(root, "type", "")
-            if rtype == "commandExecution":
-                cmd = str(getattr(root, "command", ""))
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {cmd[:160]}[/cyan]")
-                _tool_log(cwd, name, "shell", cmd)
-            elif rtype == "mcpToolCall":
-                server = str(getattr(root, "server", "") or "")
-                tool = str(getattr(root, "tool", "") or "")
-                label = f"{server}.{tool}".strip(".")
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {label}[/cyan]")
-                _tool_log(cwd, name, label)
-            elif rtype and rtype not in ("agentMessage", "reasoning", "error"):
-                _tool_log(cwd, name, rtype)
-        elif method in ("error", "turn/failed"):
-            payload_err = getattr(payload, "error", None)
-            msg_txt = (getattr(payload_err, "message", None) or getattr(payload, "message", None)
-                       or str(payload)[:200])
-            _console.print(f"[red]{_ts()} \\[{name}] ✗ {method}: {str(msg_txt)[:300]}[/red]")
-        elif method == "turn/completed":
-            tail = _delta_buf.pop(name, "")
-            if tail.strip():
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] {tail[:300]}")
-            status = getattr(getattr(payload, "turn", None), "status", None)
-            status = getattr(status, "value", status)
-            if status == "completed":
-                _console.print(f"[green]{_ts()} \\[{name}] ✓ turn complete[/green]")
-            else:
-                _console.print(f"[yellow]{_ts()} \\[{name}] turn ended: {status or 'unknown'}[/yellow]")
-        return
-    text = getattr(msg, "text", None) or getattr(msg, "message", None)
-    if text:
-        _console.print(f"[dim]{_ts()} \\[{name}][/dim] {str(text)[:500]}")
+    return _spawn_core._managed_log(_hooks, name, msg, cwd)
 
 
 # ── backends ────────────────────────────────────────────────────────────────────
@@ -919,22 +591,6 @@ def _write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
     return provider
 
 
-def _write_codex_agents(home: Path, subagents) -> None:
-    """Register subagents as codex custom-agent TOMLs under CODEX_HOME/agents/."""
-    if not subagents:
-        return
-    adir = home / "agents"
-    adir.mkdir(parents=True, exist_ok=True)
-    for s in subagents:
-        body = s["prompt"].replace('"""', '\\"\\"\\"')
-        toml = (
-            f'name = "{s["name"]}"\n'
-            f'description = "{s["description"]}"\n'
-            f'developer_instructions = """\n{body}\n"""\n'
-        )
-        (adir / f'{s["name"]}.toml').write_text(toml)
-
-
 # Some custom Responses providers do not expose native MCP. The documented
 # shell bridge remains a transport fallback, not a way around a denied call.
 _BUMP_CODEX_MCP_NOTE = (
@@ -985,22 +641,6 @@ _CODEX_CANCELLED_CLOSE_TIMEOUT = 0.25
 _CODEX_NOTIFICATION_DRAIN_TIMEOUT = 1.0
 
 
-async def _drain_spawn_cleanup(cleanup) -> None:
-    """Finish mandatory cleanup before cancellation/accounting can escape."""
-    task = asyncio.create_task(cleanup)
-    interrupted = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            interrupted = True
-    # A closure failure takes precedence over cancellation: otherwise the
-    # controller could regard retained execution as a cancelled/eligible worker.
-    task.result()
-    if interrupted:
-        raise asyncio.CancelledError
-
-
 async def _close_codex_bounded(codex) -> None:
     # Already-cancelled workers must not start another full 15s close wait:
     # the controller's hard cancellation drain is only 10s. Still start SDK
@@ -1015,111 +655,17 @@ async def _close_codex_bounded(codex) -> None:
 
 
 async def _cleanup_codex_attempt(codex, interrupt_task, pid_file) -> None:
-    births = None
-    try:
-        births = _capture_process_group_births(pid_file)
-        if interrupt_task is not None:
-            interrupt_task.cancel()
-            await asyncio.gather(interrupt_task, return_exceptions=True)
-        # Leave slow close cancellable. Shield only mandatory group cleanup,
-        # so a cancelled worker cannot retain its server or delay the controller
-        # by another full close timeout.
-        await _close_codex_bounded(codex)
-    finally:
-        await _drain_spawn_cleanup(_terminate_process_group(pid_file, captured_births=births))
+    return await _spawn_core._cleanup_codex_attempt(_hooks, codex, interrupt_task, pid_file)
 
 
-async def _codex_notifications(
-    handle, codex, idle_timeout: float, stream_started: asyncio.Event,
-    pid_file: Path | None = None,
-):
-    """Yield Codex notifications without cancelling its blocking queue waiter.
-
-    AsyncTurnHandle.stream delegates each queue read through asyncio.to_thread.
-    Shielding the __anext__ task keeps outer cancellation and idle timeouts from
-    abandoning that executor thread. On either path, close the transport while
-    the stream is still registered, wait for the queue read to wake, and only then
-    close the generator (which unregisters the queue).
-    """
-    stream = handle.stream()
-    pending = None
-    try:
-        while True:
-            pending = asyncio.create_task(stream.__anext__())
-            if not stream_started.is_set():
-                # Let AsyncTurnHandle.stream synchronously register its queue before
-                # an already-set interrupt event is allowed to close the transport.
-                await asyncio.sleep(0)
-                stream_started.set()
-            try:
-                note = await asyncio.wait_for(
-                    asyncio.shield(pending), timeout=idle_timeout
-                )
-            except StopAsyncIteration:
-                pending = None
-                return
-            pending = None
-            yield note
-    finally:
-        aborting = pending is not None and not pending.done()
-        births = None
-        try:
-            if aborting:
-                births = _capture_process_group_births(pid_file)
-                await _close_codex_bounded(codex)
-        finally:
-            async def drain_stream() -> None:
-                failure = None
-                try:
-                    if aborting:
-                        # Terminate owned transport/children before draining the
-                        # SDK's shielded, thread-backed Queue.get waiter. Never
-                        # unregister its queue while that read is still blocked.
-                        await _terminate_process_group(pid_file, captured_births=births)
-                except SpawnCleanupError as exc:
-                    failure = exc
-                if pending is not None:
-                    done, _ = await asyncio.wait(
-                        {pending}, timeout=_CODEX_NOTIFICATION_DRAIN_TIMEOUT,
-                    )
-                    if not done:
-                        # Keep the queue registered and its reader intact. A
-                        # retained transport is fatal, not an unbounded cleanup
-                        # wait or permission to replace this worker.
-                        pending.add_done_callback(
-                            lambda task: None if task.cancelled() else task.exception()
-                        )
-                        raise SpawnCleanupError('Codex notification reader did not drain') from failure
-                    await asyncio.gather(pending, return_exceptions=True)
-                await stream.aclose()
-                if failure is not None:
-                    raise failure
-
-            await _drain_spawn_cleanup(drain_stream())
+_codex_notifications = _spawn_core.managed_codex_notifications(_hooks)
 
 
 def _bump_codex_reasoning_effort(agent_name: str, value: str | None) -> str | None:
-    """Resolve the optional BUMP effort from a scalar or agent-name JSON map."""
-    if value is None or not value.strip():
-        return None
-    from openai_codex.types import ReasoningEffort
+    """Get the Codex reasoning effort for one Bump agent."""
+    from .core.effort import codex_reasoning_effort
 
-    allowed = {effort.value for effort in ReasoningEffort}
-    value = value.strip()
-    if value.startswith("{"):
-        try:
-            mapping = json.loads(value)
-        except ValueError as exc:
-            raise ValueError("UNITY_BUMP_CODEX_REASONING_EFFORT must be an effort or JSON map") from exc
-        if (not isinstance(mapping, dict) or any(
-            not isinstance(name, str) or not name or not isinstance(effort, str)
-            or effort not in allowed for name, effort in mapping.items()
-        )):
-            raise ValueError("UNITY_BUMP_CODEX_REASONING_EFFORT contains an invalid agent or effort")
-        return mapping.get(agent_name, mapping.get("*"))
-    if value not in allowed:
-        raise ValueError("UNITY_BUMP_CODEX_REASONING_EFFORT contains an invalid effort")
-    return value
+    return codex_reasoning_effort("UNITY_BUMP_CODEX_REASONING_EFFORT", agent_name, value)
 
 
 async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path,
@@ -1502,19 +1048,6 @@ async def antigravity_spawner(agent: Agent, system_prompt: str, prompt: str, cwd
                 await proc.wait()
 
 
-def _sum_usage(previous, current):
-    """Accumulate independent CLI-turn usage without assuming a provider schema."""
-    if current is None:
-        return previous
-    if isinstance(previous, dict) and isinstance(current, dict):
-        return {key: _sum_usage(previous.get(key), current.get(key))
-                for key in previous.keys() | current.keys()}
-    if (isinstance(previous, (int, float)) and not isinstance(previous, bool)
-            and isinstance(current, (int, float)) and not isinstance(current, bool)):
-        return previous + current
-    return current
-
-
 # ── dispatch ──────────────────────────────────────────────────────────────────
 
 def _write_run_log(
@@ -1525,48 +1058,12 @@ def _write_run_log(
 ) -> None:
     """Append per-agent run accounting to .unity/logs/run.jsonl (best-effort)."""
     from .config import find_unity_dir
-    import json, time
-    unity = find_unity_dir(Path(cwd))
-    if unity is None:
-        return
-    try:
-        logs = unity / "logs"
-        logs.mkdir(exist_ok=True)
-        entry = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "agent": agent.name, "model": agent.model, "backend": agent.backend,
-            "seconds": round(seconds, 1),
-            **_last_run_stats.pop(agent.name, {}),
-        }
-        if log_context:
-            entry["context"] = dict(log_context)
-        with (logs / "run.jsonl").open("a") as f:
-            f.write(json.dumps(entry) + "\n")
-    except OSError:
-        pass
+    return _spawn_core._write_run_log(_hooks, find_unity_dir, agent, cwd, seconds, log_context)
 
 
 def _bump_external_tools_prompt(mcp_servers: dict) -> str:
     """Describe configured formalizing tools without exposing credentials."""
-    prompt_dir = Path(__file__).parent / "prompts"
-    enabled = [
-        name for name in ("axle", "aristotle")
-        if name in mcp_servers
-    ]
-    sections = [
-        "External services enabled for this run: "
-        + (", ".join(enabled) or "none")
-        + ".",
-        "Tool availability does not change your phase's permissions "
-        "or Unity's verification requirements.",
-    ]
-    if "lean-lsp" in mcp_servers:
-        sections.append((prompt_dir / "BUMP_LEAN_TOOLS.md").read_text())
-    for name in enabled:
-        sections.append(
-            (prompt_dir / f"BUMP_{name.upper()}_TOOLS.md").read_text()
-        )
-    return "\n\n".join(sections)
+    return _spawn_core._external_tools_prompt(_hooks, 'BUMP', mcp_servers)
 
 
 async def spawn(agent: Agent, system_prompt: str, prompt: str, cwd: Path,

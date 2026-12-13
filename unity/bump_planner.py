@@ -1,7 +1,5 @@
-"""Compiler errors become independently scheduled declaration repair tasks.
-
-The immutable original obligation universe is larger than the active repair
-queue. A file is never a declaration task merely because it failed to compile.
+"""Use compiler errors to plan repairs for individual declarations. The repair list can omit
+declarations that need no changes.
 """
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Prove-only MCP bindings for the checkout used by an individual agent."""
+"""Connect the Lean language server to the agent worktree. Keep the shared Forum connection."""
 
 from pathlib import Path
 

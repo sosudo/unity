@@ -1,4 +1,4 @@
-"""Deterministic LeanArchitect setup for the prove pipeline."""
+"""Set up LeanArchitect for the Prove pipeline."""
 
 from pathlib import Path
 import re

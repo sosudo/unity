@@ -1,4 +1,4 @@
-"""On-demand source-issue repair turns, without a mandatory pipeline phase."""
+"""Run a source repair for Autoformalize only when an issue requires it."""
 
 from __future__ import annotations
 
@@ -6,15 +6,15 @@ import asyncio
 import json
 import os
 
+import sys
 from . import autoformalize_state, worktree
 from .autoformalize_orchestrator import _preamble, build_autoformalize_mcp, load_prompt, load_role_prompt, stop_requested
 from .autoformalize_spawn import spawn
 from .autoformalize_representation import source_diagnosis_input
+from .core import repairs as _repairs_core
+from .core.repairs import (repair_attempt_limit)
 
-
-def repair_attempt_limit() -> int | float:
-    value = os.getenv("MAX_ATTEMPTS", "").strip()
-    return int(value) if value else float("inf")
+_hooks = sys.modules[__name__]
 
 
 async def source_repair_turn(
@@ -22,89 +22,16 @@ async def source_repair_turn(
     *, interrupt_event: asyncio.Event | None = None,
 ) -> dict:
     """Atomically claim one issue and run exactly one outer repair attempt."""
-    from .autoformalize_runtime import _agent_runtime_env, _formal_worktree, forum_brief
+    from . import autoformalize_runtime
 
-    if stop_requested(paths.project_root):
-        return {"status": "stopped"}
-    claim = autoformalize_state.claim_source_issue(paths.forum, issue_id, agent.name, max_attempts)
-    if claim["status"] != "claimed":
-        return claim
-    error = ""
-    try:
-        state = autoformalize_state.load_state(paths.forum)
-        diagnosis = source_diagnosis_input(state, issue_id)
-        tree = _formal_worktree(paths.project_root, agent.name)
-        worktree.link_runtime_state(tree, paths.project_root)
-        worktree.symlink_lake_cache(tree, paths.project_root)
-        env = _agent_runtime_env(paths, state, agent.name)
-        env["UNITY_AUTOFORMALIZE_PROFILE"] = "source_repair"
-        system = (
-            _preamble(agent, roster, icrl_enabled=False)
-            + "\n" + load_role_prompt("SOURCE_REPAIR")
-            + "\n" + load_prompt("AUTOFORMALIZE_SOURCE_REPAIR_TOOLS")
-            + "\n" + forum_brief(paths, "source_repair", agent.name)
-        )
-        result = await spawn(
-            agent, system,
-            "Diagnose this exact reported issue before assuming the source is defective:\n"
-            + json.dumps(claim["issue"], sort_keys=True)
-            + "\nExact diagnosis input: " + json.dumps(diagnosis, sort_keys=True)
-            + "\nSubmit source diagnosis first: false alarm, encoding error, actual source defect, or uncertain. "
-              "Only a confirmed source defect calls for an evidence-backed source-repair proposal. "
-              "Never edit supplied source files or Lean project files during this repair turn. "
-              "Your worktree may contain an unfinished formalization; preserve it unchanged.",
-            tree, build_autoformalize_mcp(paths, "source_repair"),
-            interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
-            mcp_profile="autoformalize",
-            log_context={"command": "autoformalize", "run_id": state.get("run_id"),
-                         "phase": state["phase"], "role": "source_repair", "issue_id": issue_id,
-                         "attempt_id": claim["attempt_id"]},
-        )
-        if isinstance(result, BaseException):
-            error = f"{type(result).__name__}: {result}"
-    except asyncio.CancelledError:
-        error = "source repair interrupted"
-        raise
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-    finally:
-        issue = autoformalize_state.finish_source_repair_attempt(
-            paths.forum, issue_id, agent.name, claim["attempt_id"], error=error,
-        )
-    return {"status": "attempted", "issue": issue, "error": error}
+    return await _repairs_core.source_repair_turn(
+        _hooks, autoformalize_state, autoformalize_runtime, build_autoformalize_mcp, "autoformalize",
+        agent, roster, paths, issue_id, max_attempts, interrupt_event=interrupt_event,
+    )
 
 
 async def run_source_repairs(roster, paths, max_attempts, issue_ids=None) -> dict:
     """Rotate the existing roster over requested open issues; never run model rounds."""
-    allowed = set(issue_ids) if issue_ids is not None else None
-    agents = [roster.primary] + [a for a in roster.agents if a.name != roster.primary.name]
-    processed = set()
-    while not stop_requested(paths.project_root):
-        state = autoformalize_state.load_state(paths.forum)
-        issue = next((issue for issue in autoformalize_state.ready_source_issues(state)
-                      if issue["issue_id"] not in processed
-                      and (allowed is None or issue["issue_id"] in allowed)), None)
-        if issue is None:
-            break
-        issue_id = issue["issue_id"]
-        processed.add(issue_id)
-        exhausted = set()
-        for agent in agents:
-            while not stop_requested(paths.project_root):
-                result = await source_repair_turn(agent, roster, paths, issue_id, max_attempts)
-                status = result["status"]
-                if status == "exhausted":
-                    exhausted.add(agent.name)
-                    break
-                if status != "attempted" or result["issue"].get("status") != "open":
-                    break
-            state = autoformalize_state.load_state(paths.forum)
-            if not any(item["issue_id"] == issue_id for item in autoformalize_state.ready_source_issues(state)):
-                break
-        if len(exhausted) == len(agents):
-            autoformalize_state.mark_source_issue_unresolved(
-                paths.forum, issue_id, "Every configured agent exhausted its source-repair attempts",
-            )
-        if stop_requested(paths.project_root):
-            break
-    return autoformalize_state.load_state(paths.forum)
+    return await _repairs_core.run_source_repairs(
+        _hooks, autoformalize_state, roster, paths, max_attempts, issue_ids,
+    )

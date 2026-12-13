@@ -1,3 +1,5 @@
+"""Show the Unity version number."""
+
 import asyncclick as click
 
 from .. import __version__

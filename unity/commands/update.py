@@ -1,3 +1,5 @@
+"""Use uv to update the Unity installation."""
+
 import subprocess
 import asyncclick as click
 

@@ -1,21 +1,24 @@
-"""Optimize-owned durable coordination, not metric or proof acceptance.
-
-Source ranges are lexical scheduling hints.  Candidate correctness, actual Git
-patches and measurements are checked by the controller, never inferred from a
-worker saying that a task is complete.
+"""Store Optimize assignments and results. The controller checks each proposed change and its
+measurements.
 """
+
 from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
-import re
+from pathlib import Path
+import sys
 import tempfile
+
+from .core import tasks as _tasks_core
+from .core.tasks import _COMMAND, _IDENT, mask_source, now, relative_path
+
+_hooks = sys.modules[__name__]
+_DECL = set(_tasks_core.DECLARATIONS)
 
 SCHEMA = "metric-optimization-v1"
 STATE_FILE = "optimize-workflow.json"
@@ -48,22 +51,9 @@ def _plan_error(code: str, message: str, **collections):
     return PlanValidationError(code, message, **details)
 
 
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode()).hexdigest()
-
-
-def relative_path(value: str) -> str:
-    path = PurePosixPath(value)
-    if not value or path.is_absolute() or ".." in path.parts or str(path) == ".":
-        raise ValueError("expected a project-relative path")
-    if any(part in {".git", ".unity", ".lake"} for part in path.parts):
-        raise ValueError("internal project paths cannot be assigned")
-    return path.as_posix()
 
 
 def load(forum_dir: Path) -> dict:
@@ -403,100 +393,17 @@ def close_scoring_request(forum_dir: Path, request_id: str, status: str, reason:
     return result
 
 
-def mask_source(source: str) -> str:
-    """Blank nested comments and strings without moving declaration offsets."""
-    chars = list(source)
-    i, depth, string, quoted = 0, 0, False, False
-    while i < len(source):
-        ch, pair = source[i], source[i:i + 2]
-        if depth:
-            if pair == "/-":
-                chars[i:i + 2] = "  "; depth += 1; i += 2; continue
-            if pair == "-/":
-                chars[i:i + 2] = "  "; depth -= 1; i += 2; continue
-            if ch != "\n": chars[i] = " "
-        elif string:
-            if ch == "\\":
-                chars[i] = " "
-                if i + 1 < len(source):
-                    if source[i + 1] != "\n": chars[i + 1] = " "
-                    i += 2; continue
-            if ch == '"': string = False
-            if ch != "\n": chars[i] = " "
-        elif quoted:
-            if ch == "»": quoted = False
-        elif ch == "«": quoted = True
-        elif pair == "/-":
-            chars[i:i + 2] = "  "; depth = 1; i += 2; continue
-        elif pair == "--":
-            end = source.find("\n", i)
-            if end < 0: end = len(source)
-            chars[i:end] = " " * (end - i); i = end; continue
-        elif ch == '"': chars[i] = " "; string = True
-        i += 1
-    return "".join(chars)
-
-
-_IDENT = r"(?:«[^»\n]+»|[\w\u0080-\uffff][\w\u0080-\uffff'.]*)"
-_COMMAND = re.compile(
-    r"^\s*(?:@\[[^\n]*?\]\s*)*(?:(?:private|protected|noncomputable|unsafe|partial|local|scoped)\s+)*"
-    r"(?P<kind>theorem|lemma|def|abbrev|opaque|axiom|constant|instance|inductive|structure|class|example|"
-    r"namespace|section|end|mutual|import|open|variable|universe|set_option|attribute|export|"
-    r"syntax|macro_rules|macro|elab_rules|elab|notation|infixl|infixr|infix|prefix|postfix|initialize|#exit)"
-    r"(?=\s|$|\[|\(|:)(?P<rest>.*)$")
-_DECL = {"theorem", "lemma", "def", "abbrev", "opaque", "axiom", "constant", "instance",
-         "inductive", "structure", "class", "example", "initialize"}
+def _commands(lines):
+    """Find each command at the start of a line."""
+    return [(n, m) for n, line in enumerate(lines, 1) if (m := _COMMAND.match(line))]
 
 
 def scan_sources(root: Path, files) -> dict:
-    """Inventory all declarations, including compiling ones, without Lean calls."""
-    root = Path(root).resolve()
-    inventory = {"files": {}, "chunks": {}, "limitations": [
-        "Lexical declaration ranges are scheduling hints, not parsing, semantic or correctness evidence."]}
-    for value in sorted(files):
-        path = relative_path(str(value))
-        source_path = root / path
-        if not source_path.resolve().is_relative_to(root):
-            raise ValueError("source symlink escapes project")
-        source = source_path.read_text()
-        lines = mask_source(source).splitlines()
-        commands = [(n, m) for n, line in enumerate(lines, 1) if (m := _COMMAND.match(line))]
-        imports, namespace, blocks, mutual, counts = [], [], [], None, {}
-        exit_line = next((n for n, m in commands if m["kind"] == "#exit"), None)
-        for index, (line, match) in enumerate(commands):
-            kind, rest = match["kind"], match["rest"].strip()
-            if kind == "import":
-                if exit_line is None or line < exit_line: imports.extend(re.findall(_IDENT, rest))
-                continue
-            if kind in {"namespace", "section", "mutual"}:
-                name = re.match(_IDENT, rest)
-                blocks.append((kind, len(namespace), mutual))
-                if kind == "namespace" and name: namespace.append(name[0])
-                if kind == "mutual": mutual = "mutual-" + digest([path, line])[:16]
-                continue
-            if kind == "end":
-                if blocks:
-                    _, length, mutual = blocks.pop()
-                    namespace = namespace[:length]
-                continue
-            if kind not in _DECL: continue
-            name_match = re.match(_IDENT, rest)
-            name = name_match[0] if name_match else ""
-            if kind in {"example", "initialize"} or (kind == "instance" and (not name or rest.startswith(("[", "(", ":")))):
-                name = "<anonymous-" + kind + ">"
-            if not name: name = "<unparsed-" + kind + ">"
-            qualified = ".".join([*namespace, name])
-            counts[qualified] = counts.get(qualified, 0) + 1
-            key = "chunk-" + digest([path, qualified, counts[qualified]])[:20]
-            end = commands[index + 1][0] - 1 if index + 1 < len(commands) else len(lines)
-            inventory["chunks"][key] = {"chunk_id": key, "path": path, "name": qualified,
-                "kind": kind, "start_line": line, "end_line": max(line, end), "group_id": mutual,
-                "after_exit": exit_line is not None and line > exit_line,
-                "source_sha256": hashlib.sha256("\n".join(source.splitlines()[line - 1:end]).encode()).hexdigest(),
-                "status": "excluded" if exit_line is not None and line > exit_line else "pending"}
-        inventory["files"][path] = {"sha256": hashlib.sha256(source.encode()).hexdigest(),
-                                    "imports": sorted(set(imports)), "exit_line": exit_line}
-    return inventory
+    """List the source ranges for Optimize tasks."""
+    return _tasks_core.scan_sources(
+        _hooks, root, files, initial="pending", after_exit="excluded",
+        limitation="Lexical declaration ranges are scheduling hints, not parsing, semantic or correctness evidence.",
+    )
 
 
 def install_inventory(forum_dir: Path, inventory: dict) -> dict:

@@ -1,7 +1,5 @@
-"""Compact native declaration identities and dependencies for migration planning.
-
-This inventory schedules work; it never certifies successful migration. Detailed
-local meanings and trust are requested separately by the native final checker.
+"""Record declaration names and dependencies for the migration plan. The inventory cannot confirm a
+successful migration.
 """
 from __future__ import annotations
 

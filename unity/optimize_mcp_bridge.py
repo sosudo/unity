@@ -119,6 +119,7 @@ async def call_tool(server, tool, arguments, *, environ=None, cwd=None):
 
 
 def main(argv=None):
+    """Read the command arguments and call the selected Optimize tool."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["mcp"])
     parser.add_argument("server")

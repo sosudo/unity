@@ -1,10 +1,6 @@
-"""Aristotle MCP server — submit Lean proving jobs to Harmonic's Aristotle (v3) and poll them.
-
-Aristotle runs asynchronously with no push notifications, so the flow is:
-submit -> (keep working) -> poll aristotle_status (or bounded aristotle_wait) -> aristotle_result.
-
-A Project is RUNNING while Aristotle works and IDLE when it has finished; the granular work is
-its agent tasks. Auth is via the ARISTOTLE_API_KEY environment variable (read by aristotlelib)."""
+"""Use MCP to submit proof jobs to Aristotle and get their results. Check the job status before you
+request the results.
+"""
 
 import asyncio
 import time

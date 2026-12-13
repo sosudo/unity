@@ -1,8 +1,4 @@
-"""Optimize-owned worktree names, with shared Git mechanics only.
-
-Never reuse or prune another pipeline's branches, even for the same agent name.
-Completed worktrees are retained as evidence; explicit cleanup is a user action.
-"""
+"""Manage worktrees for Optimize only. Keep completed worktrees until the user removes them."""
 
 from pathlib import Path
 import json

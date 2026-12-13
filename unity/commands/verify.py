@@ -1,3 +1,5 @@
+"""Model the selected program properties and check them in Lean."""
+
 # prepare (if continue), semiformalize the source, explore for helpers, verify-critic loop, retrospect
 
 import os

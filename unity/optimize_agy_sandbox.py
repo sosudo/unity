@@ -1,10 +1,6 @@
-"""Whole-process read-only isolation for Optimize AGY scoring and review.
-
-This is not a launcher for other pipelines or ordinary Optimize writers. The
-outer Optimize process-group wrapper remains responsible for host birth/closure
-receipts. This wrapper changes only the child filesystem view and physical cwd.
-Network and authentication configuration are not changed. It does not claim to
-isolate mutually distrustful workers' shared Forum state or external services.
+"""Restrict file access for Antigravity during Optimize scoring and review. Keep the network and
+authentication settings unchanged. The parent process records when the child process starts and
+stops. Workers can still share Forum data.
 """
 
 from dataclasses import dataclass

@@ -1,15 +1,18 @@
-"""Exact accepted-paper input binding for solve formalization."""
+"""Check the accepted solution and its source files before Solve starts formalization."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
-import re
 import time
 import uuid
 
 from . import artifacts
+from .core import input as _input_core
+
+_hooks = sys.modules[__name__]
 
 
 def solve_paths(paths):
@@ -30,26 +33,9 @@ def store_bytes(
 
     This workflow owns binary ingestion; the shared text-artifact API is unchanged.
     """
-    if not isinstance(payload, bytes):
-        raise TypeError("artifact payload must be bytes")
-    kind = re.sub(r"\s+", "_", kind.strip().casefold())
-    if not kind:
-        raise ValueError("artifact kind must be non-empty")
-    digest = hashlib.sha256(payload).hexdigest()
-    artifact_id = "artifact-" + uuid.uuid4().hex[:12]
-    record = {
-        "artifact_id": artifact_id, "sha256": digest, "kind": kind,
-        "producer": producer.strip(), "source": source.strip(),
-        "bytes": len(payload), "lines": len(payload.decode("utf-8", errors="replace").splitlines()),
-        "created_at": time.time(), "metadata": metadata or {},
-    }
-    encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    with artifacts._store_lock(artifacts_dir):
-        blob = artifacts._blob_path(artifacts_dir, digest)
-        if not blob.exists():
-            artifacts._atomic_write(blob, payload)
-        artifacts._atomic_write(artifacts._record_path(artifacts_dir, artifact_id), encoded)
-    return record
+    return _input_core.store_bytes(
+        _hooks, artifacts_dir, payload, kind=kind, producer=producer, source=source, metadata=metadata,
+    )
 
 
 def source_digest(paths) -> str:

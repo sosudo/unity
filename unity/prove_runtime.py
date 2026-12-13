@@ -1,4 +1,4 @@
-"""Event-driven proving runtime built around authoritative Forum state."""
+"""Use Forum events to control the Prove workers and check their progress."""
 
 from __future__ import annotations
 
@@ -20,27 +20,10 @@ _console = Console()
 
 
 def _prove_codex_reasoning_effort(agent_name: str, value: str | None) -> str | None:
-    """Resolve a Prove effort setting from a scalar or an agent-name JSON map."""
-    if value is None or not value.strip():
-        return None
-    from openai_codex.types import ReasoningEffort
+    """Get the Codex reasoning effort for one Prove agent."""
+    from .core.effort import codex_reasoning_effort
 
-    allowed = {effort.value for effort in ReasoningEffort}
-    value = value.strip()
-    if value.startswith("{"):
-        try:
-            mapping = json.loads(value)
-        except ValueError as exc:
-            raise ValueError("UNITY_PROVE_CODEX_REASONING_EFFORT must be an effort or JSON map") from exc
-        if not isinstance(mapping, dict) or any(
-            not isinstance(name, str) or not name or not isinstance(effort, str)
-            or effort not in allowed for name, effort in mapping.items()
-        ):
-            raise ValueError("UNITY_PROVE_CODEX_REASONING_EFFORT contains an invalid agent or effort")
-        return mapping.get(agent_name, mapping.get("*"))
-    if value not in allowed:
-        raise ValueError("UNITY_PROVE_CODEX_REASONING_EFFORT contains an invalid effort")
-    return value
+    return codex_reasoning_effort("UNITY_PROVE_CODEX_REASONING_EFFORT", agent_name, value)
 
 
 def _prove_worktree(root: Path, unity_dir: Path, name: str, *, fresh: bool) -> Path:

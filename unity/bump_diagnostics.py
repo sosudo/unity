@@ -1,4 +1,4 @@
-"""Target compiler diagnostics used only to discover declaration repair work."""
+"""Read compiler errors to identify declarations that need repair."""
 from __future__ import annotations
 
 import difflib

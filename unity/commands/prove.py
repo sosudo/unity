@@ -1,3 +1,5 @@
+"""Run Prove on the selected Lean declarations and check the proposed proofs."""
+
 import os
 import json
 import asyncclick as click
@@ -9,11 +11,7 @@ from .. import prove_mcp, prove_state
 from ..prove_runtime import _prove_codex_reasoning_effort, run_prove_runtime
 from ..roster import load_roster
 from ..orchestrator import dispatch, build_mcp, load_prompt, toposort, mark_phase, stop_requested, resume_point, mark_done
-
-
-def _retrospective_enabled() -> bool:
-    """Retrospective is on by default and may be disabled for evaluation runs."""
-    return os.getenv("RETROSPECTIVE", "true").strip().lower() != "false"
+from ..core.command import (_retrospective_enabled)
 
 
 def _primary_env_overrides(roster) -> dict[str, dict[str, str]] | None:

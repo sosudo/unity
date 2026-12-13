@@ -1,8 +1,4 @@
-"""Solve formalization-owned dispatch and MCP configuration.
-
-Copied from the established autoformalize path. Informal solving retains its
-existing dispatcher; neither prove nor standalone autoformalize uses this copy.
-"""
+"""Assign Solve formalization workers and configure their MCP tools for the current phase."""
 
 import asyncio
 import os
@@ -14,15 +10,16 @@ from rich.console import Console
 from . import library
 from .solve_formal_spawn import solve_mcp_with_runtime_env, spawn
 from .orchestrator import load_prompt, mark_done, mark_phase, resume_point, stop_requested, toposort
+from .core import orchestrator as _orchestrator_core
+
+_hooks = sys.modules[__name__]
 
 _console = Console()
 
 
 def load_role_prompt(name: str) -> str:
     """Optional work roles are not phase transitions (nor shell-MCP profile changes)."""
-    if name != "SOURCE_REPAIR":
-        raise ValueError(f"unknown solve work role {name!r}")
-    return (Path(__file__).with_name("prompts") / "solve" / f"{name}.md").read_text()
+    return _orchestrator_core.load_role_prompt(_hooks, 'solve', name)
 
 
 def build_solve_formal_mcp(paths, profile: str) -> dict:
@@ -62,24 +59,9 @@ def build_solve_formal_mcp(paths, profile: str) -> dict:
     return solve_mcp_with_runtime_env(servers, os.environ)
 
 
-
 def _preamble(agent, roster, ranking=None, *, icrl_enabled=False) -> str:
-    """Describe the roster without ICRL incentives or dynamic rankings."""
-    team = "\n".join(
-        f"- {a.name}: {a.model} ({a.backend})"
-        f"{' [primary]' if a.is_primary else ''}"
-        for a in roster.agents
-    )
-    return (
-        f"You are agent '{agent.name}', running model '{agent.model}' "
-        f"(backend: {agent.backend}).\n"
-        f"You are collaborating with this team via the forum:\n{team}\n"
-        f"The primary agent is '{roster.primary.name}'.\n"
-        "Follow the current role's completion instructions. When formalizing, continue until your "
-        "current task work is complete or concretely blocked. Before ending a blocked formalizing "
-        "attempt, call yield_task with your task ID and reason; do not merely unclaim and repeat "
-        "the same blocker. Other roles follow their own reporting tools.\n\n"
-    )
+    """Describe the roles of the workers."""
+    return _orchestrator_core._preamble(agent, roster, ranking, icrl_enabled=icrl_enabled)
 
 
 async def dispatch(

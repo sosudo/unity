@@ -1,8 +1,5 @@
-"""Native Claude restrictions for optimize's private worktrees only.
-
-The Bash sandbox permits the controller-supplied runtime/cache paths; native
-file edits stay in the private source tree. MCP servers remain trusted Unity
-components, not children confined by Claude's Bash sandbox.
+"""Set Claude file permissions for each Optimize role. The Bash sandbox does not restrict the
+trusted MCP servers.
 """
 
 import json

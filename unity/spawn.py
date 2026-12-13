@@ -1,9 +1,5 @@
-"""Spawn one agent on its backend (claude_code or codex) and return its final text.
-
-Each agent's credentials are turned into a per-process env here and handed only
-to that agent's child — os.environ is never mutated, so a mixed roster can run
-concurrently under asyncio.gather. Callers use spawn(); the per-backend helpers
-(claude_spawner / codex_spawner) are the shared launch code.
+"""Start an agent with the selected provider and return its final text. Keep the credentials for
+each agent in its own process.
 """
 
 import asyncio
@@ -19,6 +15,12 @@ from rich.console import Console
 
 from .roster import Agent
 from .execution_policy import ExecutionPolicy
+from .core import spawn as _spawn_core
+from .core.spawn import (
+    _agent_env, _idle_guard, _max_retries, _process_group_wrapper, _retry_sleep, _ts, _write_codex_agents,
+)
+
+_hooks = sys.modules[__name__]
 
 
 class _PolicyCallbackError(Exception):
@@ -61,98 +63,16 @@ def solve_mcp_with_runtime_env(
     return {**servers, "lean-lsp": {**lean, "env": server_env}}
 
 
-def _agent_env(
-    agent: Agent,
-    codex_home: Path | None = None,
-    env_overrides: dict[str, str] | None = None,
-) -> dict[str, str]:
-    if agent.backend == "claude_code":
-        # Override keys only; the SDK merges these into the CLI child it spawns.
-        # All three model slots are pinned to agent.model so routing can't cross agents.
-        env = {k: v for k, v in {
-            "ANTHROPIC_BASE_URL": agent.base_url,
-            "ANTHROPIC_API_KEY": agent.api_key,
-            "ANTHROPIC_AUTH_TOKEN": agent.auth_token,
-            "ANTHROPIC_DEFAULT_OPUS_MODEL": agent.model,
-            "ANTHROPIC_DEFAULT_SONNET_MODEL": agent.model,
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL": agent.model,
-            "UNITY_AGENT_NAME": agent.name,
-        }.items() if v}
-        env.update(env_overrides or {})
-        return env
-
-    # codex: the child env is replaced wholesale, so start from os.environ and
-    # isolate creds + config under a per-agent CODEX_HOME.
-    env = dict(os.environ)
-    if agent.api_key:
-        env["CODEX_API_KEY"] = agent.api_key
-    if codex_home is not None:
-        env["CODEX_HOME"] = str(codex_home)
-    env["UNITY_AGENT_NAME"] = agent.name
-    env.update(env_overrides or {})
-    return env
-
-
-def _process_group_wrapper(executable: Path, directory: Path, label: str) -> tuple[Path, Path]:
-    """Wrap a CLI so its entire process tree has a solve-owned process group."""
-    wrapper = directory / f"{label}-group-wrapper"
-    pid_file = directory / f"{label}-group.pid"
-    wrapper.write_text(
-        f"#!{sys.executable}\n"
-        "import os, sys\n"
-        "os.setsid()\n"
-        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
-        f"os.execv({str(executable)!r}, [{str(executable)!r}, *sys.argv[1:]])\n"
-    )
-    wrapper.chmod(0o700)
-    return wrapper, pid_file
-
-
 async def _terminate_process_group(pid_file: Path | None) -> None:
-    if pid_file is None or os.name != "posix":
-        return
-    try:
-        pgid = int(pid_file.read_text().strip())
-    except (OSError, ValueError):
-        return
-    for sig, delay in ((signal.SIGTERM, 0.25), (signal.SIGKILL, 0.0)):
-        try:
-            os.killpg(pgid, sig)
-        except ProcessLookupError:
-            break
-        except PermissionError:
-            break
-        if delay:
-            await asyncio.sleep(delay)
-    pid_file.unlink(missing_ok=True)
+    return await _spawn_core._formal_terminate_process_group(pid_file)
 
 
 # ── stream helpers ──────────────────────────────────────────────────────────────
-
-async def _idle_guard(aiter, timeout: float):
-    """Yield from an async iterator, raising asyncio.TimeoutError if no item
-    arrives within `timeout` seconds (per-item idle, not total runtime)."""
-    it = aiter.__aiter__()
-    while True:
-        try:
-            item = await asyncio.wait_for(it.__anext__(), timeout)
-        except StopAsyncIteration:
-            return
-        yield item
 
 
 # Transient API failures are retried; the cap follows the MAX_ATTEMPTS env flag
 # (blank/unset = retry indefinitely). Rate limits get a short backoff; other
 # failures (overloads, dead providers) wait longer between attempts.
-def _max_retries() -> float:
-    return float(os.getenv("MAX_ATTEMPTS") or "inf")
-
-
-def _retry_sleep(exc) -> float:
-    s = str(exc).lower()
-    if "429" in s or "rate" in s or "too many" in s:
-        return 60.0
-    return 600.0
 
 
 # Signatures of permanent failures (dead CLI, bad/exhausted credentials): retrying
@@ -163,10 +83,7 @@ _PERMANENT = ("exit code 1", "usage limit", "upgrade to", "authentication", "una
 
 
 def _give_up(exc, attempt: int) -> bool:
-    s = str(exc).lower()
-    if any(sig in s for sig in _PERMANENT):
-        return attempt >= 2
-    return attempt >= _max_retries()
+    return _spawn_core._give_up(_hooks, exc, attempt)
 
 # Last-run accounting per agent name, harvested by spawn() into .unity/logs/run.jsonl
 # so benchmark runs can compare cost across rosters.
@@ -177,24 +94,11 @@ _delta_buf: dict[str, str] = {}
 
 
 def _emit_delta(name: str, delta: str) -> None:
-    buf = _delta_buf.get(name, "") + delta
-    while "\n" in buf or len(buf) >= 300:
-        cut = buf.find("\n") if "\n" in buf else 300
-        line, buf = buf[:cut], buf[cut:].lstrip("\n")
-        if line.strip():
-            _console.print(f"[dim]{_ts()} \\[{name}][/dim] {line[:300]}")
-    _delta_buf[name] = buf
+    return _spawn_core._emit_delta(_hooks, name, delta)
 
 
 def _flush_delta(name: str) -> None:
-    tail = _delta_buf.pop(name, "")
-    if tail.strip():
-        _console.print(f"[dim]{_ts()} \\[{name}][/dim] {tail[:300]}")
-
-
-def _ts() -> str:
-    import time
-    return time.strftime("%H:%M:%S")
+    return _spawn_core._flush_delta(_hooks, name)
 
 
 def _stop_requested(cwd) -> bool:
@@ -207,80 +111,11 @@ def _stop_requested(cwd) -> bool:
 def _tool_log(cwd, name: str, tool: str, detail: str = "") -> None:
     """Per-call tool telemetry → .unity/logs/tools.jsonl (best-effort)."""
     from .config import find_unity_dir
-    import json, time
-    u = find_unity_dir(Path(cwd)) if cwd else None
-    if u is None:
-        return
-    try:
-        logs = u / "logs"
-        logs.mkdir(exist_ok=True)
-        entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "agent": name, "tool": tool}
-        if detail:
-            entry["detail"] = detail[:160]
-        with (logs / "tools.jsonl").open("a") as f:
-            f.write(json.dumps(entry) + "\n")
-    except OSError:
-        pass
+    return _spawn_core._tool_log(find_unity_dir, cwd, name, tool, detail)
 
 
 def _log(name: str, msg, cwd=None) -> None:
-    content = getattr(msg, "content", None)
-    if isinstance(content, list):  # AssistantMessage-like
-        for b in content:
-            text = getattr(b, "text", "")
-            if isinstance(text, str) and text.strip():
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] {text[:500]}")
-            elif getattr(b, "name", None):
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {b.name}[/cyan]")
-                _tool_log(cwd, name, b.name)
-        return
-    if type(msg).__name__ == "ResultMessage":
-        cost = getattr(msg, "total_cost_usd", None)
-        suffix = f" — ${cost:.4f}" if isinstance(cost, (int, float)) else ""
-        _console.print(f"[green]{_ts()} \\[{name}] ✓ done{suffix}[/green]")
-        return
-    method = getattr(msg, "method", None)
-    if method:  # codex Notification: typed payload objects
-        payload = getattr(msg, "payload", None)
-        if method == "item/agentMessage/delta":
-            # providers stream token-level deltas; buffer per agent and emit whole lines
-            delta = str(getattr(payload, "delta", "") or "")
-            buf = _delta_buf.get(name, "") + delta
-            while "\n" in buf or len(buf) >= 300:
-                cut = buf.find("\n") if "\n" in buf else 300
-                line, buf = buf[:cut], buf[cut:].lstrip("\n")
-                if line.strip():
-                    _console.print(f"[dim]{_ts()} \\[{name}][/dim] {line[:300]}")
-            _delta_buf[name] = buf
-        elif method == "item/started":
-            root = getattr(getattr(payload, "item", None), "root", None)
-            rtype = getattr(root, "type", "")
-            if rtype == "commandExecution":
-                cmd = str(getattr(root, "command", ""))
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {cmd[:160]}[/cyan]")
-                _tool_log(cwd, name, "shell", cmd)
-            elif rtype == "mcpToolCall":
-                server = str(getattr(root, "server", "") or "")
-                tool = str(getattr(root, "tool", "") or "")
-                label = f"{server}.{tool}".strip(".")
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {label}[/cyan]")
-                _tool_log(cwd, name, label)
-            elif rtype and rtype not in ("agentMessage", "reasoning", "error"):
-                _tool_log(cwd, name, rtype)
-        elif method in ("error", "turn/failed"):
-            payload_err = getattr(payload, "error", None)
-            msg_txt = (getattr(payload_err, "message", None) or getattr(payload, "message", None)
-                       or str(payload)[:200])
-            _console.print(f"[red]{_ts()} \\[{name}] ✗ {method}: {str(msg_txt)[:300]}[/red]")
-        elif method == "turn/completed":
-            tail = _delta_buf.pop(name, "")
-            if tail.strip():
-                _console.print(f"[dim]{_ts()} \\[{name}][/dim] {tail[:300]}")
-            _console.print(f"[green]{_ts()} \\[{name}] ✓ turn complete[/green]")
-        return
-    text = getattr(msg, "text", None) or getattr(msg, "message", None)
-    if text:
-        _console.print(f"[dim]{_ts()} \\[{name}][/dim] {str(text)[:500]}")
+    return _spawn_core._formal_log(_hooks, name, msg, cwd)
 
 
 # ── backends ────────────────────────────────────────────────────────────────────
@@ -508,22 +343,6 @@ def _write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
     return provider
 
 
-def _write_codex_agents(home: Path, subagents) -> None:
-    """Register subagents as codex custom-agent TOMLs under CODEX_HOME/agents/."""
-    if not subagents:
-        return
-    adir = home / "agents"
-    adir.mkdir(parents=True, exist_ok=True)
-    for s in subagents:
-        body = s["prompt"].replace('"""', '\\"\\"\\"')
-        toml = (
-            f'name = "{s["name"]}"\n'
-            f'description = "{s["description"]}"\n'
-            f'developer_instructions = """\n{body}\n"""\n'
-        )
-        (adir / f'{s["name"]}.toml').write_text(toml)
-
-
 # codex >=0.117 does not expose MCP tools to custom Responses-API providers
 # (openai/codex#19871, #23186, #26977) — codex agents call them via `unity mcp` instead.
 _CODEX_MCP_NOTE = (
@@ -567,45 +386,7 @@ _CODEX_INTERRUPT_DRAIN_TIMEOUT = 20.0
 _CODEX_CLOSE_TIMEOUT = 15.0
 
 
-async def _codex_notifications(
-    handle, codex, idle_timeout: float, stream_started: asyncio.Event
-):
-    """Yield Codex notifications without cancelling its blocking queue waiter.
-
-    AsyncTurnHandle.stream delegates each queue read through asyncio.to_thread.
-    Shielding the __anext__ task keeps outer cancellation and idle timeouts from
-    abandoning that executor thread. On either path, close the transport while
-    the stream is still registered, wait for the queue read to wake, and only then
-    close the generator (which unregisters the queue).
-    """
-    stream = handle.stream()
-    pending = None
-    try:
-        while True:
-            pending = asyncio.create_task(stream.__anext__())
-            if not stream_started.is_set():
-                # Let AsyncTurnHandle.stream synchronously register its queue before
-                # an already-set interrupt event is allowed to close the transport.
-                await asyncio.sleep(0)
-                stream_started.set()
-            try:
-                note = await asyncio.wait_for(
-                    asyncio.shield(pending), timeout=idle_timeout
-                )
-            except StopAsyncIteration:
-                pending = None
-                return
-            pending = None
-            yield note
-    finally:
-        if pending is not None and not pending.done():
-            try:
-                await asyncio.wait_for(codex.close(), timeout=_CODEX_CLOSE_TIMEOUT)
-            except (asyncio.TimeoutError, Exception):
-                pass
-        if pending is not None:
-            await asyncio.gather(pending, return_exceptions=True)
-        await stream.aclose()
+_codex_notifications = _spawn_core.codex_notifications(_hooks)
 
 
 async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path,
@@ -1005,25 +786,7 @@ def _write_run_log(
 ) -> None:
     """Append per-agent run accounting to .unity/logs/run.jsonl (best-effort)."""
     from .config import find_unity_dir
-    import json, time
-    unity = find_unity_dir(Path(cwd))
-    if unity is None:
-        return
-    try:
-        logs = unity / "logs"
-        logs.mkdir(exist_ok=True)
-        entry = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "agent": agent.name, "model": agent.model, "backend": agent.backend,
-            "seconds": round(seconds, 1),
-            **_last_run_stats.pop(agent.name, {}),
-        }
-        if log_context:
-            entry["context"] = dict(log_context)
-        with (logs / "run.jsonl").open("a") as f:
-            f.write(json.dumps(entry) + "\n")
-    except OSError:
-        pass
+    return _spawn_core._write_run_log(_hooks, find_unity_dir, agent, cwd, seconds, log_context)
 
 
 def _solve_external_tools_prompt(mcp_servers: dict) -> str:

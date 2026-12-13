@@ -1,8 +1,4 @@
-"""Bump-owned dispatch and MCP configuration.
-
-Copied from the established formalization path. The solve/prove dispatchers and
-backend modules are not used or configured by this pipeline.
-"""
+"""Assign Bump workers and configure their MCP tools for the current phase."""
 
 import asyncio
 import os
@@ -14,15 +10,16 @@ from rich.console import Console
 from . import library
 from .bump_spawn import SpawnCleanupError, bump_mcp_with_runtime_env, spawn
 from .orchestrator import load_prompt, mark_done, mark_phase, resume_point, stop_requested, toposort
+from .core import orchestrator as _orchestrator_core
+
+_hooks = sys.modules[__name__]
 
 _console = Console()
 
 
 def load_role_prompt(name: str) -> str:
     """Optional work roles are not phase transitions (nor shell-MCP profile changes)."""
-    if name != "SOURCE_REPAIR":
-        raise ValueError(f"unknown bump work role {name!r}")
-    return (Path(__file__).with_name("prompts") / "bump" / f"{name}.md").read_text()
+    return _orchestrator_core.load_role_prompt(_hooks, 'bump', name)
 
 
 def build_bump_mcp(paths, profile: str) -> dict:
@@ -31,55 +28,12 @@ def build_bump_mcp(paths, profile: str) -> dict:
     The server key intentionally remains ``unity-forum`` so backend shell bridges
     keep working, while the implementation and advertised tools are bump-only.
     """
-    servers = {
-        "lean-lsp": {"command": "uvx", "args": ["lean-lsp-mcp"]},
-        "unity-forum": {
-            "command": sys.executable,
-            "args": [
-                "-m", "unity.forum.bump_server",
-                "--forum-dir", str(paths.forum),
-                "--project-root", str(paths.project_root),
-                "--profile", profile,
-            ],
-        },
-    }
-    axle_key = os.getenv("AXLE_API_KEY")
-    if axle_key:
-        servers["axle"] = {
-            "command": "uvx",
-            "args": ["--from", "axiom-axle-mcp", "axle-mcp-server"],
-            "env": {"AXLE_API_KEY": axle_key},
-        }
-    aristotle_key = os.getenv("ARISTOTLE_API_KEY")
-    if aristotle_key:
-        servers["aristotle"] = {
-            "command": sys.executable,
-            "args": ["-m", "unity.aristotle"],
-            "env": {"ARISTOTLE_API_KEY": aristotle_key},
-        }
-    # Shell bridges run inside the worker. Native backends rebind this mapping
-    # in spawn() using their own runtime overrides instead of controller values.
-    return bump_mcp_with_runtime_env(servers, os.environ)
-
+    return _orchestrator_core.build_mcp(bump_mcp_with_runtime_env, 'bump', paths, profile)
 
 
 def _preamble(agent, roster, ranking=None, *, icrl_enabled=False) -> str:
-    """Describe the roster without ICRL incentives or dynamic rankings."""
-    team = "\n".join(
-        f"- {a.name}: {a.model} ({a.backend})"
-        f"{' [primary]' if a.is_primary else ''}"
-        for a in roster.agents
-    )
-    return (
-        f"You are agent '{agent.name}', running model '{agent.model}' "
-        f"(backend: {agent.backend}).\n"
-        f"You are collaborating with this team via the forum:\n{team}\n"
-        f"The primary agent is '{roster.primary.name}'.\n"
-        "Follow the current role's completion instructions. When formalizing, continue until your "
-        "current task work is complete or concretely blocked. Before ending a blocked formalizing "
-        "attempt, call yield_task with your task ID and reason; do not merely unclaim and repeat "
-        "the same blocker. Other roles follow their own reporting tools.\n\n"
-    )
+    """Describe the roles of the workers."""
+    return _orchestrator_core._preamble(agent, roster, ranking, icrl_enabled=icrl_enabled)
 
 
 async def dispatch(

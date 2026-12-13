@@ -1,4 +1,4 @@
-"""On-demand source-issue repair turns, without a mandatory pipeline phase."""
+"""Run a source repair for Solve only when an issue requires it."""
 
 from __future__ import annotations
 
@@ -10,11 +10,7 @@ from . import solve_state, worktree
 from .solve_formal_orchestrator import _preamble, build_solve_formal_mcp, load_prompt, load_role_prompt, stop_requested
 from .solve_formal_spawn import spawn
 from .solve_representation import source_diagnosis_input, source_diagnosis_current
-
-
-def repair_attempt_limit() -> int | float:
-    value = os.getenv("MAX_ATTEMPTS", "").strip()
-    return int(value) if value else float("inf")
+from .core.repairs import (repair_attempt_limit)
 
 
 async def source_repair_turn(

@@ -1,3 +1,5 @@
+"""Start an interactive session with the primary agent."""
+
 import asyncclick as click
 
 from ..config import load_paths

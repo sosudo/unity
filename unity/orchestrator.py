@@ -1,4 +1,4 @@
-"""Shared multi-agent engine: dispatch the roster per phase via the spawners."""
+"""Assign agents to each phase and record the progress of the run."""
 
 import asyncio
 import json

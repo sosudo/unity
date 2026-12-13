@@ -1,9 +1,7 @@
-"""Compiler-driven Bump evidence, source audits and revision-bound reports.
-
-This module deliberately does not import the old native preservation contract.
-Compilation is machine evidence; whether an API/proof edit is reasonable remains
-the primary's review of the actual diff, not a cross-version AST equality test.
+"""Record compiler results and source checks for a Bump revision. The primary agent reviews the
+changes.
 """
+
 from __future__ import annotations
 
 from collections import Counter
@@ -19,6 +17,7 @@ import time
 import uuid
 
 from . import artifacts, bump_jobs
+from .core import verification as _verification_core
 
 _RUNTIME = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
 _CONFIG = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
@@ -51,21 +50,8 @@ def _relative(root: Path, name: str) -> Path:
 
 
 def _files(root: Path, build_dir=".lake/build") -> dict[str, str]:
-    """Hash versioned/nonignored project files; never sweep ignored credentials."""
-    files = {}
-    names = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", binary=True)
-    for raw in names.split(b"\x00"):
-        if not raw:
-            continue
-        rel = raw.decode()
-        if any(part in _RUNTIME for part in Path(rel).parts) or rel.startswith(build_dir.rstrip("/") + "/"):
-            continue
-        path = _relative(root, rel)
-        if path.is_symlink():
-            files[rel] = "symlink:" + hashlib.sha256(os.readlink(path).encode()).hexdigest()
-        elif path.is_file():
-            files[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
-    return dict(sorted(files.items()))
+    """Hash the project inputs outside the build and runtime directories."""
+    return _verification_core.file_hashes(root, build_dir, git=_git, relative=_relative, runtime_dirs=_RUNTIME)
 
 
 def _tool_identity(root: Path, command: list[str]) -> dict:
@@ -855,15 +841,8 @@ def completion_report(state: dict, snapshot: dict | None = None, verdict=None) -
 
 
 def persist_report(paths, state: dict, snapshot=None, verdict=None, *, accepted=None) -> dict:
+    """Check the Bump report status before the write."""
     report = completion_report(state, snapshot, verdict)
     if accepted is True and report["status"] != "accepted":
         raise ValueError("cannot persist accepted report for incomplete migration")
-    root = Path(paths.project_root) if hasattr(paths, "project_root") else Path(paths)
-    directory = Path(getattr(paths, "artifacts", getattr(paths, "artifacts_dir", root / ".unity" / "artifacts")))
-    refs = {}
-    for kind in ("project_changes", "workflow_changes"):
-        refs[kind] = artifacts.store_text(directory, json.dumps(report[kind], indent=2, sort_keys=True) + "\n",
-                                         kind="bump_" + kind, producer="Unity")
-    refs["final_report"] = artifacts.store_text(directory, json.dumps(report, indent=2, sort_keys=True) + "\n",
-                                               kind="bump_final_report", producer="Unity")
-    return {"report": report, "artifacts": refs, "status": report["status"]}
+    return _verification_core.store_report(paths, report, "bump")

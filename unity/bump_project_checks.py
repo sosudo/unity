@@ -1,4 +1,4 @@
-"""Explicit, bounded project checks for compiler-driven Bump."""
+"""Check and record the Lake commands that Bump must run for the project."""
 from __future__ import annotations
 
 import re

@@ -1,9 +1,4 @@
-"""Informal solving loop for ``unity solve``.
-
-This follows :mod:`unity.prove_runtime`: the command owns phase order, while a
-runtime launches cancellable workers, consumes authoritative Forum events, and
-returns when its current phase becomes quiescent or advances.
-"""
+"""Use Forum events to control the Solve workers during the search for an informal solution."""
 
 from __future__ import annotations
 
@@ -12,6 +7,7 @@ import hashlib
 import os
 import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -21,6 +17,9 @@ from . import artifacts, library, solve_jobs, solve_state
 from .forum import solve_server
 from .orchestrator import _preamble, load_prompt, stop_requested
 from .spawn import spawn
+from .core import runtime as _runtime_core
+
+_hooks = sys.modules[__name__]
 
 
 _console = Console()
@@ -63,31 +62,7 @@ async def _cancel(
     reason: str,
     project_root: Path | None = None,
 ) -> None:
-    if task.done():
-        return
-    _console.print(f"[yellow]interrupting {agent.name}: {reason}[/yellow]")
-    try:
-        if agent.backend == "codex":
-            interrupt.set()
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(task), timeout=_CANCEL_GRACE_SECONDS,
-                )
-                return
-            except asyncio.TimeoutError:
-                pass
-        task.cancel()
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(task), timeout=_CANCEL_HARD_SECONDS,
-            )
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            pass
-    finally:
-        if project_root is not None:
-            await asyncio.to_thread(
-                solve_jobs.terminate, project_root, owner=agent.name,
-            )
+    return await _runtime_core._cancel(_hooks, solve_jobs, agent, task, interrupt, reason, project_root)
 
 
 def _draft_path(paths, agent_name: str) -> Path:
@@ -112,8 +87,6 @@ def _agent_runtime_env(paths, state: dict, agent_name: str) -> dict[str, str]:
         "PIP_DISABLE_PIP_VERSION_CHECK": "true",
     }
     return result
-
-
 
 
 def reset_solve_workspace(paths) -> None:

@@ -1,3 +1,5 @@
+"""Create a Lean project and prepare it for use with Unity."""
+
 import asyncclick as click
 from pathlib import Path
 

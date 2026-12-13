@@ -1,7 +1,5 @@
-"""Optional private cache copies for advisory Bump workers, never validation.
-
-The deadline is cooperative: kernel I/O can block beyond it. The caller must
-join this operation before launching a worker or releasing its ownership.
+"""Copy cache files for private Bump workers. Wait for the copy to end before you start the worker
+or release its worktree.
 """
 from __future__ import annotations
 

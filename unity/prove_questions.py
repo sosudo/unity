@@ -1,4 +1,4 @@
-"""Prove-only, persistent wakeups for explicitly addressed Forum questions."""
+"""Record questions that name a Prove agent and notify that agent when it is idle."""
 from __future__ import annotations
 
 import fcntl

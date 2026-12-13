@@ -1,3 +1,5 @@
+"""Start the Unity web interface for the current project."""
+
 import asyncclick as click
 
 from ..config import load_paths

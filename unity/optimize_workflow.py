@@ -1,8 +1,7 @@
-"""Metric-driven Optimize controller; no migration or cross-pipeline state.
-
-Agents choose approaches and the primary chooses winners. The controller owns
-checks, publication and recovery. A finite unsuccessful search is not optimality.
+"""Control Optimize checks, publication and recovery. The primary agent selects the changes to
+keep.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -27,6 +26,8 @@ from . import optimize_scoring as scoring
 from . import optimize_worktree as worktree
 from . import optimize_workspace as workspace
 from .config import Paths
+from .core import workflow as _workflow_core
+from .core.workflow import stopped, write_json
 from .optimize_spawn import SpawnCleanupError, spawn
 
 
@@ -41,14 +42,6 @@ def git(root, *args, check=True, input=None, raw=False):
     if check and result.returncode:
         raise ValueError(result.stderr.strip() or "Optimize Git operation failed")
     return (result.stdout if raw else result.stdout.strip()) if check else result
-
-
-def write_json(path, value):
-    artifacts._atomic_write(Path(path), (json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
-
-
-def stopped(paths):
-    return (paths.unity / "stop-requested").exists()
 
 
 def phase(paths, value):
@@ -84,25 +77,13 @@ def source_files(root):
 
 
 def task_worktree(paths, author, task_id):
-    safe = re.sub(r"[^A-Za-z0-9_-]", "_", author)
-    tree = worktree.create_worktree(safe + "-" + uuid.uuid4().hex[:12], paths.project_root)
-    worktree.symlink_lake_cache(tree, paths.project_root)
-    return tree
+    """Create a separate Optimize worktree for this task."""
+    return _workflow_core.task_worktree(worktree, paths, author)
 
 
 def mcp_servers(paths, profile):
-    servers = {
-        "unity-forum": {"command": sys.executable, "args": ["-m", "unity.forum.optimize_server",
-            "--forum-dir", str(paths.forum), "--project-root", str(paths.project_root), "--profile", profile]},
-        "lean-lsp": {"command": "uvx", "args": ["lean-lsp-mcp"]},
-    }
-    if os.environ.get("AXLE_API_KEY"):
-        servers["axle"] = {"command": "uvx", "args": ["--from", "axiom-axle-mcp", "axle-mcp-server"],
-                           "env": {"AXLE_API_KEY": os.environ["AXLE_API_KEY"]}}
-    if os.environ.get("ARISTOTLE_API_KEY"):
-        servers["aristotle"] = {"command": sys.executable, "args": ["-m", "unity.aristotle"],
-                               "env": {"ARISTOTLE_API_KEY": os.environ["ARISTOTLE_API_KEY"]}}
-    return servers
+    """Select the Optimize Forum server for this profile."""
+    return _workflow_core.mcp_servers(paths, profile, "unity.forum.optimize_server")
 
 
 def _planning_scratch(tree):
@@ -204,20 +185,10 @@ class Controller:
         return tasks.load(self.paths.forum)
 
     async def checked_job(self, function, *args, **kwargs):
-        def execute():
-            with jobs.cancellation_scope(self.build_cancel):
-                return function(*args, **kwargs)
-        job = asyncio.create_task(asyncio.to_thread(execute))
-        try:
-            while not job.done():
-                if stopped(self.paths):
-                    self.build_cancel.set()
-                await asyncio.wait({job}, timeout=0.1)
-            return await job
-        except asyncio.CancelledError:
-            self.build_cancel.set()
-            await asyncio.shield(job)
-            raise
+        """Run a Optimize job and check for stop requests."""
+        return await _workflow_core.checked_job(
+            self, jobs, lambda: stopped(self.paths), function, args, kwargs,
+        )
 
     async def worker(self, agent, task_id: str | None, tree, profile, interrupt, instruction="",
                      *, phase_dispatch_id: str | None = None, score_request_id: str | None = None):

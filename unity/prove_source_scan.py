@@ -1,7 +1,5 @@
-"""Prove-only lexical guard for newly executable forbidden Lean constructs.
-
-Compare full indexed/base source, including lexical state across unchanged lines.
-The build and kernel/axiom reviews remain independent, authoritative checks.
+"""Scan complete Lean files for new uses of prohibited constructs. Build and kernel checks remain
+separate.
 """
 from __future__ import annotations
 

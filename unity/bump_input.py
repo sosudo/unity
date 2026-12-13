@@ -1,20 +1,20 @@
-"""Immutable original-source input binding owned by the Bump workflow.
-
-Migration preparation supplies the original Lean files, native declaration
-inventory and transition request. The inherited source ledger binds those bytes.
-"""
+"""Record the original Lean files, declaration inventory and migration request for Bump."""
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
-import re
 import time
 import uuid
 
 from . import artifacts
+from .core import input as _input_core
+from .core.input import (_digest, scope_bytes)
+
+_hooks = sys.modules[__name__]
 
 
 def bump_paths(paths):
@@ -35,26 +35,9 @@ def store_bytes(
 
     This workflow owns binary ingestion; the shared text-artifact API is unchanged.
     """
-    if not isinstance(payload, bytes):
-        raise TypeError("artifact payload must be bytes")
-    kind = re.sub(r"\s+", "_", kind.strip().casefold())
-    if not kind:
-        raise ValueError("artifact kind must be non-empty")
-    digest = hashlib.sha256(payload).hexdigest()
-    artifact_id = "artifact-" + uuid.uuid4().hex[:12]
-    record = {
-        "artifact_id": artifact_id, "sha256": digest, "kind": kind,
-        "producer": producer.strip(), "source": source.strip(),
-        "bytes": len(payload), "lines": len(payload.decode("utf-8", errors="replace").splitlines()),
-        "created_at": time.time(), "metadata": metadata or {},
-    }
-    encoded = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    with artifacts._store_lock(artifacts_dir):
-        blob = artifacts._blob_path(artifacts_dir, digest)
-        if not blob.exists():
-            artifacts._atomic_write(blob, payload)
-        artifacts._atomic_write(artifacts._record_path(artifacts_dir, artifact_id), encoded)
-    return record
+    return _input_core.store_bytes(
+        _hooks, artifacts_dir, payload, kind=kind, producer=producer, source=source, metadata=metadata,
+    )
 
 
 def _source_files(paths) -> list[Path]:
@@ -73,10 +56,6 @@ def _source_files(paths) -> list[Path]:
     return files
 
 
-def _digest(files: dict[str, str]) -> str:
-    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
 def source_digest(paths) -> str:
     """Hash paths and exact bytes, detecting additions, removals and renames too."""
     return _digest({
@@ -87,25 +66,7 @@ def source_digest(paths) -> str:
 
 def snapshot_sources(paths) -> dict:
     """Record a byte-preserving document bundle without changing the source tree."""
-    refs = []
-    files = {}
-    for path in _source_files(paths):
-        relative = path.relative_to(paths.unity / "source").as_posix()
-        record = store_bytes(
-            paths.artifacts, path.read_bytes(), kind="bump_source",
-            producer="Unity", source=f".unity/source/{relative}",
-        )
-        files[relative] = record["sha256"]
-        refs.append({
-            "ref_id": f"source:{relative}", "kind": "supplied_file",
-            "path": f".unity/source/{relative}", "sha256": record["sha256"],
-            "artifact_id": record["artifact_id"], "bytes": record["bytes"],
-        })
-    sha256 = _digest(files)
-    if source_digest(paths) != sha256:
-        raise ValueError("source documents changed while taking the input snapshot; retry")
-    return {"kind": "supplied_sources", "candidate_id": f"source-{sha256}",
-            "sha256": sha256, "source_refs": refs}
+    return _input_core.snapshot_sources(_hooks, 'bump', paths)
 
 
 def source_matches(paths, state: dict) -> bool:
@@ -116,39 +77,6 @@ def source_matches(paths, state: dict) -> bool:
         return False
 
 
-def scope_bytes(paths) -> bytes:
-    """Freeze instructions while excluding the explicit mutable ``## State`` section.
-
-    Only this exact heading outside a code fence is mutable. All other bytes,
-    including headings inside examples, remain part of the source identity.
-    """
-    lines = paths.unity_md.read_bytes().splitlines(keepends=True)
-    kept, in_state, fence = [], False, None
-    for line in lines:
-        text = line.decode("utf-8", errors="strict").rstrip("\r\n")
-        match = re.match(r"^ {0,3}(`{3,}|~{3,})", text)
-        if match:
-            marker = match.group(1)
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence):
-                fence = None
-        if fence is None and re.fullmatch(r"## State\s*", text):
-            in_state = True
-            continue
-        if fence is None and re.match(r"^#{1,2} ", text):
-            in_state = False
-        if not in_state:
-            kept.append(line)
-    return b"".join(kept)
-
-
 def require_source_matches(paths, state: dict) -> None:
     """Input edits need a fresh run, not more attempts at an obsolete source."""
-    try:
-        scope = scope_bytes(paths)
-    except OSError as exc:
-        raise ValueError("bump requires the original UNITY.md scope") from exc
-    if (not source_matches(paths, state)
-            or hashlib.sha256(scope).hexdigest() != state.get("problem_sha256")):
-        raise ValueError("bump sources or immutable UNITY.md scope changed; preserve this run and use a separate project copy for the new scope")
+    return _input_core.require_source_matches(_hooks, 'bump', paths, state)

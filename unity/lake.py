@@ -1,4 +1,4 @@
-"""Thin subprocess wrappers around lake/git for project setup."""
+"""Run Lake and Git commands to set up a Lean project."""
 
 import subprocess
 from pathlib import Path

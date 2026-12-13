@@ -1,8 +1,5 @@
-"""Upgrade-first workspace preparation for the compiler-driven Bump workflow.
-
-The source Git checkout is a starting snapshot, not a preservation contract.
-Preparation creates a forum before running any compiler or dependency command;
-recoverable configuration errors remain ordinary work in that owned workspace.
+"""Prepare the target workspace for Bump. Create the Forum before you run the compiler or resolve
+dependencies.
 """
 from __future__ import annotations
 

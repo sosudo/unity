@@ -1,3 +1,5 @@
+"""Show the available Unity commands."""
+
 import asyncclick as click
 
 

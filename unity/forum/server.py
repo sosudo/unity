@@ -1,20 +1,6 @@
-"""Unity Forum MCP Server.
-
-File-backed forum for formalization agents. Each thread is stored as
-<forum-dir>/<thread_id>.json. Config (dimensions, tags) lives in config.json.
-
-Run via:
-    python -m unity.forum.server --forum-dir <path>
-or programmatically via run(forum_dir).
-
-SECURITY MODEL: This server has no authentication. Any client can post as any
-author, vote with any voter, redact/archive any post, and propose/approve any
-dimension. It is designed for a single trusted Unity pipeline session; do not
-expose the port to untrusted clients.
-
-PERSISTENCE: Threads are written to <forum-dir>/*.json and persist until the
-unity run dir is cleaned up. There is no automatic pruning. For multi-run
-setups, use a separate --forum-dir per run or archive each run's forum/.
+"""Store Forum threads in JSON files and provide MCP tools for a trusted session. This server does
+not authenticate clients. Use a separate Forum directory for each run. Keep the port closed to
+untrusted clients. The server keeps the thread files until you remove them.
 """
 
 import argparse

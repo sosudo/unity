@@ -1,4 +1,4 @@
-"""Prepare a target migration and seed the copied workflow with declaration tasks."""
+"""Prepare the target project and create the initial tasks for declaration migration."""
 from __future__ import annotations
 
 from copy import deepcopy

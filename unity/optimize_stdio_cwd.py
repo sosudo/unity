@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Set the working directory and start the configured MCP server."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cwd", required=True)
     parser.add_argument("command", nargs=argparse.REMAINDER)

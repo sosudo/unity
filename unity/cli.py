@@ -1,4 +1,4 @@
-"""Unity CLI — registers each command from its own module in commands/."""
+"""Register the Unity commands and start the command line interface."""
 
 import asyncclick as click
 
