@@ -14,8 +14,12 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from types import MethodType as _MethodType
 
-from . import artifacts, bump_cache, bump_jobs, bump_native, bump_workspace
+from . import (
+    artifacts, bump_workspace as bump_cache, bump_workspace as bump_jobs, bump_workspace as bump_native,
+    bump_workspace,
+)
 from .bump_spec import library_declarations, normalize_outputs, normalize_requirements, normalize_spec, task_spec_hash
 from .core import contract as _contract_core
 from .core.contract import (
@@ -63,44 +67,24 @@ def policy_hash() -> str:
     """Bind reuse to the current bump checking implementation."""
     directory = Path(__file__).parent
     policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
-        "bump_contract.py", "bump_contract.lean",
-        "bump_spec.py", "bump_runtime.py", "bump_state.py",
-        "bump_workspace.py", "bump_workspace.lean",
-        "bump_native.py", "bump_jobs.py", "bump_cache.py",
-        "bump_project.py", "bump_delta.py", "bump_scope.py", "bump_files.py", "bump_input.py",
-        "bump_migration.py", "bump_inventory.py", "bump_inventory.lean", "bump_planner.py", "bump_diagnostics.py",
-        "bump_preparation.py", "bump_bootstrap.py",
-        "core/contract.py", "core/spec.py", "core/runtime.py", "core/workers.py", "core/state.py",
-        "core/workspace.py", "core/native.py", "core/jobs.py", "core/cache.py",
-        "core/project.py", "core/scope.py", "core/delta.py", "core/files.py", "core/input.py",
+        "bump_contract.py", "bump_contract.lean", "bump_spec.py", "bump_runtime.py", "bump_state.py",
+        "bump_workspace.py", "bump_workspace.lean", "bump_project.py", "bump_delta.py",
+        "bump_migration.py", "bump_inventory.py", "bump_inventory.lean", "bump_planner.py",
+        "bump_preparation.py", "bump_bootstrap.py", "core/contract.py", "core/spec.py",
+        "core/runtime.py", "core/workers.py", "core/state.py", "core/workspace.py", "core/project.py",
+        "core/delta.py",
     )}
     return digest(policy)
 
 
-def observe_failure_inputs(root: Path, contract: dict) -> dict:
-    """Read current retry inputs only when a known rejection needs comparison."""
-    return _contract_core.observe_failure_inputs(_hooks, root, contract)
+observe_failure_inputs = _MethodType(_contract_core.observe_failure_inputs, _hooks)
+source_files = _MethodType(_contract_core.source_files, _hooks)
 
 
-def source_files(root: Path, *, build_dir: str | None = None) -> list[Path]:
-    """Include untracked Lean sources too; Git HEAD alone is not a build identity."""
-    return _contract_core.source_files(_hooks, root, build_dir=build_dir)
+_file_hashes = _MethodType(_contract_core._file_hashes, _hooks)
 
 
-def _file_hashes(
-    root: Path, *, build_dir: str | None = None,
-    allow_internal_file_symlinks: bool = False,
-) -> dict:
-    # Lean elaboration can read non-Lean inputs (e.g. include_str). Include all
-    # local non-runtime inputs, even when untracked or ignored by Git.
-    return _contract_core._file_hashes(
-        _hooks, root, build_dir=build_dir, allow_internal_file_symlinks=allow_internal_file_symlinks,
-    )
-
-
-def _dependency_file_hashes(root: Path) -> dict:
-    """Exclude conventional Lake hash caches, not their actual source inputs."""
-    return _contract_core._dependency_file_hashes(_hooks, root)
+_dependency_file_hashes = _MethodType(_contract_core._dependency_file_hashes, _hooks)
 
 
 def _dependency_directory_name(serialized: str) -> str:
@@ -128,21 +112,8 @@ def environment_identity(root: Path) -> dict:
 
 
 def source_identity(root: Path, *, layout: dict | None = None) -> dict:
-    """Bind source bytes AND Lake ownership; only reuse layout within a candidate.
-
-    Fresh boundary calls rediscover the layout and fingerprint dependencies. The
-    versioned hash also invalidates pre-layout-bound verification receipts.
-    """
-    layout = workspace_layout(root) if layout is None else layout
-    # This identity always covers the WHOLE owned workspace and all input
-    # bytes. Scope is independently sealed into the baseline/contract and the
-    # build/inspection receipts, not inferred from a caller's layout hint.
-    ownership = {key: value for key, value in layout.items() if key not in {
-        "verification_modules", "editable_modules", "project_scope", "scope_sha256"}}
-    return {"main_sha": _git(root, "rev-parse", "HEAD"),
-            "source_sha256": digest({"version": 2, "workspace": ownership,
-                                     "files": _file_hashes(root, build_dir=layout["build_dir"])}),
-            "environment": environment_identity(root)}
+    """Return the commit, source digest and environment for the current project."""
+    return _contract_core.source_identity(_hooks, root, layout, project=True)
 
 
 def workspace_layout(root: Path) -> dict:
@@ -180,7 +151,7 @@ def scoped_layout(root: Path, layout: dict, baseline: dict | None) -> dict:
         return bump_delta.apply(root, layout, baseline)
     if not baseline or "verification_scope" not in baseline:
         return layout
-    from . import bump_scope
+    from . import bump_project as bump_scope
     return bump_scope.apply(root, layout, baseline["verification_scope"])
 
 
@@ -203,21 +174,10 @@ def project_verification(root: Path, baseline: dict, *, tasks: list[dict] | None
                 "byte_only_modules": {path: module for path, module in layout["modules"].items()
                                       if path not in verified},
                 "contexts": sorted(set(verified.values())), "normal_default_build": True}
-    if "verification_scope" not in baseline:
-        return None
-    layout = scoped_layout(root, workspace_layout(root), baseline)
-    verified, editable = _verification_modules(layout), _editable_modules(layout)
-    return {
-        "mode": "libraries", "scope_sha256": baseline["verification_scope"]["sha256"],
-        "selected_libraries": list(baseline["verification_scope"]["selected_libraries"]),
-        "verification_modules": dict(verified), "editable_modules": dict(editable),
-        "readonly_imported_modules": {path: module for path, module in verified.items() if path not in editable},
-        "byte_only_modules": {path: module for path, module in layout["modules"].items() if path not in verified},
-    }
+    return _contract_core.project_coverage(_hooks, root, baseline)
 
 
-def module_for_file(root: Path, filename: str, modules: dict | None = None) -> str:
-    return _contract_core.module_for_file(_hooks, root, filename, modules)
+module_for_file = _MethodType(_contract_core.module_for_file, _hooks)
 
 
 def inspect_module_context(root: Path, module: str, *, layout: dict,
@@ -259,9 +219,7 @@ def inspect_declarations(root: Path, tasks: list[dict]) -> dict:
     return inspect_environment(root, tasks)["targets"]
 
 
-def _external_records(records: dict, *, fingerprint_version: int = 1) -> dict:
-    """Freeze kernel identities; human-readable signatures are display evidence only."""
-    return _contract_core._external_records(_hooks, records, fingerprint_version=fingerprint_version)
+_external_records = _MethodType(_contract_core._external_records, _hooks)
 
 
 def build_sources(root: Path, *, full: bool = False, layout: dict | None = None,
@@ -299,25 +257,7 @@ def _baseline_matches(state: dict, contract: dict) -> bool:
                 and bound.get("scope", {}).get("bound") is True
                 and contract.get("inspection_policy") == 2
                 and bump_delta.baseline_matches(original, bound))
-    if not (bump_project.baseline_is_valid(original)
-            and bump_project.baseline_is_valid(bound)
-            and bound.get("scope", {}).get("bound") is True
-            and bound.get("origin_sha256", bound.get("sha256"))
-            == original.get("origin_sha256", original.get("sha256"))):
-        return False
-    # An origin label is provenance, not authority: resealing a modified record
-    # must not make changed original declarations/files into a new baseline.
-    mutable = {"scope", "sha256", "origin_sha256"}
-    if ({key: value for key, value in original.items() if key not in mutable}
-            != {key: value for key, value in bound.items() if key not in mutable}):
-        return False
-    before, after = original["scope"], bound["scope"]
-    if before.get("bound"):
-        return before == after
-    return (before.get("mode") == after.get("mode") == "natural"
-            and set(after) == set(before)
-            and set(after.get("existing_targets", []))
-            <= set(original["project_axioms"]) | set(original["project_sorries"]))
+    return _contract_core.baseline_matches(bump_project, original, bound)
 
 
 def _project_context_issues(root: Path, contract: dict, actual_tasks: list[dict], *,
@@ -353,41 +293,10 @@ def prepare_source_contract(paths, dag: dict, *, state: dict | None = None,
     if baseline.get("policy") == "migration-v1":
         from .bump_migration import prepare_contract
         return prepare_contract(paths, dag, state=state, environment=environment, main_sha=main_sha)
-    if not bump_project.baseline_is_valid(baseline):
-        raise ValueError("bump requires a verified existing-project baseline before chunking")
-    if previous_contract:
-        if not _baseline_matches(state, previous_contract):
-            raise ValueError("bump project preservation context changed during plan refinement")
-        baseline = previous_contract["project_baseline"]
-    bound_baseline = bump_project.bind_scope(baseline, dag,
-        **({"root": paths.project_root} if baseline.get("version") == 2 else {}))
-    if not bump_project.baseline_is_valid(bound_baseline):
-        raise ValueError("bump could not bind the target scope to the project baseline")
-    if environment is None:
-        # Authoritative publication must reject changed Lake/config/dependency
-        # inputs before invoking any introspection/build command. Draft checks
-        # with an explicitly pinned environment remain read-only pure checks.
-        bump_project.require_pinned_inputs(
-            paths.project_root, bound_baseline,
-            allowed_new_paths=adopted_output_paths(previous_contract)
-            if previous_contract else set(),
-        )
-    contract = _seal_contract({
-        "version": 3,
-        **({"inspection_policy": 2} if bound_baseline.get("version") == 2 else {}),
-        "fingerprint_version": previous_contract.get("fingerprint_version", 1) if previous_contract else 2,
-        **({"representation_review_policy": previous_contract.get("representation_review_policy", 1)}
-           if not previous_contract or "representation_review_policy" in previous_contract else {}),
-        "solution_candidate": source["candidate_id"], "solution_sha256": source["sha256"],
-        "requirements": requirements, "spec": spec, "spec_sha256": digest(spec),
-        "project_baseline": bound_baseline,
-        "environment": environment_identity(paths.project_root) if environment is None else environment,
-        "source_main_sha": _git(paths.project_root, "rev-parse", "HEAD") if main_sha is None else main_sha,
-        "obligation_ids": sorted(row.get("task_id", row.get("id")) for row in chunks),
-        "bindings": {}, "targets": {}, "external_declarations": {}, "prerequisite_declarations": {},
-        "adopted_outputs": adopted_output_records(previous_contract),
-    })
-    return contract
+    return _contract_core.prepare_project_contract(
+        _hooks, bump_project, "bump", paths, dag, state, source, chunks, requirements,
+        spec, previous_contract, baseline, environment, main_sha,
+    )
 
 
 def initialize_source_contract(paths, dag: dict) -> dict:
@@ -466,7 +375,7 @@ def check_formal_contract(root: Path, contract: dict, tasks: list[dict],
 
 
 def _problem_matches(paths, state: dict) -> bool:
-    from .bump_input import scope_bytes
+    from .bump_spec import scope_bytes
     try:
         return hashlib.sha256(scope_bytes(paths)).hexdigest() == state["problem_sha256"]
     except (OSError, ValueError, KeyError):
@@ -486,209 +395,35 @@ def carry_forward_revalidation(paths, new_contract: dict, old_state: dict,
 
 
 def snapshot_is_current(paths, state: dict, snapshot: dict, *, require_complete: bool = True) -> bool:
+    """Check the review snapshot against the current project."""
     if (state.get("formalization", {}).get("contract") or {}).get("migration_policy") == 1:
         from .bump_migration import snapshot_is_current as migration_current
         return migration_current(paths, state, snapshot, require_complete=require_complete)
     from . import bump_project
-    from .bump_input import source_matches
+    from .bump_spec import source_matches
     from .bump_representation import snapshot as representation_snapshot
     from .bump_state import repair_digest
-
-    if not snapshot:
-        return False
-    formal = state["formalization"]
-    contract = formal.get("contract") or {}
-    if not _baseline_matches(state, contract) or contract.get("version") != 3:
-        return False
-    try:
-        bump_project.require_original_branch(paths.project_root, contract["project_baseline"])
-        bump_project.require_pinned_inputs(
-            paths.project_root, contract["project_baseline"],
-            allowed_new_paths=adopted_output_paths(contract),
-        )
-        current = source_identity(paths.project_root)
-        coverage = project_verification(paths.project_root, contract["project_baseline"],
-            **({"tasks": adopted_output_tasks(contract, root=paths.project_root)} if contract["project_baseline"].get("version") == 2 else {}))
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    source = state.get("input_source") or {}
-    return (
-        _baseline_matches(state, contract)
-        and contract.get("version") == 3
-        and snapshot.get("project_baseline_sha256") == contract["project_baseline"]["sha256"]
-        and snapshot.get("project_verification") == coverage
-        and snapshot.get("policy_sha256") == policy_hash()
-        and (snapshot.get("passed") is not True
-             or bump_cache.compiled_receipt_current(paths.project_root, snapshot.get("compiled_receipt")))
-        and current["main_sha"] == snapshot.get("main_sha") == formal.get("main_sha")
-        and current["source_sha256"] == snapshot.get("source_sha256")
-        and current["environment"] == snapshot.get("environment")
-        and contract.get("sha256") == snapshot.get("contract_sha256")
-        and contract.get("version") in {2, 3}
-        and (not require_complete or (bool(state["formal_tasks"])
-             and all(task.get("status") == "complete" for task in state["formal_tasks"].values())))
-        and snapshot.get("task_statuses") == {
-            key: task.get("status") for key, task in state["formal_tasks"].items()}
-        and (contract.get("version") != 3
-             or (contract.get("sha256") == _seal_contract(contract)["sha256"]
-                 and {row["lean_decl"]: row["task_id"] for row in _binding_tasks(contract)}
-                 == snapshot.get("declarations")))
-        and contract.get("spec_sha256") == snapshot.get("spec_sha256")
-        == digest(formal.get("spec")) == digest(contract.get("spec"))
-        and snapshot.get("repairs_sha256") == repair_digest(state)
-        and snapshot.get("external_declarations") == _external_evidence(contract)
-        and snapshot.get("prerequisite_declarations", {}) == _prerequisite_evidence(contract)
-        and snapshot.get("representation_reviews", {}) == representation_snapshot(state)
-        and formal.get("revision") == snapshot.get("formalization_revision")
-        and formal.get("solution_candidate") == snapshot.get("solution_candidate")
-        == contract.get("solution_candidate") == source.get("candidate_id")
-        and formal.get("solution_sha256") == snapshot.get("solution_sha256")
-        == contract.get("solution_sha256") == source.get("sha256")
-        and {key: task.get("accepted_candidate") for key, task in state["formal_tasks"].items()}
-        == snapshot.get("accepted_candidates")
-        and _problem_matches(paths, state)
-        and source_matches(paths, state)
+    return _contract_core.snapshot_is_current(
+        _hooks, bump_cache, source_matches, representation_snapshot, repair_digest,
+        paths, state, snapshot, require_complete=require_complete, project_api=bump_project,
     )
 
 
 def _candidate_build_reusable(root: Path, contract: dict, candidate: dict, current: dict) -> bool:
     """A changes-mode build receipt includes every actual compiled context."""
-    verification = candidate.get("verification") or {}
-    reusable = (verification.get("status") == "passed"
-                and verification.get("policy_sha256") == policy_hash()
-                and verification.get("source_identity") == current
-                and candidate.get("build", {}).get("returncode") == 0)
-    if reusable and contract.get("project_baseline", {}).get("project_scope") == "changes":
-        reusable = bump_cache.compiled_receipt_current(root, verification.get("compiled_receipt"))
-    return reusable
+    return _contract_core.candidate_build_reusable(_hooks, bump_cache, root, contract, candidate, current)
 
 
 def verify_final_project(paths, state: dict) -> dict:
+    """Verify the final project and save the evidence for review."""
     if (state.get("formalization", {}).get("contract") or {}).get("migration_policy") == 1:
         from .bump_migration import verify_final
         return verify_final(paths, state)
     from . import bump_project
-    from .bump_input import source_matches
+    from .bump_spec import source_matches
     from .bump_representation import snapshot as representation_snapshot
     from .bump_state import interface_available, repair_digest
-
-    root = paths.project_root
-    formal = state["formalization"]
-    contract = formal.get("contract") or {}
-    baseline_current = _baseline_matches(state, contract)
-    if not baseline_current or contract.get("version") != 3:
-        raise ValueError("verified existing-project context is missing or changed; legacy scaffold contracts cannot be accepted")
-    bump_project.require_original_branch(root, contract["project_baseline"])
-    bump_project.require_pinned_inputs(
-        root, contract["project_baseline"],
-        allowed_new_paths=adopted_output_paths(contract),
+    return _contract_core._verify_final_project(
+        _hooks, _hooks, bump_cache, source_matches, representation_snapshot,
+        interface_available, repair_digest, "bump", paths, state, project_api=bump_project,
     )
-    before = source_identity(root)
-    tasks = list(state["formal_tasks"].values())
-    last = next((candidate for candidate in reversed(list(state["formal_candidates"].values()))
-                 if candidate.get("status") == "merged" and candidate.get("main_sha") == before["main_sha"]), {})
-    verification = last.get("verification") or {}
-    complete_ids = set(state["formal_tasks"])
-    build_reusable = _candidate_build_reusable(root, contract, last, before)
-    reusable = (baseline_current and contract.get("version") == 3 and build_reusable
-                and bump_cache.compiled_receipt_current(root, verification.get("compiled_receipt"))
-                and verification.get("contract_sha256") == formal.get("contract", {}).get("sha256")
-                and set(verification.get("verified_tasks", [])) == complete_ids)
-    if contract.get("version") == 3:
-        expected_targets = {name: row["fingerprint"] for name, row in contract.get("targets", {}).items()}
-        reusable = (reusable and verification.get("final") is True
-                    and verification.get("verified_targets") == expected_targets
-                    and set(contract.get("bindings", {})) == complete_ids)
-    if reusable:
-        build = {"returncode": 0, "reused_candidate": last["candidate_id"]}
-        check = {"passed": True, "issues": [], "targets": {},
-                 "compiled_receipt": verification["compiled_receipt"],
-                 "reused_verification": verification.get("artifact_id")}
-    else:
-        # Even if a plan's evidence metadata changed, exactly unchanged checked
-        # source needs no second build. Its current source contract is inspected
-        # afresh, including global holes and coverage, before semantic review.
-        build = ({"returncode": 0, "reused_candidate": last["candidate_id"]}
-                 if contract.get("version") == 3 and build_reusable else build_sources(root, full=True,
-                     **({"baseline": contract["project_baseline"]}
-                        if ("verification_scope" in contract.get("project_baseline", {})
-                            or contract.get("project_baseline", {}).get("version") == 2) else {}),
-                     **({"tasks": adopted_output_tasks(contract, root=root)}
-                        if contract.get("project_baseline", {}).get("version") == 2 else {})))
-        check = (check_formal_contract(root, formal.get("contract", {}), tasks,
-                                       completed=complete_ids, final=True)
-                 if not build["returncode"] else
-                 {"passed": False, "issues": ["final project build failed"], "targets": {}})
-    blockers = list(check.get("blockers", []))
-    for blocker in prerequisite_blockers(contract, completed={task["task_id"] for task in tasks
-                                                               if task.get("status") == "complete"}, final=True):
-        if blocker not in blockers:
-            blockers.append(blocker)
-    issues = list(dict.fromkeys([*check["issues"], *(row["message"] for row in blockers)]))
-    if (contract.get("version") not in {2, 3} or not isinstance(formal.get("spec"), dict)
-            or digest(formal.get("spec")) != contract.get("spec_sha256")
-            or digest(contract.get("spec")) != contract.get("spec_sha256")):
-        issues.append("source-evidence spec is missing or inconsistent; re-chunk it")
-    if any(task.get("status") != "complete" for task in tasks) or not tasks:
-        issues.append("formal tasks are incomplete")
-    if contract.get("representation_review_policy") == 1:
-        unreviewed = sorted(task["task_id"] for task in tasks if not interface_available(state, task))
-        if unreviewed:
-            issues.append("representation review is not aligned for tasks: " + ", ".join(unreviewed))
-    if contract.get("version") == 3:
-        if contract.get("sha256") != _seal_contract(contract)["sha256"]:
-            issues.append("source contract is corrupt")
-        if (set(contract.get("obligation_ids", [])) != complete_ids
-                or set(contract.get("bindings", {})) != complete_ids
-                or any(not outputs for outputs in contract.get("bindings", {}).values())):
-            issues.append("source obligations lack adopted Lean outputs")
-    coverage = project_verification(root, contract["project_baseline"],
-        **({"tasks": adopted_output_tasks(contract, root=root)} if contract["project_baseline"].get("version") == 2 else {}))
-    if source_identity(root) != before:
-        issues.append("source changed during final mechanical verification")
-    if before["main_sha"] != formal.get("main_sha"):
-        issues.append("main differs from the recorded accepted candidate revision")
-    if not _problem_matches(paths, state):
-        issues.append("original problem changed or is missing; start a fresh run")
-    if not source_matches(paths, state):
-        issues.append("supplied source bytes changed or are missing")
-    # Resolution-only graph refinements do not change Lean statements/proofs.
-    # The final fresh check can bind their new external evidence without making
-    # a worker submit an artificial source diff. The state publisher must CAS
-    # against this base digest and the exact source identity before adopting it.
-    review_contract = check.get("proposed_contract", contract) if not issues else contract
-    extension = ({"proposed_contract": review_contract, "base_contract_sha256": contract["sha256"]}
-                 if not issues and review_contract.get("sha256") != contract.get("sha256") else {})
-    report = {
-        **before,
-        "policy_sha256": policy_hash(),
-        "project_baseline_sha256": (review_contract.get("project_baseline") or {}).get("sha256"),
-        **({"project_verification": coverage} if coverage is not None else {}),
-        "compiled_receipt": check.get("compiled_receipt"),
-        "passed": not issues,
-        "issues": issues,
-        "blockers": blockers,
-        "solution_candidate": formal["solution_candidate"],
-        "solution_sha256": formal["solution_sha256"],
-        "formalization_revision": formal["revision"],
-        "contract_sha256": review_contract.get("sha256"),
-        "spec_sha256": digest(formal.get("spec")),
-        "repairs_sha256": repair_digest(state),
-        "external_declarations": _external_evidence(review_contract),
-        "prerequisite_declarations": _prerequisite_evidence(review_contract),
-        "representation_reviews": representation_snapshot(state),
-        "accepted_candidates": {task["task_id"]: task.get("accepted_candidate") for task in tasks},
-        "task_statuses": {task["task_id"]: task.get("status") for task in tasks},
-        "declarations": {task["lean_decl"]: task["task_id"] for task in
-                         (_binding_tasks(contract) if contract.get("version") == 3 else tasks)},
-        "build": build,
-        "targets": check["targets"],
-        **extension,
-    }
-    report["snapshot_id"] = "review-" + uuid.uuid4().hex
-    artifact = artifacts.store_text(paths.artifacts, json.dumps(report, sort_keys=True) + "\n",
-                                    kind="bump_machine_review", producer="Unity")
-    # Keep telemetry out of shared prompt memory. Detail remains in the artifact.
-    return {key: value for key, value in report.items() if key not in {"build", "targets"}} | {
-        "artifact_id": artifact["artifact_id"],
-    }

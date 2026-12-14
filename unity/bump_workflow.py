@@ -25,7 +25,7 @@ CONFIG_FILES = ("lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manife
 _CAPACITY_COOLDOWN_SECONDS = 60.0
 _ASSISTANCE_SECONDS = 300.0
 
-from . import artifacts, bump_jobs, bump_worktree
+from . import artifacts, bump_workspace as bump_jobs, bump_orchestrator as bump_worktree
 from .bump_spawn import BumpProviderCapacityError, SpawnCleanupError, spawn
 from .config import Paths
 from .core import workflow as _workflow_core
@@ -1169,7 +1169,7 @@ class Controller:
                     await asyncio.sleep(0.1)
             watch = asyncio.create_task(propagate_stop())
             try:
-                from .bump_processes import assert_closed
+                from .bump_spawn import assert_closed
                 assert_closed(child_paths.project_root)
                 if not stopped(self.paths):
                     (child_paths.unity / "stop-requested").unlink(missing_ok=True)
@@ -1690,7 +1690,7 @@ class Controller:
 
 async def run(paths, roster, *, max_attempts=5, setup=None, required_checks=None, **controller_options):
     from . import bump_tasks, bump_setup, bump_verification
-    from .bump_processes import assert_closed
+    from .bump_spawn import assert_closed
     setup = setup or bump_setup.read_setup(paths)
     migration = json.loads((paths.unity / "bump" / "migration.json").read_text())
     existing = (paths.forum / bump_tasks.STATE_FILE).exists()
@@ -1721,7 +1721,7 @@ async def run(paths, roster, *, max_attempts=5, setup=None, required_checks=None
             bump_verification.completion_report(state)
             return True
     if required_checks:
-        from . import bump_project_checks
+        from . import bump_planner as bump_project_checks
         with bump_tasks.transaction(paths.forum) as state:
             previous = state.get("project_check_revision", 0)
             bump_project_checks.add_to_state(state, required_checks, "user")

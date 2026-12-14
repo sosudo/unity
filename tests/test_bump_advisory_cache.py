@@ -10,7 +10,7 @@ from threading import Event
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from unity import bump_advisory_cache as cache, bump_tasks, bump_workflow, bump_worktree
+from unity import bump_advisory_cache as cache, bump_tasks, bump_workflow, bump_orchestrator as bump_worktree
 import test_bump_workflow_runtime as runtime
 
 

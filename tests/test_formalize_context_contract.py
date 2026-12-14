@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_contract as contract, formalize_input, formalize_project as project
+from unity import (
+    formalize_contract as contract, formalize_spec as formalize_input, formalize_project as project,
+)
 
 
 def declaration(name, *, axioms=()):

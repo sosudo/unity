@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from unity import formalize_spawn
 from unity.forum import formalize_server
-from unity.roster import Agent
+from unity.config import Agent
 
 
 def servers_for(phase):

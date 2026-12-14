@@ -26,11 +26,9 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from .. import artifacts, bump_contract, bump_state
-from .. import bump_worktree as worktree
-from ..bump_review import (
-    SemanticReview, RepresentationRepairRequest, RepresentationReview, SourceDiagnosis,
-)
-from .. import bump_representation, bump_files
+from .. import bump_orchestrator as worktree
+from ..bump_spec import SemanticReview, RepresentationRepairRequest, RepresentationReview, SourceDiagnosis
+from .. import bump_representation, bump_spec as bump_files
 from ..bump_spec import normalize_outputs
 from . import server as discussion
 from ..core import server as _server_core
@@ -38,6 +36,7 @@ from ..core import server as _server_core
 _hooks = sys.modules[__name__]
 
 
+PIPELINE = "bump"
 FORUM_DIR = Path("forum")
 PROJECT_ROOT: Path | None = None
 PROFILE = "chunking"
@@ -120,7 +119,7 @@ def _submit_formal_commit(
     obsolete_files: list[dict] | None = None,
     submission_context: dict | None = None,
 ) -> dict:
-    from .. import bump_cache, bump_files
+    from .. import bump_workspace as bump_cache, bump_spec as bump_files
     return _server_core._submit_formal_commit(
         _hooks, bump_cache, bump_files, bump_contract, bump_state, strategy_id, author, task_id,
         commit_sha, notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
@@ -265,30 +264,8 @@ def bump_task(task_id: str) -> str:
     )
 
 
-def bump_brief(author: str, task_id: str = "") -> str:
-    """Return bounded task-focused state; global review uses the paged ledger."""
-    author = _author(author)
-    state = bump_state.load_state(FORUM_DIR)
-    formal = state["formalization"]
-    source = state.get("input_source") or {}
-    focus, related = _task_focus(state, author, task_id)
-    review_phase = PROFILE == "critic" or state.get("phase") == "critic"
-    if review_phase:
-        focus, related = set(), set()  # Critic coverage is never task-filtered.
-    tasks = state.get("formal_tasks", {})
-    issues = [item for item in state.get("source_issues", {}).values()
-              if item.get("status") != "resolved"]
-    requests = list(state.get("replan_requests", {}).values())
-    queued = [item for item in requests if item.get("status") == "queued"]
-    lines = [
-        f"BUMP RUN {state.get('run_id') or 'uninitialized'}",
-        f"Phase: {state.get('phase', 'chunking')}; state revision: {state.get('revision', 0)}",
-        f"Problem SHA-256: {state.get('problem_sha256') or 'unavailable'}",
-        f"Supplied source snapshot: {source.get('candidate_id')}; SHA-256: {source.get('sha256')}",
-        f"Formalization gate: {formal.get('status')} (revision {formal.get('revision')})",
-        f"Global source issues not resolved: {len(issues)}; "
-        f"pending replan requests: {len(queued)}",
-    ]
+def _append_migration_brief(formal: dict, lines: list[str]) -> None:
+    """Add instructions for declaration repairs to the migration brief."""
     from ..bump_migration import is_migration
     if is_migration(formal.get("contract") or {}):
         lines.extend([
@@ -302,288 +279,13 @@ def bump_brief(author: str, task_id: str = "") -> str:
             "those with no repair task. To reopen one, supply its original_id in reopen_tasks; "
             "the controller creates a declaration assignment without inventing a module task.",
         ])
-    focus_id = next(iter(focus)) if len(focus) == 1 else ""
-    blockers = verification_blockers(state, focus_id)
-    preflight = bump_state.submission_blockers(state, focus_id) if focus_id else []
-    blocker_lines = []
-    if blockers:
-        blocker_lines.extend(["", f"LAST CHECKED CANDIDATE REJECTIONS ({len(blockers)}; showing up to 6)",
-                      "These apply to the identified candidate, not every task. "
-                      "A provider named in a rejection is not an additional dependency for unrelated work."])
-        for row in blockers[:6]:
-            blocker_lines.append(f"- {row.get('code')}: {row.get('prerequisite_id') or ''} "
-                         f"tasks={','.join(row.get('task_ids', []))}: {row.get('message', '')[:240]}")
-            blocker_lines.append(f"  Next: {row.get('required_action', '')[:240]}")
-        blocker_lines.append("Exact rejection and source-accounting records: bump_task / bump_requirements.")
-    if preflight:
-        blocker_lines.extend(["", "APPLICABLE FINAL-SUBMISSION PREFLIGHT",
-                              "These conditions would block this task's complete submission, not independent proof research."])
-        for row in preflight[:6]:
-            blocker_lines.append(f"- {row.get('code')}: {row.get('prerequisite_id')}: {row.get('message', '')[:240]}")
-            blocker_lines.append(f"  Next: {row.get('required_action', '')[:240]}")
-    if focus_id:
-        readiness = task_readiness(state, focus_id)
-        blocker_lines.extend(["", "DECLARED TASK DEPENDENCIES",
-            "Statement dependencies: " + (", ".join(row["task_id"] for row in readiness["statement_dependencies"]) or "none"),
-            "Proof dependencies: " + (", ".join(row["task_id"] for row in readiness["proof_dependencies"]) or "none"),
-            "An unfinished global obligation or agent-reported obstacle does not add a dependency."])
-    if not review_phase:
-        lines.extend(blocker_lines)
-    snapshot = formal.get("review_snapshot")
-    snapshot_lines = ([
-        f"Machine snapshot: {snapshot.get('snapshot_id')} "
-        f"({'passed' if snapshot.get('passed') else 'failed'}); main {snapshot.get('main_sha')}",
-        f"Machine evidence artifact: {snapshot.get('artifact_id')}; "
-        "scaffold axiom lists are historical, not current verification.",
-    ] if snapshot else [])
-    if review_phase and snapshot:
-        lines.extend(["", "CURRENT MACHINE SNAPSHOT", *snapshot_lines])
-        snapshot_tasks = snapshot.get("task_statuses", {})
-        accepted = snapshot.get("accepted_candidates", {})
-        lines.append(f"SNAPSHOT TASK EVIDENCE (showing {min(10, len(snapshot_tasks))} of {len(snapshot_tasks)})")
-        for target, status in list(snapshot_tasks.items())[:10]:
-            lines.append(f"- {target}: status={status}; accepted_candidate={accepted.get(target) or 'none'}")
-        snapshot_issues = snapshot.get("issues", [])
-        lines.append(f"SNAPSHOT ISSUES (showing {min(5, len(snapshot_issues))} of {len(snapshot_issues)})")
-        for issue in snapshot_issues[:5]:
-            lines.append(f"- {issue[:240]}")
-        lines.append("Global snapshot failure does not mean every task failed. "
-                     "Read the snapshot artifact and bump_task(task_id) for exact detail.")
-    if review_phase:
-        lines.extend(blocker_lines)  # Never truncate the critic's current snapshot behind repair prose.
-    repairs = [row for row in bump_state.current_manifest_repairs(state)
-               if not related or row.get("task_id") in related]
-    if repairs:
-        lines.extend(["", "CURRENT MANIFEST/REPRESENTATION REPAIR REQUESTS — not acceptance evidence"])
-        for row in repairs[:6]:
-            lines.append(f"- {row['task_id']}: {row['kind']}; {row['status']}; "
-                         f"repair {row['repair_id']}; attempts={len(row.get('attempts', []))}")
-            for blocker in row.get("blockers", [])[:2]:
-                lines.append(f"  {blocker.get('code')}: {blocker.get('message', '')[:240]}")
-        lines.append("Read bump_task(task_id).manifest_repairs for exact scope and blockers; "
-                     "repair completion does not approve mathematical correspondence.")
-    reviews = [(key, bump_representation.current_representation_review(state, key))
-               for key in tasks if not related or key in related]
-    reviews = [(key, row) for key, row in reviews if row]
-    if reviews:
-        lines.extend(["", "CURRENT REPRESENTATION REVIEWS — source correspondence, not proof completion"])
-        for key, row in reviews[:6]:
-            lines.append(f"- {key}: {row['status']}; input {row['input_sha256'][:12]}; "
-                         f"bump_task('{key}') for exact evidence")
-    if focus:
-        lines.extend(["", "YOUR ASSIGNED/CLAIMED TASKS"])
-        for target in sorted(focus):
-            task = tasks[target]
-            lines.append(f"- {target} [{task.get('status')}]: {task.get('title') or task.get('lean_decl')} "
-                         f"{task.get('description', '')[:220]}")
-        lines.append("Exact requirements, source citations and evidence: bump_task(task_id).")
-        owned_files = [(path, row) for path, row in bump_files.reservations(state).items()
-                       if focus.intersection({row["owner_task"], *row["shared_with"]})]
-        if owned_files:
-            lines.append("Reserved files: " + "; ".join(
-                f"{path} (owner {row['owner_task']})" for path, row in owned_files[:6]))
-    if review_phase and (last_round := formal.get("last_round")):
-        lines.extend(["", "LAST FORMALIZATION ATTEMPT"])
-        for owner, reason in list(last_round.get("blocked_launches", {}).items())[:5]:
-            lines.append(f"- {owner}: {reason[:240]}")
-    checkpoints = [record
-                   for owner, records in state.get("worktree_checkpoints", {}).items()
-                   for target, record in records.items()
-                   if (review_phase or owner == bump_state.author_key(author))
-                   and (not related or target in related)]
-    if checkpoints:
-        lines.extend(["", "SAVED PRIVATE WORK (not accepted candidates)"])
-        for record in checkpoints[-5:]:
-            lines.append(f"- {record['author']} / {record['task_id']} revision {record['task_revision']}: "
-                         f"{record['ref']}; artifact {record['manifest_artifact']}")
-    candidates = [
-        item for item in state.get("formal_candidates", {}).values()
-        if bump_state.candidate_is_current(state, item)
-        and (not related or item.get("task_id") in related)
-    ]
-    candidates.sort(key=lambda item: (
-        item.get("status") not in {"submitted", "merging"},
-        item.get("status") != "failed", -(item.get("created_at") or 0),
-    ))
-    if candidates:
-        lines.extend(["", "CURRENT FORMALIZATION CANDIDATES"])
-        for item in candidates[:6]:
-            lines.append(f"- {item['candidate_id']} [{item['status']}] stage={item.get('stage', 'complete')} task={item['task_id']} "
-                         f"by {item['author']} at {item['commit_sha'][:12]}")
-            if item.get("error"):
-                lines.append(f"  failure: {item['error'][:240]}")
-            for record in (item.get("build") or {}, item.get("verification") or {}):
-                if record.get("artifact_id"):
-                    lines.append(f"  artifact {record['artifact_id']}")
-    if issues:
-        lines.extend(["", "SOURCE ISSUES — RESOLVE WITH EVIDENCE, NEVER SILENTLY REWRITE"])
-        relevant = sorted(issues, key=lambda item: bool(
-            related and item.get("task_ids") and not related.intersection(item["task_ids"])
-        ))
-        for item in relevant[:5]:
-            lines.append(f"- {item['issue_id']} [{item['status']}]: {item.get('description', '')[:220]}")
-            for repair_id in item.get("repair_ids", [])[-2:]:
-                repair = state.get("source_repairs", {}).get(repair_id, {})
-                lines.append(f"  proposal {repair_id} by {repair.get('author')}: "
-                             f"{repair.get('explanation', '')[:180]}; artifact {repair.get('artifact_id')}")
-        lines.append("Reports require diagnosis: false alarm, encoding error, genuine source defect, or uncertain. "
-                     "A proposed repair alone does not queue a replan; original documents stay unchanged.")
-    for item in queued[:3]:
-        lines.append(f"Queued replan: {item.get('reason', '')[:200]}")
-    verified_dependencies = _verified_dependency_outputs(state, related - focus)
-    if verified_dependencies:
-        lines.extend(["", "MACHINE-VERIFIED DEPENDENCY OUTPUTS — not source-faithfulness approval"])
-        for record in verified_dependencies[:6]:
-            lines.append(f"- {record['task_id']}: current merged candidate {record['candidate_id']}; "
-                         f"bump_task('{record['task_id']}')")
-            for output in record["outputs"][:6]:
-                lines.append(f"  {output['declaration']} — {output['file']}")
-            if len(record["outputs"]) > 6:
-                lines.append(f"  {len(record['outputs']) - 6} more outputs via bump_task.")
-            if record.get("verification_artifact"):
-                lines.append(f"  verification artifact {record['verification_artifact']}")
-    findings = _relevant_findings(state, related)
-    if findings:
-        lines.extend(["", "LIVE FINDINGS — agent-reported, not Unity acceptance"])
-        for item in findings[:6]:
-            lines.append(f"- {item['finding_id']} by {item.get('author') or 'unknown'} "
-                         f"task={item.get('target') or 'global'} "
-                         f"(agent-reported confidence {item.get('confidence')}/100): "
-                         f"{str(item.get('title') or '')[:160]}; read_finding('{item['finding_id']}')")
-            if item.get("context_status"):
-                lines.append(f"  capture context: {item['context_status']}; retained bytes are historical evidence.")
-            if item.get("declarations"):
-                declarations = item["declarations"]
-                lines.append(f"  agent-reported declarations: {', '.join(declarations[:6])}"
-                             + (f" (+{len(declarations) - 6} more)" if len(declarations) > 6 else ""))
-            code = item.get("code_artifacts") or []
-            for attachment in code[:3]:
-                lines.append(f"  code {attachment['path']}: artifact {attachment['artifact_id']}")
-            if len(code) > 3:
-                lines.append(f"  {len(code) - 3} more code files via read_finding.")
-            lines.append(f"  {item.get('content', '')[:220]}")
-            if item.get("evidence"):
-                lines.append(f"  agent-reported evidence: {item['evidence'][:180]}")
-        lines.append("Read attached bytes with artifact_read; consume content and follow next_offset to null.")
-    obstacles = [
-        item for item in state.get("obstacles", {}).values()
-        if item.get("status") == "open" and (not related or item.get("target") in related | {"", None})
-    ]
-    if obstacles:
-        lines.extend(["", "AGENT-REPORTED OBSTACLES — not additional scheduling constraints"])
-        for item in obstacles[-5:]:
-            lines.append(f"- {item['obstacle_id']} task={item.get('target') or 'global'}: "
-                         f"{item.get('goal_state', '')[:250]}")
-    global_requirements = global_completion_requirements(state)
-    if global_requirements:
-        lines.extend(["", "REMAINING GLOBAL COMPLETION REQUIREMENTS — not local proof blockers",
-                      "Independent work may continue. Missing helper proofs are work to develop or assign."])
-        for row in global_requirements[:4]:
-            lines.append(f"- {row.get('prerequisite_id')}: {row.get('message', '')[:200]}")
-        lines.append("All source-accounting details: bump_requirements(offset=0).")
-    if snapshot and not review_phase:
-        lines.extend(snapshot_lines)
-    requirements = formal.get("requirements", [])
-    lines.extend([
-        "", f"GLOBAL COVERAGE LEDGER: {len(requirements)} requirements",
-        "Read bump_requirements(offset=0) and follow next_offset to null for ALL requirements. "
-        "A focused task view or this bounded brief is not complete coverage.",
-    ])
-    selected_requirements = [
-        item for item in requirements if not related or related.intersection(item["tasks"])
-    ]
-    if selected_requirements:
-        lines.append("RELEVANT REQUIREMENT SUMMARIES" if related else "REQUIREMENT PREVIEW")
-        for item in selected_requirements[:8]:
-            lines.append(f"- {item['id']} → tasks {', '.join(item['tasks'])}: "
-                         f"{item['statement'][:180]}")
-        if len(selected_requirements) > 8:
-            lines.append(f"- {len(selected_requirements) - 8} additional entries available through detail tools.")
-    refs = source.get("source_refs") or []
-    relevant_source_ids = {
-        ref for item in selected_requirements for ref in item.get("source_components", [])
-    }
-    relevant_refs = [ref for ref in refs if not related or ref["ref_id"] in relevant_source_ids]
-    lines.extend(["", "SUPPLIED SOURCE REFERENCES"])
-    for ref in relevant_refs[:6]:
-        lines.append(f"- {ref.get('ref_id')}: {str(ref.get('path', ''))[:140]} "
-                     f"artifact {ref.get('artifact_id')} SHA-256 {ref.get('sha256')}")
-    if len(relevant_refs) > 6:
-        lines.append(f"- {len(relevant_refs) - 6} more references in the detail tools.")
-    owned = [
-        item for item in state.get("strategies", {}).values()
-        if item.get("status") in {"claimed", "paused"}
-        and bump_state.strategy_is_current(state, item)
-        and bump_state.participates(item, author)
-    ]
-    if owned:
-        lines.extend(["", "YOUR CLAIMED/ASSISTED STRATEGIES"])
-        for item in owned[:6]:
-            lines.append(f"- {item['strategy_id']} [{item['status']}] task={item.get('target')}: "
-                         f"{item.get('description', '')[:200]}")
-    yielded = [
-        (owner, target, record)
-        for owner, records in state.get("task_yields", {}).items()
-        for target, record in records.items()
-        if tasks.get(target, {}).get("status") == "pending"
-        and (review_phase or owner == bump_state.author_key(author) or target in related)
-    ]
-    if yielded:
-        yielded.sort(key=lambda row: (row[0] != bump_state.author_key(author), row[1], row[0]))
-        lines.extend(["", "YIELDED ATTEMPTS (agent-local; independent approaches may continue)"])
-        for owner, target, record in yielded[:8]:
-            availability = "ready to reconsider" if bump_state.task_available_to(state, owner, target) else "deferred"
-            lines.append(f"- {owner} / {target} [{availability}]: {record.get('reason', '')[:250]}; "
-                         f"waiting for={','.join(record.get('waiting_for', [])) or 'new relevant work'}")
-    visible_tasks = [tasks[target] for target in sorted(related) if target in tasks] if related else list(tasks.values())
-    if visible_tasks:
-        lines.extend(["", "RELEVANT TASK STATUS" if related else "TASK PREVIEW"])
-        for task in visible_tasks[:10]:
-            assignment = bump_state.assignment_view(state, task['task_id'])
-            lines.append(f"- {task['task_id']} [{task['status']}]: {task.get('title') or task.get('lean_decl')}; "
-                         f"representation={task.get('representation', {}).get('status', 'legacy')}, "
-                         f"verification={task.get('verification', {}).get('status', 'pending')}, "
-                         f"faithfulness={task.get('faithfulness', {}).get('status', 'unreviewed')}; "
-                         f"owners={','.join(assignment['owners'])}; "
-                         f"statement deps={','.join(task.get('statement_dependencies', []))}; "
-                         f"proof deps={','.join(task.get('proof_dependencies', task.get('dependencies', [])))}")
-    questions = [
-        item for item in state.get("questions", {}).values()
-        if item.get("status") == "open" and (
-            not item.get("to") or bump_state.author_key(item.get("to"))
-            == bump_state.author_key(author)
-        ) and (not related or item.get("target") in related | {"", None})
-    ]
-    if questions:
-        lines.extend(["", "OPEN QUESTIONS"])
-        for item in questions[-5:]:
-            lines.append(f"- {item['question_id']}: {item.get('body', '')[:250]}")
-    attempts = [item for item in state.get("chunking_attempts", [])
-                if item.get("candidate_id") == source.get("candidate_id")]
-    if attempts and not related:
-        lines.extend(["", "RECENT CHUNKING ATTEMPTS"])
-        for item in attempts[-3:]:
-            lines.append(f"- {item.get('author')} attempt {item.get('attempt')} "
-                         f"[{item.get('status')}]: {item.get('reason', '')[:250]}")
-    verdicts = state.get("critic_verdicts", [])
-    if verdicts:
-        verdict = verdicts[-1]
-        if review_phase:
-            lines.extend(["", "PRIOR CRITIC FEEDBACK — historical, not current task verification",
-                          f"- snapshot={verdict.get('snapshot_id')}; main={verdict.get('main_sha')}"])
-        else:
-            lines.extend(["", "LATEST FORMALIZATION VERDICT"])
-        lines.append(f"- {verdict.get('verdict')} by {verdict.get('author')}: "
-                     f"{verdict.get('summary', '')[:350]}")
-    if state.get("final_report"):
-        lines.append(f"Run report: artifact {state['final_report'].get('artifact_id')}")
-    text = "\n".join(lines)
-    try:
-        limit = max(2_000, min(32_000, int(os.getenv("UNITY_BUMP_BRIEF_CHARS", "12000"))))
-    except ValueError:
-        limit = 12_000
-    suffix = "\n...[brief truncated] Use bump_task or bump_requirements."
-    return text if len(text) <= limit else text[:limit - len(suffix)].rstrip() + suffix
+
+
+def bump_brief(author: str, task_id: str = "") -> str:
+    """Return bounded task-focused state; global review uses the paged ledger."""
+    return _server_core.brief(
+        _hooks, bump_files, bump_representation, bump_state, 'bump', author, task_id,
+    )
 
 
 def forum_post(thread_id: str, author: str, content: str, reply_to: list[str] | None = None) -> dict:
@@ -633,7 +335,7 @@ def claim_strategy(strategy_id: str, author: str) -> dict:
 def reserve_files(author: str, task_id: str, paths: list[str],
                   share_with: list[str] | None = None) -> dict:
     """Reserve task files; only the owning task can explicitly grant other tasks sharing."""
-    from .. import bump_files
+    from .. import bump_spec as bump_files
     return _server_core.reserve_files(_hooks, bump_files, author, task_id, paths, share_with)
 
 
@@ -768,117 +470,10 @@ def finalize_formalization(
     Declaration repairs may integrate provisionally while other errors remain;
     final migration acceptance requires native selected-source verification.
     """
-    author = _author(author)
-    if stage not in {"representation", "complete"}:
-        raise ValueError("candidate stage must be representation or complete")
-    outputs = normalize_outputs(outputs) if outputs is not None else None
-    with _finalization_lock(author):
-        preflight = bump_state.preflight_formal_submission(
-            FORUM_DIR, strategy_id, author, task_id, stage=stage, outputs=outputs,
-        )
-        if preflight["status"] != "ok":
-            return preflight
-        state = bump_state.load_state(FORUM_DIR)
-        task = state.get("formal_tasks", {}).get(task_id)
-        if state.get("phase") != "formalizing" or not task:
-            raise ValueError("formalization task is unavailable")
-        if task.get("status") != "pending":
-            raise ValueError(f"formalization task is {task.get('status')}, not finalizable")
-        if ((state['formalization'].get('contract') or {}).get('version') == 3
-                and not (outputs or task.get('outputs'))
-                and task.get("migration", {}).get("kind") != "command"):
-            raise ValueError("a first candidate requires its declaration/file outputs")
-        strategy = state.get("strategies", {}).get(strategy_id)
-        if (
-            not strategy
-            or strategy.get("phase") != "formalizing"
-            or strategy.get("target") != task_id
-            or not bump_state.strategy_is_current(state, strategy)
-            or strategy.get("status") != "claimed"
-            or not bump_state.participates(strategy, author)
-        ):
-            raise ValueError("author must own or assist a strategy for this formal task")
-
-        tree = worktree.agent_worktree(_root(), author).resolve()
-        if not tree.is_dir():
-            raise ValueError(f"no active worktree for agent '{author}'")
-
-        selected: list[str] = []
-        for raw in changed_paths or []:
-            relative = Path(str(raw))
-            if relative.is_absolute():
-                try:
-                    relative = relative.resolve().relative_to(tree)
-                except ValueError as exc:
-                    raise ValueError("changed paths must be inside the agent worktree") from exc
-            resolved = (tree / relative).resolve()
-            try:
-                normalized = resolved.relative_to(tree).as_posix()
-            except ValueError as exc:
-                raise ValueError("changed paths must be inside the agent worktree") from exc
-            if not normalized or normalized.split("/", 1)[0] in {
-                ".git", ".unity", ".lake", ".worktrees",
-            }:
-                raise ValueError(f"runtime/build path cannot be finalized: {normalized}")
-            selected.append(normalized)
-
-        if selected:
-            _git(tree, "add", "--", *selected)
-        else:
-            _git(tree, "add", "--all")
-
-        staged = [
-            item for item in _git(
-                tree, "diff", "--cached", "--name-only", "-z"
-            ).stdout.split("\0") if item
-        ]
-        blocked = [
-            path for path in staged
-            if path.split("/", 1)[0] in {".git", ".unity", ".lake", ".worktrees"}
-        ]
-        if blocked:
-            _git(tree, "reset", check=False)
-            raise ValueError("candidate includes runtime/build paths: " + ", ".join(blocked))
-
-        committed = False
-        if staged:
-            expected_file = str(task.get("lean_file") or "").strip().lstrip("./")
-            # The proof may already be committed; the staged repair can live in
-            # another file. Check the complete candidate, not just this commit.
-            base = _git(tree, "merge-base", "HEAD", worktree.main_commit(_root())).stdout.strip()
-            candidate_paths = _git(
-                tree, "diff", "--cached", "--name-only", "-z", base,
-            ).stdout.split("\0")
-            if ((state['formalization'].get('contract') or {}).get('version') != 3
-                    and expected_file and expected_file not in candidate_paths):
-                _git(tree, "reset", check=False)
-                raise ValueError(
-                    f"candidate does not change the target file '{expected_file}'"
-                )
-            commit = _git(
-                tree,
-                "-c", f"user.name=Unity ({author})",
-                "-c", "user.email=unity@localhost",
-                "commit", "-m", f"UNITY: bump candidate for {task_id}",
-                check=False,
-            )
-            if commit.returncode:
-                raise ValueError(commit.stderr.strip() or "could not commit formalization")
-            committed = True
-
-        head = _git(tree, "rev-parse", "HEAD").stdout.strip()
-        result = _submit_formal_commit(
-            strategy_id, author, task_id, head,
-            notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
-            obsolete_files=obsolete_files,
-            submission_context=preflight["context"],
-        )
-        return {
-            **result,
-            "committed": committed,
-            "changed_paths": staged,
-            "commit_sha": head,
-        }
+    return _server_core.finalize_formalization(
+        _hooks, bump_state, 'bump', strategy_id, author, task_id, changed_paths, notes,
+        supersedes, stage, outputs, obsolete_files,
+    )
 
 
 def _current_formal_candidate(state: dict, candidate: dict) -> bool:
@@ -936,33 +531,8 @@ def _saved_task_checkpoint(author: str, task_id: str, state: dict) -> dict | Non
     return _server_core._saved_task_checkpoint(_hooks, bump_state, author, task_id, state)
 
 
-def _checkpoint_task_worktree(tree: Path, author: str, task_id: str, task_revision: int | None) -> dict:
-    """Checkpoint a stopped, locked tree before reassignment; never accept it.
-
-    The immutable ref/artifacts and small recovery manifest precede any reset.
-    Ignored private files are not added to Git or mixed into future candidates.
-    """
-    files = []
-    ignored = _git(tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
-                   "--", ".", ":(exclude).unity", ":(exclude).lake").stdout
-    for relative in ignored.split("\0"):
-        if not relative:
-            continue
-        path = tree / relative
-        info = path.lstat()
-        entry = {"path": relative, "mode": stat.S_IMODE(info.st_mode)}
-        if stat.S_ISLNK(info.st_mode):
-            entry["symlink"] = os.readlink(path)
-        elif stat.S_ISREG(info.st_mode):
-            entry["data"] = base64.b64encode(path.read_bytes()).decode("ascii")
-        else:
-            raise ValueError(f"Cannot checkpoint private special file {relative}; work preserved")
-        files.append(entry)
-    state = bump_state.load_state(FORUM_DIR)
-    archived = artifacts.store_text(
-        _artifacts_dir(), json.dumps({"files": files}), kind="bump_private_files",
-        producer=author, metadata={"task_id": task_id, "task_revision": task_revision},
-    ) if files else None
+def _stage_checkpoint(tree: Path) -> None:
+    """Stage tracked files and new files in separate steps."""
     # Tracked files can live below ignored parents. Updating those tracked
     # paths is valid, while adding the same explicit paths as new files is not.
     # Keep nonignored new files separate so no force-add exposes private state.
@@ -972,29 +542,17 @@ def _checkpoint_task_worktree(tree: Path, author: str, task_id: str, task_revisi
         names = sorted({name for name in names if name})
         for start in range(0, len(names), 256):
             _git(tree, "--literal-pathspecs", "add", staging, "--", *names[start:start + 256])
-    staged = _git(tree, "diff", "--cached", "--quiet", check=False)
-    if staged.returncode not in {0, 1}:
-        raise ValueError("Cannot inspect checkpoint index; work preserved")
-    if staged.returncode or _git(tree, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0:
-        _git(tree, "commit", "-m", "UNITY: checkpoint private bump attempt")
-    head = _git(tree, "rev-parse", "HEAD").stdout.strip()
-    reference = f"refs/unity/bump-checkpoints/{uuid.uuid4().hex}"
-    _git(tree, "update-ref", reference, head)
-    run_id = state.get("run_id", "")
-    checkpoint = {"author": author, "task_id": task_id, "task_revision": task_revision,
-                  "run_id": run_id, "ref": reference, "commit_sha": head,
-                  "ignored_artifact": archived["artifact_id"] if archived else None}
-    manifest = artifacts.store_text(
-        _artifacts_dir(), json.dumps(checkpoint), kind="bump_task_checkpoint",
-        producer=author, metadata={"task_id": task_id, "run_id": run_id},
+
+
+def _checkpoint_task_worktree(tree: Path, author: str, task_id: str, task_revision: int | None) -> dict:
+    """Checkpoint a stopped, locked tree before reassignment; never accept it.
+
+    The immutable ref/artifacts and small recovery manifest precede any reset.
+    Ignored private files are not added to Git or mixed into future candidates.
+    """
+    return _server_core._checkpoint_task_worktree(
+        _hooks, bump_state, PIPELINE, tree, author, task_id, task_revision,
     )
-    checkpoint["manifest_artifact"] = manifest["artifact_id"]
-    path = _checkpoint_manifest_path(author, task_id, run_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # This small durable pointer recovers the checkpoint if the process exits
-    # after reset but before its Forum transaction is committed.
-    artifacts._atomic_write(path, (json.dumps(checkpoint) + "\n").encode())
-    return checkpoint
 
 
 def _restore_private_files(tree: Path, artifact_id: str) -> list[str]:
@@ -1042,185 +600,10 @@ def prepare_formal_worktree(
     serializes the final guard with new claims; the author lock protects both
     candidate submission APIs and their immutable commit ancestry.
     """
-    author = _author(author)
-    with _merge_lock(), _finalization_lock(author), bump_state.transaction(FORUM_DIR) as state:
-        assignments = state.setdefault("worker_tasks", {})
-        identity = bump_state.author_key(author)
-        # Forum registration can change an intended target, but cannot change
-        # which task's private source this worktree actually contains.
-        previous_task = assignments.get(identity, previous_task)
-        formal = state["formalization"]
-        if state.get("phase") != "formalizing" or (
-            expected_revision is not None and formal.get("revision") != expected_revision
-        ):
-            return _sync_blocked("phase_changed", "Formalization phase/revision changed; work preserved.")
-        target_task = state.get("formal_tasks", {}).get(next_task, {})
-        if target_task.get("status") != "pending":
-            return _sync_blocked("task_unavailable", "The next formal task is no longer pending.")
-        repair_allowed = bool(repair_id and repair_input_sha256 and bump_state.repair_available_to(
-            state, author, next_task, repair_id, repair_input_sha256,
-        ))
-        if (repair_id or repair_input_sha256) and not repair_allowed:
-            return _sync_blocked("repair_changed", "The exact repair permission is no longer current; work preserved.")
-        if not repair_allowed and not bump_state.task_ready(state, target_task):
-            return _sync_blocked("dependencies_pending", "The next formal task has unresolved dependencies.")
-        if has_pending_formal_candidate(state, author):
-            return _sync_blocked("candidate_pending", "Candidate review is pending; its branch is preserved.")
-        tree = worktree.agent_worktree(_root(), author)
-        if not tree.is_dir():
-            return _sync_blocked("missing_worktree", "The agent has no active worktree.")
-        assignment_path = _worktree_assignment_path(author, state)
-        assignment = json.loads(assignment_path.read_text()) if assignment_path.is_file() else {}
-        handoff = assignment.get("repair_handoff") or {}
-        handoff_finished = bool(handoff and state.get("task_yields", {}).get(identity, {}).get(
-            handoff["previous_task"], {}).get("repair_handoff_sha256") == bump_state.digest(handoff))
-        if handoff and not handoff_finished:
-            # A durable assignment can advance before the Forum claim release
-            # commits. Revalidate its exact source-bound repair before retrying
-            # the reset or completing that interrupted release.
-            previous = state["formal_tasks"].get(handoff["previous_task"], {})
-            checkpoint = _saved_task_checkpoint(author, handoff["previous_task"], state)
-            if (not repair_allowed or handoff.get("repair_id") != repair_id
-                    or handoff.get("repair_input_sha256") != repair_input_sha256
-                    or handoff.get("source_identity_sha256") != bump_state.digest(state.get("input_source") or {})
-                    or handoff.get("next_task") != next_task
-                    or handoff.get("next_task_revision") != target_task.get("revision")
-                    or handoff.get("previous_task_revision") != previous.get("revision")
-                    or not _declared_prerequisite(state, handoff["previous_task"], next_task)
-                    or not checkpoint
-                    or checkpoint.get("manifest_artifact") != handoff.get("checkpoint_manifest_artifact")):
-                return _sync_blocked("repair_changed", "Checkpointed repair handoff changed; claims and work preserved.")
-            if set(unresolved_formal_tasks(state, author)) - {handoff["previous_task"], next_task}:
-                return _sync_blocked("unresolved_work", "Unrelated unfinished task work is preserved.")
-            state.setdefault("worktree_checkpoints", {}).setdefault(identity, {})[handoff["previous_task"]] = checkpoint
-        recovered = {}
-        if assignment.get("pending"):
-            main_sha = _accepted_formal_main(state)
-            if not main_sha:
-                return _sync_blocked("main_changed", "Main differs from the accepted formalization revision.")
-            recovered = _reset_formal_assignment(
-                tree, author, assignment["task_id"], assignment["task_revision"], state, main_sha,
-                repair_handoff=handoff if not handoff_finished else None,
-            )
-            if not recovered.get("ok"):
-                return recovered
-            assignment["pending"] = False
-        if handoff and not handoff_finished:
-            _finish_repair_handoff(state, author, handoff)
-            recovered["parked_checkpoint"] = checkpoint
-        if assignment:
-            previous_task = assignment["task_id"]
-            assignments[identity] = previous_task
-        # A legacy assignment has no reliable revision binding; save it for
-        # selective reuse, never relabel its bytes with today's task revision.
-        previous_revision = assignment.get("task_revision")
-        retired = state.get("retired_tasks", {}).get(previous_task, {})
-        continuing_refinement = next_task in retired.get("replaced_by", [])
-        if previous_task == next_task or continuing_refinement:
-            result = {"ok": True, "preserved": True, "worktree": str(tree), **recovered}
-            # Representation-only adoption keeps this task alive. Bring a clean
-            # stopped tree onto accepted main so later candidates do not submit
-            # its already-integrated representation again. Never erase edits.
-            main_sha = _accepted_formal_main(state)
-            if (not result.get("checkpoint_restored")
-                    and (formal.get("contract") or {}).get("version") == 3 and main_sha
-                    and not _git(tree, "status", "--porcelain", "--untracked-files=no").stdout.strip()):
-                merged = _git(tree, "merge", "--no-edit", "--no-autostash", "--no-overwrite-ignore",
-                              main_sha, check=False)
-                if merged.returncode:
-                    result["sync_warning"] = "Resolve the preserved worktree merge conflict before finalizing."
-            # Keep recovery provenance until a later transaction observes the
-            # committed yield. A crash after this durable write must not orphan
-            # the dependent claim even when the Git reset already succeeded.
-            _record_worktree_assignment(author, next_task, target_task.get("revision"), state,
-                                       repair_handoff=handoff if not handoff_finished else None)
-            return result
-        previous = state.get("formal_tasks", {}).get(previous_task, {})
-        # A refinement can introduce a missing interface and block every former
-        # assignment. An unclaimed attempt can help that prerequisite after its
-        # private work has been saved.
-        prerequisite_reassignment = next_task in {
-            item["task_id"] for item in ready_statement_prerequisites(state, previous_task)
-        }
-        repair_reassignment = repair_allowed and _declared_prerequisite(state, previous_task, next_task)
-        yielded_reassignment = bump_state.has_yielded(state, author, previous_task)
-        unresolved = set(unresolved_formal_tasks(state, author))
-        if yielded_reassignment or repair_reassignment:
-            unresolved.discard(next_task)  # The agent may already have claimed its chosen next task.
-        if repair_reassignment:
-            # The stopped worker's related dependent claim can be parked only
-            # after its source is checkpointed below. Unrelated claims remain
-            # a hard blocker; other authors' participation is never released.
-            unresolved.discard(previous_task)
-        if unresolved or (
-            previous_task and previous.get("status") != "complete"
-            and not prerequisite_reassignment and not yielded_reassignment and not repair_reassignment
-        ):
-            return _sync_blocked("unresolved_work", "Unfinished task work is preserved; resume it first.")
-        main_sha = _accepted_formal_main(state)
-        if not main_sha:
-            return _sync_blocked("main_changed", "Main differs from the accepted formalization revision.")
-        if previous.get("status") == "complete":
-            checkpoint = None
-            if previous.get("migration"):
-                # Another declaration's merge can clear this task's diagnostics
-                # while its stopped worker still has useful private edits.
-                checkpoint = _checkpoint_task_worktree(
-                    tree, author, previous_task, previous_revision,
-                )
-                state.setdefault("worktree_checkpoints", {}).setdefault(identity, {})[previous_task] = checkpoint
-            result = _reset_formal_assignment(
-                tree, author, next_task, target_task.get("revision"), state, main_sha,
-            )
-            if checkpoint:
-                result["parked_checkpoint"] = checkpoint
-            return result
-
-        private_status = _git(tree, "status", "--porcelain", "--", ".",
-                              ":(exclude).unity", ":(exclude).lake").stdout.strip()
-        ignored = _git(tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
-                       "--", ".", ":(exclude).unity", ":(exclude).lake").stdout
-        private_commits = _git(tree, "merge-base", "--is-ancestor", "HEAD", main_sha, check=False).returncode != 0
-        if repair_reassignment or ((prerequisite_reassignment or yielded_reassignment) and (
-                private_status or ignored or private_commits)):
-            checkpoint = _checkpoint_task_worktree(
-                tree, author, previous_task, previous_revision,
-            )
-            state.setdefault("worktree_checkpoints", {}).setdefault(identity, {})[previous_task] = checkpoint
-            handoff = {"previous_task": previous_task, "previous_task_revision": previous.get("revision"),
-                       "next_task": next_task, "next_task_revision": target_task.get("revision"),
-                       "repair_id": repair_id, "repair_input_sha256": repair_input_sha256,
-                       "source_identity_sha256": bump_state.digest(state.get("input_source") or {}),
-                       "checkpoint_manifest_artifact": checkpoint["manifest_artifact"]} if repair_reassignment else None
-            result = _reset_formal_assignment(
-                tree, author, next_task, target_task.get("revision"), state, main_sha,
-                repair_handoff=handoff,
-            )
-            if result.get("ok"):
-                result["parked_checkpoint"] = checkpoint
-                if repair_reassignment:
-                    _finish_repair_handoff(state, author, handoff)
-            return result
-
-        # A fresh/unassigned tree has no known obsolete task. Never reset it:
-        # accept a clean ancestor of main, but preserve unexplained local work.
-        if private_status:
-            return _sync_blocked("dirty_worktree", "Local edits are preserved; reconcile them before changing tasks.")
-        if ignored:
-            return _sync_blocked("ignored_work", "Ignored private files are preserved; reconcile them before changing tasks.")
-        if private_commits:
-            return _sync_blocked("local_commits", "Private commits are preserved; reconcile them before changing tasks.")
-        merged = _git(tree, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", main_sha, check=False)
-        if merged.returncode:
-            return _sync_blocked("local_commits", merged.stderr.strip() or "Unassigned commits are preserved.")
-        worktree.link_runtime_state(tree, _root())
-        worktree.symlink_lake_cache(tree, _root())
-        if _saved_task_checkpoint(author, next_task, state):
-            return _reset_formal_assignment(
-                tree, author, next_task, target_task.get("revision"), state, main_sha,
-            )
-        _record_worktree_assignment(author, next_task, target_task.get("revision"), state)
-        return {"ok": True, "main_sha": main_sha, "worktree": str(tree)}
+    return _server_core.prepare_formal_worktree(
+        _hooks, bump_state, author, previous_task, next_task, expected_revision=expected_revision,
+        repair_id=repair_id, repair_input_sha256=repair_input_sha256,
+    )
 
 
 def sync_from_main(author: str, reason: str = "") -> dict:
@@ -1323,7 +706,7 @@ def validate_chunks() -> dict:
     draft_path = os.getenv("UNITY_BUMP_DRAFT_PATH", "")
     if not draft_path:
         raise ValueError("validate_chunks requires an assigned chunking draft path")
-    from ..bump_input import bump_paths
+    from ..bump_spec import bump_paths
     from ..bump_runtime import validate_chunking_draft
     from ..config import Paths
 

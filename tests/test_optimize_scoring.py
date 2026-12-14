@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import artifacts, optimize_jobs as jobs, optimize_metrics as m
+from unity import artifacts, optimize_workspace as jobs, optimize_metrics as m
 from unity import optimize_scoring as scoring, optimize_verification as v
 
 _REAL_JOB_RUN = jobs.run
@@ -36,7 +36,7 @@ class ScoringTests(unittest.IsolatedAsyncioTestCase):
         self.method = {"description": "Explicit fixture tactic inventory", "direction": "lower"}
         self.build_calls, self.evaluations = [], []
         self.build_failure = False
-        build = patch("unity.optimize_jobs.run", side_effect=self.fake_build)
+        build = patch('unity.optimize_workspace.run', side_effect=self.fake_build)
         build.start()
         self.addCleanup(build.stop)
         discover = patch("unity.optimize_workspace.discover", return_value={

@@ -11,7 +11,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
-from ..roster import Agent
+from ..config import Agent
 
 CompletionCallback = Callable[[str | None], Awaitable[str | None]]
 
@@ -220,6 +220,16 @@ def _tool_log(find_unity_dir, cwd, name: str, tool: str, detail: str = "") -> No
 
 def _formal_log(hooks, name: str, msg, cwd=None) -> None:
     """Print an agent message to the console."""
+    return _log_message(hooks, name, msg, cwd, check_status=False)
+
+
+def _managed_log(hooks, name: str, msg, cwd=None) -> None:
+    """Print an agent message to the console."""
+    return _log_message(hooks, name, msg, cwd, check_status=True)
+
+
+def _log_message(hooks, name: str, msg, cwd, *, check_status: bool) -> None:
+    """Print an agent message to the console."""
     content = getattr(msg, "content", None)
     if isinstance(content, list):  # AssistantMessage-like
         for b in content:
@@ -272,7 +282,14 @@ def _formal_log(hooks, name: str, msg, cwd=None) -> None:
             tail = hooks._delta_buf.pop(name, "")
             if tail.strip():
                 hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] {tail[:300]}")
-            hooks._console.print(f"[green]{_ts()} \\[{name}] ✓ turn complete[/green]")
+            status = "completed"
+            if check_status:
+                status = getattr(getattr(payload, "turn", None), "status", None)
+                status = getattr(status, "value", status)
+            if status == "completed":
+                hooks._console.print(f"[green]{_ts()} \\[{name}] ✓ turn complete[/green]")
+            else:
+                hooks._console.print(f"[yellow]{_ts()} \\[{name}] turn ended: {status or 'unknown'}[/yellow]")
         return
     text = getattr(msg, "text", None) or getattr(msg, "message", None)
     if text:
@@ -410,11 +427,17 @@ async def _claude_continuation(hooks, agent, options, prompt, cwd,
 def _source_write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
                         writable_roots: tuple[Path, ...] = ()) -> str | None:
     """Write config.toml in CODEX_HOME with sandbox, provider and MCP server settings."""
+    return _write_codex_config(
+        sys.modules[__name__], home, agent, mcp_servers, writable_roots, project=False, policy=None,
+    )
+
+
+def _write_codex_config(runtime, home, agent, mcp_servers, writable_roots, *, project, policy):
+    """Write the sandbox, provider, server and tool settings in the agent directory."""
     home.mkdir(parents=True, exist_ok=True)
-    # No api_key -> ride the user's Codex subscription: copy their login into this
-    # agent's isolated CODEX_HOME.
+    # Without an API key, copy the login file to the agent directory.
     if not agent.api_key:
-        user_auth = Path.home() / ".codex" / "auth.json"
+        user_auth = runtime.Path.home() / ".codex" / "auth.json"
         if user_auth.exists():
             import shutil
             shutil.copy2(user_auth, home / "auth.json")
@@ -422,7 +445,7 @@ def _source_write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
     # Keep network access for tools, without granting the main source checkout.
     lines += ["[sandbox_workspace_write]", "network_access = true"]
     if writable_roots:
-        lines.append("writable_roots = " + json.dumps([str(path) for path in writable_roots]))
+        lines.append("writable_roots = " + runtime.json.dumps([str(path) for path in writable_roots]))
         lines += ["exclude_slash_tmp = true", "exclude_tmpdir_env_var = true"]
     lines.append("")
     provider = None
@@ -441,23 +464,35 @@ def _source_write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
     for name, cfg in (mcp_servers or {}).items():
         lines.append(f"[mcp_servers.{name}]")
         if cfg.get("command"):
-            lines.append(f'command = "{cfg["command"]}"')
-            if cfg.get("args"):
-                args = ", ".join(f'"{a}"' for a in cfg["args"])
-                lines.append(f"args = [{args}]")
+            if project:
+                lines.append("command = " + runtime.json.dumps(cfg["command"]))
+                if cfg.get("args"):
+                    lines.append("args = " + runtime.json.dumps(cfg["args"]))
+            else:
+                lines.append(f'command = "{cfg["command"]}"')
+                if cfg.get("args"):
+                    args = ", ".join(f'"{a}"' for a in cfg["args"])
+                    lines.append(f"args = [{args}]")
         elif cfg.get("url"):
-            lines.append("url = " + json.dumps(cfg["url"]))
+            lines.append("url = " + runtime.json.dumps(cfg["url"]))
             headers = cfg.get("http_headers") or cfg.get("headers")
             if headers:
                 lines.append("http_headers = { " + ", ".join(
-                    f"{json.dumps(key)} = {json.dumps(value)}" for key, value in headers.items()
+                    f"{runtime.json.dumps(key)} = {runtime.json.dumps(value)}" for key, value in headers.items()
                 ) + " }")
+        if project and name in policy:
+            lines.append("enabled_tools = " + runtime.json.dumps(policy[name]))
+            lines.append('default_tools_approval_mode = "prompt"')
         lines.append("")
         if cfg.get("env"):
             lines.append(f"[mcp_servers.{name}.env]")
             for k, v in cfg["env"].items():
-                lines.append(f'{k} = {json.dumps(str(v), ensure_ascii=False)}')
+                lines.append(f'{k} = {runtime.json.dumps(str(v), ensure_ascii=False)}')
             lines.append("")
+        if project:
+            for tool in policy.get(name, ()):
+                lines.extend((f"[mcp_servers.{name}.tools.{tool}]",
+                              'approval_mode = "approve"', ""))
     (home / "config.toml").write_text("\n".join(lines))
     return provider
 
@@ -607,20 +642,65 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
                         mcp_profile: str = "autoformalize",
                         on_normal_completion: CompletionCallback | None = None) -> str | None:
     """Run a Codex agent in a new thread with the given prompt."""
+    return await _run_codex(
+        hooks, sys.modules[__name__], pipeline, agent, system_prompt, prompt, cwd, mcp_servers,
+        project=False, permission=permission, idle_timeout=idle_timeout, subagents=subagents,
+        interrupt_event=interrupt_event, env_overrides=env_overrides, own_process_group=own_process_group,
+        mcp_profile=mcp_profile, on_normal_completion=on_normal_completion,
+    )
+
+
+async def _run_codex(
+    hooks, runtime, pipeline, agent: Agent, system_prompt: str, prompt: str, cwd: Path, mcp_servers: dict,
+    *, project: bool, permission: str, idle_timeout: float, subagents, interrupt_event: asyncio.Event | None,
+    env_overrides: dict[str, str] | None, own_process_group: bool, mcp_profile: str,
+    on_normal_completion: CompletionCallback | None,
+) -> str | None:
+    """Run the Codex thread. Use the cleanup procedure for the selected pipeline."""
+    # The source pipelines use shared runtime functions and local hooks.
+    # Formalize and Bump supply both from their local modules.
     from openai_codex import AsyncCodex, CodexConfig, Sandbox
+
+    bump = project and pipeline == "bump"
+    if bump:
+        effort = None
+        if mcp_profile == "bump":
+            value = (env_overrides or {}).get(
+                "UNITY_BUMP_CODEX_REASONING_EFFORT", runtime.os.environ.get("UNITY_BUMP_CODEX_REASONING_EFFORT")
+            )
+            effort = hooks._bump_codex_reasoning_effort(agent.name, value)
 
     system_prompt = system_prompt + hooks._codex_mcp_note(
         mcp_profile, (env_overrides or {}).get(f'UNITY_{pipeline.upper()}_PROFILE'),
     )
 
-    home = Path(tempfile.mkdtemp(prefix="unity-codex-"))
+    home = runtime.Path(runtime.tempfile.mkdtemp(prefix="unity-codex-"))
     roots = hooks._worktree_write_roots(cwd)
     if roots:
-        system_prompt += _worktree_prompt(cwd)
-    provider = hooks._write_codex_config(home, agent, mcp_servers,
-                                   writable_roots=roots)
+        system_prompt += runtime._worktree_prompt(cwd)
+    if project:
+        phase = None
+        policy = {}
+        if mcp_profile == pipeline:
+            phase = (env_overrides or {}).get(f"UNITY_{pipeline.upper()}_PROFILE")
+            if phase is None:
+                forum_args = mcp_servers.get("unity-forum", {}).get("args", [])
+                if len(forum_args) == 8 and forum_args[6] == "--profile":
+                    phase = forum_args[7]
+            if phase is None:
+                raise ValueError(f"{pipeline} Codex worker requires an explicit phase")
+            if bump:
+                policy = hooks._bump_codex_tool_policy(mcp_servers, phase)
+            else:
+                policy = hooks._formalize_codex_tool_policy(mcp_servers, phase)
+        if bump:
+            provider = hooks._write_codex_config(home, agent, mcp_servers, writable_roots=roots, bump_phase=phase)
+        else:
+            provider = hooks._write_codex_config(home, agent, mcp_servers, writable_roots=roots, formalize_phase=phase)
+    else:
+        provider = hooks._write_codex_config(home, agent, mcp_servers, writable_roots=roots)
     hooks._write_codex_agents(home, subagents)
-    # bypassPermissions ~ full_access; anything more restrictive still needs to edit files.
+    # A worker with a restricted workspace must still be able to edit its files.
     sandbox = (Sandbox.workspace_write if roots or permission != "bypassPermissions"
                else Sandbox.full_access)
 
@@ -629,7 +709,7 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
     import shutil as _sh
     codex_bin = _sh.which("codex")
     pid_file = None
-    if own_process_group and os.name == "posix":
+    if own_process_group and runtime.os.name == "posix":
         if codex_bin is None:
             try:
                 from codex_cli_bin import bundled_codex_path
@@ -637,7 +717,7 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
             except ImportError:
                 pass
         if codex_bin:
-            wrapped, pid_file = hooks._process_group_wrapper(Path(codex_bin), home, "codex")
+            wrapped, pid_file = hooks._process_group_wrapper(runtime.Path(codex_bin), home, "codex")
             codex_bin = str(wrapped)
     attempt = 0
     while True:
@@ -650,18 +730,32 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
             config_kwargs["config_overrides"] = (
                 'sandbox_mode="workspace-write"',
                 'approval_policy="never"',
-                "sandbox_workspace_write.writable_roots=" + json.dumps([str(path) for path in roots]),
+                "sandbox_workspace_write.writable_roots=" + runtime.json.dumps([str(path) for path in roots]),
                 "sandbox_workspace_write.network_access=true",
                 "sandbox_workspace_write.exclude_slash_tmp=true",
                 "sandbox_workspace_write.exclude_tmpdir_env_var=true",
             )
-        if mcp_profile == pipeline and (env_overrides or {}).get("UNITY_REAL_LAKE"):
-            # Login startup and cached shell state can move elan ahead of autoformalize's
-            # Lake shim even when the app-server process receives the right PATH.
+        # Keep the Lake wrapper first in the shell search path.
+        if bump:
+            if mcp_profile == "bump":
+                config_kwargs["config_overrides"] = (
+                    config_kwargs.get("config_overrides", ())
+                    + hooks._bump_codex_shell_overrides(agent_env)
+                    + hooks._bump_codex_policy_overrides(policy, mcp_servers)
+                    + (("model_reasoning_effort=" + runtime.json.dumps(effort),) if effort is not None else ())
+                )
+        elif project:
+            if mcp_profile == "formalize":
+                config_kwargs["config_overrides"] = (
+                    config_kwargs.get("config_overrides", ())
+                    + hooks._formalize_codex_shell_overrides(agent_env)
+                    + hooks._formalize_codex_policy_overrides(policy, mcp_servers)
+                )
+        elif mcp_profile == pipeline and (env_overrides or {}).get("UNITY_REAL_LAKE"):
             config_kwargs["config_overrides"] = config_kwargs.get("config_overrides", ()) + (
                 "allow_login_shell=false",
                 "features.shell_snapshot=false",
-                "shell_environment_policy.set.PATH=" + json.dumps(agent_env["PATH"]),
+                "shell_environment_policy.set.PATH=" + runtime.json.dumps(agent_env["PATH"]),
             )
         cfg = CodexConfig(
             cwd=str(cwd), env=agent_env, codex_bin=codex_bin, **config_kwargs,
@@ -669,8 +763,8 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
         codex = AsyncCodex(config=cfg)
         final = None
         interrupt_task = None
-        turn_finished = asyncio.Event()
-        stream_started = asyncio.Event()
+        turn_finished = runtime.asyncio.Event()
+        stream_started = runtime.asyncio.Event()
         try:
             # login_api_key is OpenAI-official auth only; custom providers (base_url set)
             # authenticate via the provider's env_key (CODEX_API_KEY in _agent_env).
@@ -694,44 +788,40 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
                 if (hooks._stop_requested(cwd)
                         or (interrupt_event is not None and interrupt_event.is_set())):
                     return final
-                turn_finished = asyncio.Event()
-                stream_started = asyncio.Event()
+                turn_finished = runtime.asyncio.Event()
+                stream_started = runtime.asyncio.Event()
                 final = None
                 handle = await thread.turn(next_prompt)
 
                 async def interrupt_turn() -> None:
-                    """Stop a Codex turn without cancelling its thread-backed queue wait.
-
-                    openai-codex implements next_turn_notification with asyncio.to_thread
-                    around a blocking Queue.get(). Cancelling that await abandons the worker
-                    thread. Ask the app server to interrupt instead, then leave the stream
-                    registered until it completes or transport shutdown wakes the waiter.
-                    """
+                    """Request an interrupt and keep the stream open until the turn ends."""
+                    # The SDK waits for a queue item in another thread. Keep the waiter
+                    # registered until the server stops the turn or closes the stream.
                     assert interrupt_event is not None
                     await interrupt_event.wait()
                     await stream_started.wait()
                     try:
-                        await asyncio.wait_for(
+                        await runtime.asyncio.wait_for(
                             handle.interrupt(), timeout=hooks._CODEX_INTERRUPT_REQUEST_TIMEOUT
                         )
-                    except asyncio.CancelledError:
+                    except runtime.asyncio.CancelledError:
                         raise
                     except Exception:
-                        await asyncio.wait_for(codex.close(), timeout=hooks._CODEX_CLOSE_TIMEOUT)
+                        await runtime.asyncio.wait_for(codex.close(), timeout=hooks._CODEX_CLOSE_TIMEOUT)
                         return
 
                     try:
-                        await asyncio.wait_for(
+                        await runtime.asyncio.wait_for(
                             turn_finished.wait(), timeout=hooks._CODEX_INTERRUPT_DRAIN_TIMEOUT
                         )
-                    except asyncio.TimeoutError:
+                    except runtime.asyncio.TimeoutError:
                         # Interrupt was acknowledged but no terminal event arrived. Close
                         # while the stream queue is still registered so fail_all() wakes its
                         # blocking notification waiter before the generator unregisters it.
-                        await asyncio.wait_for(codex.close(), timeout=hooks._CODEX_CLOSE_TIMEOUT)
+                        await runtime.asyncio.wait_for(codex.close(), timeout=hooks._CODEX_CLOSE_TIMEOUT)
 
                 if interrupt_event is not None:
-                    interrupt_task = asyncio.create_task(
+                    interrupt_task = runtime.asyncio.create_task(
                         interrupt_turn(), name=f"codex-interrupt:{agent.name}"
                     )
 
@@ -740,19 +830,32 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
                 # stream and assemble the final response from agentMessage items ourselves.
                 usage = None
                 successful = False
+                if bump:
+                    failure_detail = ""
                 async for note in hooks._codex_notifications(
-                    handle, codex, idle_timeout, stream_started
+                    handle, codex, idle_timeout, stream_started, *((pid_file,) if bump else ())
                 ):
                     hooks._log(agent.name, note, cwd)
                     if hooks._stop_requested(cwd):
-                        hooks._console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
+                        hooks._console.print(f"[yellow]{runtime._ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
                         break
                     method = getattr(note, "method", "") or ""
                     payload = getattr(note, "payload", None)
+                    if bump and method in {"error", "turn/failed"}:
+                        error = getattr(payload, "error", None)
+                        failure_detail = str(getattr(error, "message", None)
+                                             or getattr(payload, "message", None) or failure_detail)[:1000]
                     if method == "turn/completed":
                         turn_finished.set()
-                        status = getattr(getattr(payload, "turn", None), "status", None)
-                        successful = getattr(status, "value", status) == "completed"
+                        if bump:
+                            turn = getattr(payload, "turn", None)
+                            status = getattr(turn, "status", None)
+                            successful = getattr(status, "value", status) == "completed"
+                            error = getattr(turn, "error", None)
+                            failure_detail = str(getattr(error, "message", None) or failure_detail)[:1000]
+                        else:
+                            status = getattr(getattr(payload, "turn", None), "status", None)
+                            successful = getattr(status, "value", status) == "completed"
                     if method == "item/completed":
                         root = getattr(getattr(payload, "item", None), "root", None)
                         if getattr(root, "type", "") == "agentMessage":
@@ -767,21 +870,38 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
                 hooks._last_run_stats[agent.name] = {"cost_usd": None, "usage": thread_usage}
                 if interrupt_task is not None:
                     interrupt_task.cancel()
-                    await asyncio.gather(interrupt_task, return_exceptions=True)
+                    await runtime.asyncio.gather(interrupt_task, return_exceptions=True)
                     interrupt_task = None
-                if (on_normal_completion is None or hooks._stop_requested(cwd)
-                        or (interrupt_event is not None and interrupt_event.is_set())):
-                    return final
-                if not successful:
-                    raise hooks._UnsuccessfulTurnError("Codex turn did not complete successfully")
+                if bump:
+                    if (hooks._stop_requested(cwd)
+                            or (interrupt_event is not None and interrupt_event.is_set())):
+                        return final
+                    if not successful:
+                        if (mcp_profile == "bump"
+                                and "selected model is at capacity" in failure_detail.lower()):
+                            raise hooks.BumpProviderCapacityError(failure_detail)
+                        # Codex can report provider errors as a terminal notification
+                        # rather than raising from the stream. Route those through
+                        # the same inherited transport retry cap and backoff.
+                        raise RuntimeError("Codex turn did not complete successfully"
+                                           + (": " + failure_detail if failure_detail else ""))
+                    if on_normal_completion is None:
+                        return final
+                else:
+                    if (on_normal_completion is None or hooks._stop_requested(cwd)
+                            or (interrupt_event is not None and interrupt_event.is_set())):
+                        return final
+                    if not successful:
+                        raise hooks._UnsuccessfulTurnError("Codex turn did not complete successfully")
                 next_prompt = await hooks._completion_feedback(on_normal_completion, final, cwd)
                 if not next_prompt:
                     return final
-        except asyncio.CancelledError:
+        except runtime.asyncio.CancelledError:
             raise
         except hooks._CompletionCallbackError as exc:
             raise exc.error
-        except hooks._UnsuccessfulTurnError:
+        except ((hooks.SpawnCleanupError, hooks.BumpProviderCapacityError, hooks._UnsuccessfulTurnError)
+                if bump else hooks._UnsuccessfulTurnError):
             raise
         except Exception as e:
             if interrupt_event is not None and interrupt_event.is_set():
@@ -790,18 +910,21 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
                 raise
             wait = hooks._retry_sleep(e)
             hooks._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-            await asyncio.sleep(wait)
+            await runtime.asyncio.sleep(wait)
         finally:
             turn_finished.set()
-            if interrupt_task is not None:
-                interrupt_task.cancel()
-                await asyncio.gather(interrupt_task, return_exceptions=True)
-            # close() can hang after an aborted turn; don't let cleanup wedge the agent.
-            try:
-                await asyncio.wait_for(codex.close(), timeout=hooks._CODEX_CLOSE_TIMEOUT)
-            except (asyncio.TimeoutError, Exception):
-                pass
-            await hooks._terminate_process_group(pid_file)
+            if bump:
+                await hooks._cleanup_codex_attempt(codex, interrupt_task, pid_file)
+            else:
+                if interrupt_task is not None:
+                    interrupt_task.cancel()
+                    await runtime.asyncio.gather(interrupt_task, return_exceptions=True)
+                # close() can hang after an aborted turn; don't let cleanup wedge the agent.
+                try:
+                    await runtime.asyncio.wait_for(codex.close(), timeout=hooks._CODEX_CLOSE_TIMEOUT)
+                except (runtime.asyncio.TimeoutError, Exception):
+                    pass
+                await hooks._terminate_process_group(pid_file)
 
 
 async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt: str, prompt: str, cwd: Path,
@@ -1229,72 +1352,6 @@ async def _terminate_process_group_checked(hooks, pid_file: Path | None, *, capt
         await asyncio.sleep(hooks._PROCESS_GROUP_POLL_SECONDS)
     hooks._record_process_group_closed(pid_file, pgid)
     pid_file.unlink(missing_ok=True)
-
-
-def _managed_log(hooks, name: str, msg, cwd=None) -> None:
-    """Print an agent message to the console."""
-    content = getattr(msg, "content", None)
-    if isinstance(content, list):  # AssistantMessage-like
-        for b in content:
-            text = getattr(b, "text", "")
-            if isinstance(text, str) and text.strip():
-                hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] {text[:500]}")
-            elif getattr(b, "name", None):
-                hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {b.name}[/cyan]")
-                hooks._tool_log(cwd, name, b.name)
-        return
-    if type(msg).__name__ == "ResultMessage":
-        cost = getattr(msg, "total_cost_usd", None)
-        suffix = f" — ${cost:.4f}" if isinstance(cost, (int, float)) else ""
-        hooks._console.print(f"[green]{_ts()} \\[{name}] ✓ done{suffix}[/green]")
-        return
-    method = getattr(msg, "method", None)
-    if method:  # codex Notification: typed payload objects
-        payload = getattr(msg, "payload", None)
-        if method == "item/agentMessage/delta":
-            # providers stream token-level deltas; buffer per agent and emit whole lines
-            delta = str(getattr(payload, "delta", "") or "")
-            buf = hooks._delta_buf.get(name, "") + delta
-            while "\n" in buf or len(buf) >= 300:
-                cut = buf.find("\n") if "\n" in buf else 300
-                line, buf = buf[:cut], buf[cut:].lstrip("\n")
-                if line.strip():
-                    hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] {line[:300]}")
-            hooks._delta_buf[name] = buf
-        elif method == "item/started":
-            root = getattr(getattr(payload, "item", None), "root", None)
-            rtype = getattr(root, "type", "")
-            if rtype == "commandExecution":
-                cmd = str(getattr(root, "command", ""))
-                hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {cmd[:160]}[/cyan]")
-                hooks._tool_log(cwd, name, "shell", cmd)
-            elif rtype == "mcpToolCall":
-                server = str(getattr(root, "server", "") or "")
-                tool = str(getattr(root, "tool", "") or "")
-                label = f"{server}.{tool}".strip(".")
-                hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] [cyan]⚙ {label}[/cyan]")
-                hooks._tool_log(cwd, name, label)
-            elif rtype and rtype not in ("agentMessage", "reasoning", "error"):
-                hooks._tool_log(cwd, name, rtype)
-        elif method in ("error", "turn/failed"):
-            payload_err = getattr(payload, "error", None)
-            msg_txt = (getattr(payload_err, "message", None) or getattr(payload, "message", None)
-                       or str(payload)[:200])
-            hooks._console.print(f"[red]{_ts()} \\[{name}] ✗ {method}: {str(msg_txt)[:300]}[/red]")
-        elif method == "turn/completed":
-            tail = hooks._delta_buf.pop(name, "")
-            if tail.strip():
-                hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] {tail[:300]}")
-            status = getattr(getattr(payload, "turn", None), "status", None)
-            status = getattr(status, "value", status)
-            if status == "completed":
-                hooks._console.print(f"[green]{_ts()} \\[{name}] ✓ turn complete[/green]")
-            else:
-                hooks._console.print(f"[yellow]{_ts()} \\[{name}] turn ended: {status or 'unknown'}[/yellow]")
-        return
-    text = getattr(msg, "text", None) or getattr(msg, "message", None)
-    if text:
-        hooks._console.print(f"[dim]{_ts()} \\[{name}][/dim] {str(text)[:500]}")
 
 
 async def _drain_spawn_cleanup(cleanup) -> None:

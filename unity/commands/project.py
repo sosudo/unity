@@ -1,12 +1,12 @@
-"""Prepare the .unity directory for an existing Lean project."""
+"""Set up Unity projects and manage their source files."""
 
 import shutil
-import asyncclick as click
-import yaml
 from pathlib import Path
 
-from ..config import UNITY_DIRNAME, Paths
+import asyncclick as click
+
 from .. import lake
+from ..config import UNITY_DIRNAME, Paths, find_unity_dir, require_unity_dir
 from ..library import ensure_library
 from ..worktree import ensure_git_excludes
 
@@ -110,4 +110,97 @@ async def init():
     await run_init(Path.cwd())
 
 
-command = init
+@click.command(name="new")
+@click.argument("project_name")
+@click.option("--version", default="latest", help="Lean toolchain version.")
+@click.option("--math", is_flag=True, default=False, help="Include Mathlib.")
+async def new(project_name, version, math):
+    """Create a new Lean project and initialize it as a Unity project."""
+    lake.new_project(project_name, math=math)
+    project = Path.cwd() / project_name
+
+    if version != "latest":
+        (project / "lean-toolchain").write_text(f"leanprover/lean4:{version}\n")
+
+    lake.ensure_initial_commit(project)
+    await run_init(project)
+
+
+@click.command(name="complete")
+async def complete():
+    """Remove Unity artifacts from a Lean project."""
+    unity = find_unity_dir()
+    if unity is None:
+        raise click.ClickException("no .unity/ found in this project")
+    root = unity.parent
+    worktrees = root / ".worktrees"
+    if not click.confirm(f"Remove {unity}, {worktrees}, and their .gitignore entries?", default=False):
+        raise click.Abort()
+
+    shutil.rmtree(unity)
+    shutil.rmtree(worktrees, ignore_errors=True)
+
+    gi = root / ".gitignore"
+    if gi.exists():
+        drop = {".unity/", ".worktrees/"}
+        kept = [ln for ln in gi.read_text().splitlines() if ln.strip() not in drop]
+        gi.write_text("\n".join(kept) + ("\n" if kept else ""))
+
+    click.echo(f"Removed {unity} and {worktrees}")
+
+
+def _source_dir() -> Path:
+    d = require_unity_dir() / "source"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@click.group(name="source")
+def source():
+    """Manage source material in .unity/source/."""
+
+
+@source.command(name="add")
+@click.argument("path", type=click.Path(exists=True))
+async def add(path):
+    """Copy a file or folder into .unity/source/."""
+    src = Path(path)
+    dest = _source_dir() / src.name
+    if src.is_dir():
+        shutil.copytree(src, dest, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dest)
+    click.echo(f"Added {dest}")
+
+
+@source.command(name="remove")
+@click.argument("name")
+async def remove(name):
+    """Remove a file or folder from .unity/source/."""
+    target = _source_dir() / Path(name).name
+    if not target.exists():
+        raise click.ClickException(f"{target} not found in .unity/source/")
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    click.echo(f"Removed {target}")
+
+
+@source.command(name="list")
+async def list_():
+    """List all files in .unity/source/ (recursive)."""
+    d = _source_dir()
+    entries = sorted(p.relative_to(d) for p in d.rglob("*"))
+    if not entries:
+        click.echo("(.unity/source/ is empty)")
+        return
+    for e in entries:
+        click.echo(e)
+
+
+@source.command(name="help")
+@click.pass_context
+async def help_(ctx):
+    """Show help for the source subcommands."""
+    click.echo(ctx.parent.get_help())

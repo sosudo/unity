@@ -1,15 +1,16 @@
-"""Record the original declarations and environment for Formalize. Reject changes outside the
-permitted scope.
-"""
+"""Record the original Formalize project. Check the selected modules and the permitted files."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import subprocess
-from pathlib import Path
+import sys
+from pathlib import Path, PurePosixPath
 
 from .core import project as _core
+
+_hooks = sys.modules[__name__]
 
 _RUNTIME = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
 _KINDS = {"theorem", "def", "opaque", "inductive", "constructor", "recursor", "quot", "axiom"}
@@ -23,14 +24,12 @@ def _digest(value: object) -> str:
 
 def _seal(value: dict) -> dict:
     """Give a deep copy of the value with a new "sha256" field."""
-    from . import formalize_project as project
-    return _core.seal(project, value)
+    return _core.seal(_hooks, value)
 
 
 def _git(root: Path, *args: str) -> str:
     """Run one Git command in the root directory. Give its stripped output. If it fails, raise ValueError."""
-    from . import formalize_project as project
-    return _core.git(project, root, *args)
+    return _core.git(_hooks, root, *args)
 
 
 def _safe_path(value: str) -> bool:
@@ -48,14 +47,12 @@ def _tracked(root: Path) -> list[str]:
 
 def _require_clean(root: Path) -> None:
     """Make sure that all user work is unchanged. The runtime directories can change."""
-    from . import formalize_project as project
-    return _core.require_clean(project, root)
+    return _core.require_clean(_hooks, root)
 
 
 def _records(inspection: dict) -> dict:
     """Make sure that the native inspection has complete declaration evidence. Give a copy of the records."""
-    from . import formalize_project as project
-    return _core.records(project, inspection)
+    return _core.records(_hooks, inspection)
 
 
 def _require_editable_targets(selected, records: dict, holes: set[str]) -> None:
@@ -71,8 +68,7 @@ def _require_editable_targets(selected, records: dict, holes: set[str]) -> None:
 
 def _initial_scope(target_scope: str, records: dict, holes: set[str], *, eligible: set[str] | None = None) -> dict:
     """Give the first scope ("all", "explicit" or "natural") for the target text."""
-    from . import formalize_project as project
-    return _core.initial_scope(project, target_scope, records, holes, eligible=eligible)
+    return _core.initial_scope(_hooks, target_scope, records, holes, eligible=eligible)
 
 
 def capture_baseline(root: Path, target_scope: str = "All", inspection: dict | None = None,
@@ -82,23 +78,22 @@ def capture_baseline(root: Path, target_scope: str = "All", inspection: dict | N
     The optional native receipt is an internal hook for tests and reuse. It is
     never a tool argument from an agent. The native build and environment checks still run.
     """
-    from . import formalize_contract as contract, formalize_project as project, formalize_scope
+    from . import formalize_contract as contract
     if project_scope == "changes":
         from . import formalize_delta
         if inspection is not None:
             raise ValueError("change-focused baselines do not accept a whole-project inventory")
         return formalize_delta.capture(root, target_scope)
-    return _core.capture_baseline(project, root, target_scope, inspection, project_scope=project_scope,
-                                  contract=contract, scope_module=formalize_scope)
+    return _core.capture_baseline(_hooks, root, target_scope, inspection, project_scope=project_scope,
+                                  contract=contract, scope_module=_hooks)
 
 
 def baseline_errors(baseline: dict) -> list[str]:
     """Give the list of problems in a baseline. An empty list means no problem."""
-    from . import formalize_project as project, formalize_scope
     if isinstance(baseline, dict) and baseline.get("version") == 2:
         from . import formalize_delta
         return formalize_delta.errors(baseline)
-    return _core.baseline_errors(project, baseline, scope_module=formalize_scope)
+    return _core.baseline_errors(_hooks, baseline, scope_module=_hooks)
 
 
 def baseline_is_valid(baseline: dict) -> bool:
@@ -120,10 +115,10 @@ def require_pinned_inputs(root: Path, baseline: dict, *, allowed_new_paths=()) -
     Examine the dependency sources before Lake configuration or elaboration runs.
     This is a preservation check. It is not a sandbox for hostile Lean code.
     """
-    from . import formalize_contract as contract, formalize_project as project, formalize_scope
-    root, allowed, writable = _core.require_pinned_inputs(project, root, baseline,
+    from . import formalize_contract as contract
+    root, allowed, writable = _core.require_pinned_inputs(_hooks, root, baseline,
                                                           allowed_new_paths=allowed_new_paths,
-                                                          contract=contract, scope_module=formalize_scope)
+                                                          contract=contract, scope_module=_hooks)
     if baseline.get("version") == 2:
         from . import formalize_delta
         _core.require_no_new_inputs(contract, root, baseline, allowed)
@@ -141,14 +136,13 @@ def bind_scope(baseline: dict, dag: dict, *, root: Path | None = None) -> dict:
     The binding gives completion rights only to holes that existed before.
     The independent critic still decides if those names agree with the words of the user.
     """
-    from . import formalize_project as project
     errors = baseline_errors(baseline)
     if errors:
         raise ValueError("; ".join(errors))
     if baseline.get("version") == 2:
         from . import formalize_delta
         return formalize_delta.bind_scope(root, baseline, dag)
-    return _core.bind_scope(project, baseline, dag)
+    return _core.bind_scope(_hooks, baseline, dag)
 
 
 def _signature(row: dict) -> dict:
@@ -172,7 +166,7 @@ def validate_baseline(root: Path, baseline: dict, inspection: dict | None = None
     and placeholder names must come from manifests that the controller validated.
     They must not come from unchecked text.
     """
-    from . import formalize_contract as contract, formalize_project as project, formalize_scope
+    from . import formalize_contract as contract
     errors = baseline_errors(baseline)
     if errors:
         return errors
@@ -183,8 +177,96 @@ def validate_baseline(root: Path, baseline: dict, inspection: dict | None = None
             allowed_new_paths=allowed_new_paths,
             allowed_incomplete_declarations=allowed_incomplete_declarations,
             claimed_declarations=claimed_declarations, allowed_incomplete_files=allowed_incomplete_files)
-    return _core.validate_baseline(project, root, baseline, inspection, errors, final=final,
+    return _core.validate_baseline(_hooks, root, baseline, inspection, errors, final=final,
                                    allowed_new_paths=allowed_new_paths,
                                    allowed_incomplete_declarations=allowed_incomplete_declarations,
                                    allowed_incomplete_files=allowed_incomplete_files,
-                                   contract=contract, scope_module=formalize_scope)
+                                   contract=contract, scope_module=_hooks)
+
+
+def _seal_scope(value: dict) -> dict:
+    """Give a deep copy of the value with a new "sha256" field."""
+    return _core.seal_scope(value)
+
+
+def _strings(value) -> bool:
+    """Tell if the value is a sorted list of unique nonempty strings."""
+    return (isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+            and value == sorted(set(value)))
+
+
+def _path(value) -> bool:
+    """Tell if the value is a normal relative POSIX path to a ".lean" file outside the runtime directories."""
+    return (isinstance(value, str) and bool(value) and "\\" not in value and "\0" not in value
+            and not PurePosixPath(value).is_absolute() and ".." not in PurePosixPath(value).parts
+            and str(PurePosixPath(value)) == value and value.endswith(".lean")
+            and not set(PurePosixPath(value).parts) & {
+                ".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"})
+
+
+def _modules(value) -> bool:
+    """Tell if the value maps safe Lean paths to unique nonempty module names."""
+    return (isinstance(value, dict) and all(_path(path) and isinstance(name, str) and name
+                                          for path, name in value.items())
+            and len(set(value.values())) == len(value))
+
+
+def _ownership(layout: dict) -> tuple[dict, dict, list]:
+    """Give the modules, the module owners and the libraries. Raise ValueError if the metadata is not complete."""
+    return _core.ownership(_hooks, layout)
+
+
+def _eligible(modules: dict, owners: dict, libraries: list) -> dict:
+    """Give the modules that a selected library owns."""
+    return {path: name for path, name in modules.items()
+            if set(owners[path]["libraries"]) & set(libraries)}
+
+
+def _walk(modules: dict, initial: dict, imports: dict) -> set[str]:
+    """Give all module paths that the initial paths reach through their imports."""
+    return _core.walk(modules, initial, imports)
+
+
+def errors(policy: dict, baseline_layout: dict | None = None) -> list[str]:
+    """Examine a stored scope. Do not run Lake. Do not trust metadata from an agent."""
+    return _core.errors(_hooks, policy, baseline_layout)
+
+
+def mode(baseline: dict | None) -> str:
+    """Give the scope mode of a baseline.
+
+    An older baseline is an all-project baseline. A policy that is present but
+    not valid causes ValueError. It never gives a lower mode.
+    """
+    if _core.changes_requested(baseline):
+        from . import formalize_delta
+        issues = formalize_delta.baseline_errors(baseline)
+        if issues:
+            raise ValueError("; ".join(issues))
+        return "changes"
+    return _core.mode(_hooks, baseline)
+
+
+def _headers(root, files: set[str]) -> dict:
+    """Read the native Lean import headers of the files. Give the sorted imports of each file."""
+    from . import formalize_workspace
+    return _core.headers(root, files, workspace=formalize_workspace)
+
+
+def capture(root, layout: dict, mode: str = "all") -> dict:
+    """Make and seal a scope policy ("all" or "libraries") for the layout."""
+    return _core.capture(_hooks, root, layout, mode)
+
+
+def apply(root, layout: dict, policy: dict) -> dict:
+    """Give a copy of the layout with the verification and editable modules of the policy."""
+    return _core.apply(_hooks, root, layout, policy)
+
+
+def require_writable_paths(baseline: dict, paths) -> None:
+    """Do a pure check before application: a manifest cannot unfreeze an existing auxiliary file.
+
+    New paths still need native ownership by a selected library after application.
+    This fast check does not make ownership from directory prefixes.
+    """
+    return _core.require_writable_paths(_hooks, baseline, paths)

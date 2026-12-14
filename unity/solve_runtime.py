@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rich.console import Console
 
-from . import artifacts, library, solve_jobs, solve_state
+from . import artifacts, library, solve_workspace as solve_jobs, solve_state
 from .forum import solve_server
 from .orchestrator import _preamble, load_prompt, stop_requested
 from .spawn import spawn

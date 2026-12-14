@@ -8,8 +8,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import autoformalize_input, autoformalize_jobs, autoformalize_state
-from unity import formalize_input, formalize_jobs, formalize_orchestrator, formalize_spawn, formalize_state
+from unity import (
+    autoformalize_spec as autoformalize_input, autoformalize_workspace as autoformalize_jobs,
+    autoformalize_state,
+)
+from unity import (
+    formalize_spec as formalize_input, formalize_workspace as formalize_jobs, formalize_orchestrator,
+    formalize_spawn, formalize_state,
+)
 from unity.config import Paths
 from unity.forum import autoformalize_server, formalize_server
 
@@ -21,7 +27,10 @@ class FormalizeForkIsolationTests(unittest.TestCase):
     def test_workflow_modules_do_not_import_other_structured_workflows(self):
         files = [*SOURCE.glob("formalize_*.py"), SOURCE / "commands/formalize.py",
                  SOURCE / "forum/formalize_server.py"]
-        self.assertGreater(len(files), 20)
+        required = {"state", "contract", "workspace", "runtime", "spawn", "spec",
+                    "orchestrator", "representation", "project", "delta", "lake_guard"}
+        self.assertLessEqual({f"formalize_{unit}.py" for unit in required}, {path.name for path in files})
+        self.assertTrue(all(path.is_file() for path in files))
         forbidden = ("autoformalize", "solve", "prove")
         for path in files:
             with self.subTest(module=path.name):
@@ -38,8 +47,8 @@ class FormalizeForkIsolationTests(unittest.TestCase):
     def test_owned_functions_are_not_aliases_to_autoformalize(self):
         for suffix, function in (("state", "load_state"), ("runtime", "run_formalizing_runtime"),
                                  ("spawn", "spawn"), ("contract", "build_sources"),
-                                 ("jobs", "run"), ("representation", "current_representation_review"),
-                                 ("report", "completion_report")):
+                                 ("workspace", "run"), ("representation", "current_representation_review"),
+                                 ("representation", "completion_report")):
             with self.subTest(module=suffix):
                 owned = importlib.import_module("unity.formalize_" + suffix)
                 original = importlib.import_module("unity.autoformalize_" + suffix)

@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import optimize_jobs
-from .core import lake_guard as guard
-from .core.lake_guard import _command_index
+from . import optimize_workspace as optimize_jobs
+from .core import workspace as guard
+from .core.workspace import _command_index
 
 _CONTROLLER_ONLY = guard.controller_commands()
 
@@ -38,7 +38,7 @@ def run(
     private_packages = not packages.is_symlink() and packages.resolve().is_relative_to(worker_cwd)
     architect = env.get("UNITY_OPTIMIZE_PROFILE") == "architect" and private_packages
     rejected = _rejection(args, architect=architect)
-    return guard.run("optimize", optimize_jobs, args, env, worker_cwd, rejected, configured=True)
+    return guard.run_guarded("optimize", optimize_jobs, args, env, worker_cwd, rejected, configured=True)
 
 
 def main() -> int:

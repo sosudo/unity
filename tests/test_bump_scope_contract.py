@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from unity import bump_contract as contract
 from unity import bump_runtime as runtime
-from unity import bump_scope as scope, bump_project as project, bump_input
+from unity import bump_project as scope, bump_project as project, bump_spec as bump_input
 import test_bump_context_contract as context_fixture
 
 

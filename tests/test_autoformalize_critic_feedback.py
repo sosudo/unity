@@ -5,8 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from unity import autoformalize_report, autoformalize_state as state
-from unity.autoformalize_review import SemanticReview
+from unity import autoformalize_representation as autoformalize_report, autoformalize_state as state
+from unity.autoformalize_spec import SemanticReview
 from unity.autoformalize_spec import digest
 import test_autoformalize_manifest_repair as manifest_fixture
 from test_autoformalize_manifest_repair import informal_dag, machine_snapshot, semantic_evidence

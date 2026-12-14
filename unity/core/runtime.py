@@ -75,6 +75,11 @@ def _source_agent_runtime_env(
         f'UNITY_{pipeline.upper()}_PROJECT_ROOT': str(paths.project_root.resolve()),
         f'UNITY_{pipeline.upper()}_TASK_ID': task_id,
     }
+    return _install_lake_guard(pipeline, paths, state, task_id, result, project=False)
+
+
+def _install_lake_guard(pipeline, paths, state, task_id, result, *, project: bool):
+    """Put the Lake wrapper first on the worker path during formalization."""
     if state.get("phase") == "formalizing":
         real_lake = shutil.which("lake")
         if real_lake:
@@ -92,7 +97,7 @@ def _source_agent_runtime_env(
                 temporary.chmod(0o700)
                 os.replace(temporary, wrapper)
             result.update({
-                "PATH": str(bin_dir.resolve()) + os.pathsep + os.environ.get("PATH", ""),
+                "PATH": str(bin_dir.resolve()) + os.pathsep + (result["PATH"] if project else os.environ.get("PATH", "")),
                 "UNITY_REAL_LAKE": str(Path(real_lake).resolve()),
                 f'UNITY_{pipeline.upper()}_PROJECT_ROOT': str(paths.project_root.resolve()),
                 f'UNITY_{pipeline.upper()}_TASK_ID': task_id,
@@ -174,6 +179,16 @@ def source_validate_formalization_dag(hooks, paths, expected_solution_sha: str) 
 
 def source_normalize_chunking_dag(hooks, dag: dict, *, plan: dict, expected_solution_sha: str) -> dict:
     """Normalize a copy of the chunking DAG."""
+    return _normalize_chunking_dag(hooks, dag, plan, expected_solution_sha, project=False)
+
+
+def project_normalize_chunking_dag(hooks, dag: dict, *, plan: dict, expected_solution_sha: str) -> dict:
+    """Normalize a copy of the chunking DAG for an existing project."""
+    return _normalize_chunking_dag(hooks, dag, plan, expected_solution_sha, project=True)
+
+
+def _normalize_chunking_dag(hooks, dag: dict, plan: dict, expected_solution_sha: str, *, project: bool) -> dict:
+    """Check the plan and keep the initial target locations for an existing project."""
     dag = deepcopy(dag)
     if not isinstance(dag, dict):
         raise ValueError("formalization DAG must be a JSON object")
@@ -207,6 +222,33 @@ def source_normalize_chunking_dag(hooks, dag: dict, *, plan: dict, expected_solu
                                  requirements=dag["requirements"], tasks=chunks,
                                  allow_unresolved=True)
     nodes = normalize_informal_nodes(chunks, dag["requirements"], dag["spec"], source)
+    if project:
+        # Informal nodes intentionally discard implementation manifests. Retain
+        # only original locations needed for the *initial* existing-target binding;
+        # these do not populate trusted contract bindings or machine-owned outputs.
+        _refs, PlanValidationError = hooks._refs_import()
+        selected = set(_refs(dag.get("existing_targets", []), "existing_targets", nonempty=False))
+        locations = {}
+        for chunk in chunks:
+            rows = chunk.get("outputs", [])
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise PlanValidationError("outputs", "original target locations must be a list of objects")
+            retained = []
+            for row in [chunk, *rows]:
+                name = row.get("declaration", row.get("lean_decl"))
+                if not isinstance(name, str) or name not in selected:
+                    continue
+                filename = row.get("lean_file", row.get("file"))
+                if not isinstance(filename, str) or not filename:
+                    raise PlanValidationError("outputs", "selected existing targets require their original lean_file")
+                if name in locations and locations[name] != filename:
+                    raise PlanValidationError("outputs", "conflicting original locations for " + name)
+                locations[name] = filename
+                entry = {"declaration": name, "lean_file": filename}
+                if entry not in retained:
+                    retained.append(entry)
+            if retained:
+                nodes[chunk["id"].strip()]["outputs"] = retained
     dag["chunks"] = list(nodes.values())
     dag["solution_sha256"] = expected_solution_sha
     return dag
@@ -232,6 +274,16 @@ def seed_chunking_draft(state_api, state: dict) -> dict | None:
 
 def source_assemble_chunking_draft(PlanValidationError, _object, state: dict, draft: dict) -> dict:
     """Join a replan draft with the frozen source obligations into a full plan."""
+    return _assemble_chunking_draft(PlanValidationError, _object, state, draft, project=False)
+
+
+def project_assemble_chunking_draft(PlanValidationError, _object, state: dict, draft: dict) -> dict:
+    """Join a replan draft with the frozen source obligations and existing targets."""
+    return _assemble_chunking_draft(PlanValidationError, _object, state, draft, project=True)
+
+
+def _assemble_chunking_draft(PlanValidationError, _object, state: dict, draft: dict, *, project: bool) -> dict:
+    """Keep the source obligations and use the tasks from the new draft."""
     if not isinstance(draft, dict):
         raise PlanValidationError("draft", "must be a JSON object")
     previous = state["formalization"]
@@ -245,7 +297,11 @@ def source_assemble_chunking_draft(PlanValidationError, _object, state: dict, dr
                                   code="stale_base", expected=previous["revision"], actual=draft["base_revision"])
     ids = {row["id"] for row in frozen["requirements"]}
     _object(draft["requirement_tasks"], ids, "requirement_tasks")
-    return {"solution_candidate": draft["solution_candidate"], "solution_sha256": draft["solution_sha256"],
+    plan = {"solution_candidate": draft["solution_candidate"], "solution_sha256": draft["solution_sha256"]}
+    if project:
+        plan["existing_targets"] = deepcopy((previous.get("contract") or {}).get("project_baseline", {})
+                                            .get("scope", {}).get("existing_targets", []))
+    return {**plan,
             "requirements": [{**deepcopy(row), "tasks": deepcopy(draft["requirement_tasks"][row["id"]])}
                              for row in frozen["requirements"]],
             "spec": {"version": 1, "anchors": deepcopy(frozen["anchors"]), "scope": deepcopy(frozen["scope"]),
@@ -445,6 +501,17 @@ def _apply_formal_candidate(
     timings: dict | None = None,
 ) -> dict:
     """Apply a submitted candidate to main and verify it."""
+    return _apply_candidate(
+        hooks, contract_api, file_api, jobs, state_api, pipeline, paths, candidate, task, timings=timings,
+    )
+
+
+def _apply_candidate(
+    hooks, contract_api, file_api, jobs, state_api, pipeline, paths, candidate: dict, task: dict, *,
+    timings: dict | None, project: bool = False, rollback_receipt: dict | None = None,
+    use_provisional_review=None,
+) -> dict:
+    """Check a candidate against the current source. Commit only a verified change."""
     root = paths.project_root
     current = state_api.load_state(paths.forum)
     hooks.require_source_matches(paths, current)
@@ -453,8 +520,7 @@ def _apply_formal_candidate(
         return {"ok": False, "error": "missing formal contract; request re-chunking before proving"}
     if not state_api.candidate_is_current(current, candidate):
         return {"ok": False, "error": "candidate belongs to a superseded formal contract"}
-    # A queued candidate may become the final task after another merge. Recheck
-    # the same cheap gate used at submission before mutating main or building.
+    # A previous merge can make this the last task. Check the submission again.
     blockers = hooks._candidate_preflight(current, candidate)
     if blockers:
         issues = [row["message"] for row in blockers]
@@ -462,6 +528,10 @@ def _apply_formal_candidate(
                 "failure_context": state_api.failure_state_context(current),
                 "verification": {"status": "failed", "mode": "preflight",
                                  "issues": issues, "blockers": blockers}}
+    if project and contract.get("project_baseline") is not None:
+        require_pinned_inputs = hooks._pinned_inputs_import()
+        require_pinned_inputs(root, contract["project_baseline"],
+                              allowed_new_paths=contract_api.adopted_output_paths(contract))
     try:
         resolved = hooks.worktree.verify_candidate_commit(
             root, candidate["author"], candidate["commit_sha"], allow_unchanged=True,
@@ -486,6 +556,35 @@ def _apply_formal_candidate(
         return {"ok": False, "error": "main has tracked changes; refusing candidate merge"}
     before = hooks.worktree.main_commit(root)
     before_tree = hooks._checked_tree(root, before)
+    if project:
+        receipt = rollback_receipt if rollback_receipt is not None else {}
+        branch = hooks._git(root, "symbolic-ref", "--quiet", "HEAD")
+        if branch.returncode or not branch.stdout.strip():
+            raise ValueError("Candidate integration requires the original named project branch")
+        if not hooks._tracked_tree_matches(root, before_tree):
+            raise ValueError("Main contains tracked byte/mode changes hidden from Git status; preserving them")
+        if exact_diff:
+            preview = hooks._preview_candidate_tree(root, before, exact_diff, task["task_id"])
+            if preview.returncode:
+                return {"ok": False, "error": preview.stderr.strip() or "candidate conflicts with main",
+                        "failure_kind": "merge_conflict", "failure_main_sha": before}
+            expected_tree = preview.stdout.strip()
+        else:
+            expected_tree = before_tree
+        latest_branch = hooks._git(root, "symbolic-ref", "--quiet", "HEAD")
+        if (hooks.worktree.main_commit(root) != before or latest_branch.returncode
+                or latest_branch.stdout.strip() != branch.stdout.strip()
+                or hooks._checked_tree(root) != before_tree or not hooks._tracked_tree_matches(root, before_tree)):
+            raise ValueError("Main changed while preparing candidate application; preserving unknown work")
+        receipt.update(before_tree=before_tree, applied_tree=expected_tree, branch=branch.stdout.strip())
+
+    def rollback() -> None:
+        """Undo the candidate changes. For a project, check the recorded tree first."""
+        if project:
+            hooks._rollback(root, before, receipt=receipt)
+        else:
+            hooks._rollback(root, before)
+
     if exact_diff:
         applied = jobs.run(
             root,
@@ -495,15 +594,36 @@ def _apply_formal_candidate(
         if applied.returncode:
             unmerged = hooks._git(root, "ls-files", "--unmerged", "-z")
             conflict = not unmerged.returncode and bool(unmerged.stdout)
-            hooks._rollback(root, before)
+            rollback()
             return {
                 "ok": False, "error": applied.stderr.strip() or "candidate conflicts with main",
                 **({"failure_kind": "merge_conflict", "failure_main_sha": before} if conflict else {}),
             }
     elif hooks._checked_tree(root, resolved) != before_tree:
+        if project:
+            receipt.clear()
         return {"ok": False, "error": "Main differs from this empty candidate; sync_from_main and resubmit."}
+    if project:
+        if not hooks._owned_application(root, before, receipt):
+            raise ValueError("Main changed during candidate application; preserving unknown edits and commits")
+        if contract.get("project_baseline") is not None:
+            try:
+                require_pinned_inputs(root, contract["project_baseline"], allowed_new_paths={
+                    *contract_api.adopted_output_paths(contract),
+                    *[row["file"] for row in candidate.get("outputs", [])]})
+            except ValueError as exc:
+                rollback()
+                return {"ok": False, "error": str(exc)}
     with contract_api.measure(timings, "workspace_seconds"):
-        layout = contract_api.workspace_layout(root)
+        if project:
+            try:
+                layout = contract_api.workspace_layout(root)
+                layout = contract_api.scoped_layout(root, layout, contract.get("project_baseline"))
+            except (OSError, ValueError) as exc:
+                rollback()
+                return {"ok": False, "error": "project verification scope rejected candidate: " + str(exc)}
+        else:
+            layout = contract_api.workspace_layout(root)
     with contract_api.measure(timings, "initial_identity_seconds"):
         checked_source = contract_api.source_identity(root, layout=layout)
     checked_tree = hooks._checked_tree(root)
@@ -516,44 +636,51 @@ def _apply_formal_candidate(
     try:
         build = contract_api.build_sources(
             root, full=True, layout=layout, task_id=task["task_id"], timings=timings,
+            **({"baseline": contract["project_baseline"], "tasks": [
+                *contract_api.adopted_output_tasks(contract, root=root),
+                *[{"lean_file": row["file"]} for row in candidate.get("outputs", [])],
+            ]} if project and contract.get("project_baseline", {}).get("policy") == "changes-v1" else {}),
         )
     except OSError as exc:
         build_seconds = time.monotonic() - build_started
-        hooks._rollback(root, before)
+        rollback()
         return {
             "ok": False, "error": f"could not run lake build: {exc}",
             "build": {"returncode": None, "seconds": build_seconds},
         }
     build_seconds = time.monotonic() - build_started
-    # Invalidation precedes BOTH build passes, whose complete duration/output is
-    # recorded. Default targets alone need not include every inspected module.
+    # Include the output and duration of both build passes.
     output = build["output"]
+    provisional = use_provisional_review is not None and use_provisional_review(contract)
     build_record = {"returncode": build["returncode"], "seconds": build_seconds}
     if output:
         record = hooks.artifacts.store_text(
-            paths.artifacts, output, kind=f'{pipeline}_formal_build',
+            paths.artifacts, output, kind=f"{pipeline}_formal_build",
             source="lake build + explicit source modules", producer="Unity",
             metadata={"candidate_id": candidate["candidate_id"], "task_id": task["task_id"]},
         )
         build_record.update({"artifact_id": record["artifact_id"], "sha256": record["sha256"]})
-    if build["returncode"]:
-        hooks._rollback(root, before)
+    if build["returncode"] and not provisional:
+        rollback()
         return {
             "ok": False,
             "error": "lake build failed: " + hooks.artifacts.preview_text(output, 3000),
             "build": build_record,
         }
     if hooks._git(root, "diff", "--quiet").returncode:
-        hooks._rollback(root, before)
+        rollback()
         return {"ok": False, "error": "lake build changed tracked files", "build": build_record}
     staged = hooks._git(root, "diff", "--cached", "--no-ext-diff", before).stdout
     verification_started = time.monotonic()
-    verification = hooks._review_new_declaration(
-        root, task, staged, contract=contract,
-        formal_tasks=list(current["formal_tasks"].values()),
-        layout=layout, environment=checked_source["environment"], timings=timings,
-        candidate=candidate,
-    )
+    if provisional:
+        verification = hooks._review_provisional_candidate(root, contract, task, candidate, current, build, layout)
+    else:
+        verification = hooks._review_new_declaration(
+            root, task, staged, contract=contract,
+            formal_tasks=list(current["formal_tasks"].values()),
+            layout=layout, environment=checked_source["environment"], timings=timings,
+            candidate=candidate,
+        )
     verification["environment_sha256"] = contract_api.digest(checked_source["environment"])
     with contract_api.measure(timings, "postcheck_identity_seconds"):
         reviewed_source = contract_api.source_identity(root)
@@ -563,14 +690,14 @@ def _apply_formal_candidate(
     verification["seconds"] = time.monotonic() - verification_started
     record = hooks.artifacts.store_text(
         paths.artifacts, json.dumps(verification, indent=2, sort_keys=True) + "\n",
-        kind=f'{pipeline}_formal_verification', producer="Unity",
+        kind=f"{pipeline}_formal_verification", producer="Unity",
         source=f"formal task {task['task_id']}",
     )
     verification["artifact_id"] = record["artifact_id"]
     if verification.pop("project_declarations", None):
         verification["inventory_artifact"] = {"artifact_id": record["artifact_id"], "sha256": record["sha256"]}
     if verification["status"] != "passed":
-        hooks._rollback(root, before)
+        rollback()
         return {
             "ok": False,
             "error": "; ".join(verification["issues"]),
@@ -579,10 +706,12 @@ def _apply_formal_candidate(
             "blockers": verification.get("blockers", []),
         }
     hooks.require_source_matches(paths, current)
+    if project and not hooks._owned_application(root, before, receipt):
+        raise ValueError("Main changed after verification; preserving edits/commits instead of committing an unknown tree")
     if not no_tree_change:
         commit = hooks._git(root, "commit", "-m", f"UNITY: merge {hooks.PIPELINE} task {task['task_id']}")
         if commit.returncode:
-            hooks._rollback(root, before)
+            rollback()
             return {"ok": False, "error": commit.stderr.strip() or "could not commit candidate"}
     with contract_api.measure(timings, "postcommit_identity_seconds"):
         committed_source = contract_api.source_identity(root)
@@ -598,13 +727,25 @@ def _apply_formal_candidate(
         "main_sha": committed_source["main_sha"],
         "build": build_record,
         "verification": verification,
+        **(hooks._provisional_receipt(build) if provisional else {}),
     }
 
 
 def _integrate_checked(hooks, contract_api, jobs, state_api, pipeline, paths, candidate: dict, task: dict) -> dict:
     """Integrate a candidate and collect timing data."""
+    return _integrate_candidate(hooks, contract_api, jobs, state_api, pipeline, paths, candidate, task)
+
+
+def _integrate_candidate(
+    hooks, contract_api, jobs, state_api, pipeline, paths, candidate: dict, task: dict, *,
+    project: bool = False, check_state=None,
+) -> dict:
+    """Check prior failures, apply the candidate and record the elapsed time."""
+    if check_state is not None:
+        current = state_api.load_state(paths.forum)
+        check_state(current)
     root = paths.project_root
-    # Nothing below may discard pre-existing tracked edits.
+    # Keep all tracked changes that were present before this operation.
     dirty = hooks._git(root, "status", "--porcelain", "--untracked-files=no")
     if dirty.returncode or dirty.stdout.strip():
         return {"ok": False, "error": "main has tracked changes; refusing candidate merge"}
@@ -612,8 +753,11 @@ def _integrate_checked(hooks, contract_api, jobs, state_api, pipeline, paths, ca
     timings = {}
     started = time.monotonic()
     result = {}
+    if project:
+        rollback_receipt = {"branch": hooks._git(root, "symbolic-ref", "--quiet", "HEAD").stdout.strip()}
     try:
-        current = state_api.load_state(paths.forum)
+        if check_state is None:
+            current = state_api.load_state(paths.forum)
         if any(row.get("status") == "failed" and row.get("task_id") == candidate["task_id"]
                and (row.get("failure_context") or {}).get("cacheable")
                for row in current.get("formal_candidates", {}).values()):
@@ -630,7 +774,12 @@ def _integrate_checked(hooks, contract_api, jobs, state_api, pipeline, paths, ca
                           "failure_context": previous["failure_context"],
                           "verification": previous.get("verification"), "unchanged_failed": True}
                 return result
-        result = hooks._apply_formal_candidate(paths, candidate, task, timings=timings)
+        if project:
+            result = hooks._apply_formal_candidate(
+                paths, candidate, task, timings=timings, rollback_receipt=rollback_receipt,
+            )
+        else:
+            result = hooks._apply_formal_candidate(paths, candidate, task, timings=timings)
         jobs.check_cancelled()
         blockers = result.get("blockers", [])
         if (not result.get("ok") and blockers
@@ -648,7 +797,10 @@ def _integrate_checked(hooks, contract_api, jobs, state_api, pipeline, paths, ca
             except (OSError, ValueError):
                 pass
     except (OSError, ValueError, KeyError) as exc:
-        hooks._rollback(root, before)
+        if project:
+            hooks._rollback(root, before, receipt=rollback_receipt)
+        else:
+            hooks._rollback(root, before)
         result = {"ok": False, "error": f"candidate verification failed: {exc}",
                   "cancelled": isinstance(exc, jobs.JobCancelled)}
     finally:
@@ -658,7 +810,7 @@ def _integrate_checked(hooks, contract_api, jobs, state_api, pipeline, paths, ca
         try:
             artifact = hooks.artifacts.store_text(
                 paths.artifacts, json.dumps(timings, sort_keys=True) + "\n",
-                kind=f'{pipeline}_formal_timings', producer="Unity",
+                kind=f"{pipeline}_formal_timings", producer="Unity",
                 metadata={"candidate_id": candidate["candidate_id"], "task_id": task["task_id"]},
             )
             record = result.get("verification", result.get("build"))
@@ -1021,120 +1173,7 @@ def _project_agent_runtime_env(
     }
     if phase := state.get("phase"):
         result[f'UNITY_{pipeline.upper()}_PROFILE'] = str(phase)
-    if state.get("phase") == "formalizing":
-        real_lake = shutil.which("lake")
-        if real_lake:
-            bin_dir = paths.unity / "bin" / pipeline
-            bin_dir.mkdir(parents=True, exist_ok=True)
-            wrapper = bin_dir / "lake"
-            wrapper_source = (
-                f"#!{sys.executable}\n"
-                f"from unity.{pipeline}_lake_guard import main\n"
-                "raise SystemExit(main())\n"
-            )
-            if not wrapper.exists() or wrapper.read_text() != wrapper_source:
-                temporary = wrapper.with_name(f".{wrapper.name}.{os.getpid()}.tmp")
-                temporary.write_text(wrapper_source)
-                temporary.chmod(0o700)
-                os.replace(temporary, wrapper)
-            result.update({
-                "PATH": str(bin_dir.resolve()) + os.pathsep + result["PATH"],
-                "UNITY_REAL_LAKE": str(Path(real_lake).resolve()),
-                f'UNITY_{pipeline.upper()}_PROJECT_ROOT': str(paths.project_root.resolve()),
-                f'UNITY_{pipeline.upper()}_TASK_ID': task_id,
-            })
-    return result
-
-
-def project_normalize_chunking_dag(hooks, dag: dict, *, plan: dict, expected_solution_sha: str) -> dict:
-    """Normalize a copy of the chunking DAG for an existing project."""
-    dag = deepcopy(dag)
-    if not isinstance(dag, dict):
-        raise ValueError("formalization DAG must be a JSON object")
-    recorded = str(dag.get("solution_sha256") or dag.get("source_sha256") or "")
-    if recorded != expected_solution_sha:
-        raise ValueError("formalization DAG is not bound to the formalization input SHA-256")
-    chunks = dag.get("chunks")
-    if not isinstance(chunks, list) or not chunks:
-        raise ValueError("formalization DAG requires a nonempty chunks list")
-    if any(not isinstance(chunk, dict) for chunk in chunks):
-        raise ValueError("each formalization chunk must be a JSON object")
-    ids = [str(item.get("id") or "").strip() for item in chunks]
-    if any(not item for item in ids) or len(ids) != len(set(ids)):
-        raise ValueError("formalization chunks require unique nonempty ids")
-    if not isinstance(plan, dict):
-        raise ValueError("formalization plan must be a JSON object")
-    required_refs: set[str] = set()
-    if plan is not None:
-        if plan.get("solution_sha256") != expected_solution_sha:
-            raise ValueError("formalization plan is not bound to the formalization input SHA-256")
-        if dag.get("solution_candidate") != plan.get("solution_candidate"):
-            raise ValueError("formalization DAG names the wrong supplied-source snapshot")
-        required_refs = {str(item.get("ref_id")) for item in plan.get("source_refs", [])}
-        if not required_refs or "None" in required_refs:
-            raise ValueError("formalization plan has invalid source references")
-    normalize_requirements, normalize_spec, normalize_informal_nodes = hooks._normalize_requirements_import()
-    source = {"candidate_id": plan["solution_candidate"], "sha256": plan["solution_sha256"],
-              "source_refs": plan["source_refs"]}
-    dag["requirements"] = normalize_requirements(dag.get("requirements"), chunks, required_refs)
-    dag["spec"] = normalize_spec(dag.get("spec"), source=source,
-                                 requirements=dag["requirements"], tasks=chunks,
-                                 allow_unresolved=True)
-    nodes = normalize_informal_nodes(chunks, dag["requirements"], dag["spec"], source)
-    # Informal nodes intentionally discard implementation manifests. Retain
-    # only original locations needed for the *initial* existing-target binding;
-    # these do not populate trusted contract bindings or machine-owned outputs.
-    _refs, PlanValidationError = hooks._refs_import()
-    selected = set(_refs(dag.get("existing_targets", []), "existing_targets", nonempty=False))
-    locations = {}
-    for chunk in chunks:
-        rows = chunk.get("outputs", [])
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise PlanValidationError("outputs", "original target locations must be a list of objects")
-        retained = []
-        for row in [chunk, *rows]:
-            name = row.get("declaration", row.get("lean_decl"))
-            if not isinstance(name, str) or name not in selected:
-                continue
-            filename = row.get("lean_file", row.get("file"))
-            if not isinstance(filename, str) or not filename:
-                raise PlanValidationError("outputs", "selected existing targets require their original lean_file")
-            if name in locations and locations[name] != filename:
-                raise PlanValidationError("outputs", "conflicting original locations for " + name)
-            locations[name] = filename
-            entry = {"declaration": name, "lean_file": filename}
-            if entry not in retained:
-                retained.append(entry)
-        if retained:
-            nodes[chunk["id"].strip()]["outputs"] = retained
-    dag["chunks"] = list(nodes.values())
-    dag["solution_sha256"] = expected_solution_sha
-    return dag
-
-
-def project_assemble_chunking_draft(PlanValidationError, _object, state: dict, draft: dict) -> dict:
-    """Join a replan draft with the frozen source obligations and existing targets."""
-    if not isinstance(draft, dict):
-        raise PlanValidationError("draft", "must be a JSON object")
-    previous = state["formalization"]
-    frozen = previous.get("source_obligations")
-    if not frozen:
-        return deepcopy(draft)
-    _object(draft, {"solution_candidate", "solution_sha256", "base_revision", "requirement_tasks",
-                    "prerequisites", "arguments", "chunks"}, "replan")
-    if type(draft["base_revision"]) is not int or draft["base_revision"] != previous["revision"]:
-        raise PlanValidationError("base_revision", "draft targets an obsolete plan",
-                                  code="stale_base", expected=previous["revision"], actual=draft["base_revision"])
-    ids = {row["id"] for row in frozen["requirements"]}
-    _object(draft["requirement_tasks"], ids, "requirement_tasks")
-    return {"solution_candidate": draft["solution_candidate"], "solution_sha256": draft["solution_sha256"],
-            "existing_targets": deepcopy((previous.get("contract") or {}).get("project_baseline", {})
-                                         .get("scope", {}).get("existing_targets", [])),
-            "requirements": [{**deepcopy(row), "tasks": deepcopy(draft["requirement_tasks"][row["id"]])}
-                             for row in frozen["requirements"]],
-            "spec": {"version": 1, "anchors": deepcopy(frozen["anchors"]), "scope": deepcopy(frozen["scope"]),
-                     "prerequisites": deepcopy(draft["prerequisites"]), "arguments": deepcopy(draft["arguments"])},
-            "chunks": deepcopy(draft["chunks"])}
+    return _install_lake_guard(pipeline, paths, state, task_id, result, project=True)
 
 
 def project_prepare_chunking_draft(hooks, PlanValidationError, contract_api, state_api, paths, state: dict, payload: bytes) -> tuple[dict, dict]:

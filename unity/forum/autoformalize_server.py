@@ -25,10 +25,10 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from .. import artifacts, autoformalize_contract, autoformalize_state, worktree
-from ..autoformalize_review import (
+from ..autoformalize_spec import (
     SemanticReview, RepresentationRepairRequest, RepresentationReview, SourceDiagnosis,
 )
-from .. import autoformalize_representation, autoformalize_files
+from .. import autoformalize_representation, autoformalize_spec as autoformalize_files
 from ..autoformalize_spec import normalize_outputs
 from . import server as discussion
 from ..core import server as _server_core
@@ -36,6 +36,7 @@ from ..core import server as _server_core
 _hooks = sys.modules[__name__]
 
 
+PIPELINE = "autoformalize"
 FORUM_DIR = Path("forum")
 PROJECT_ROOT: Path | None = None
 PROFILE = "chunking"
@@ -112,7 +113,7 @@ def _submit_formal_commit(
     obsolete_files: list[dict] | None = None,
     submission_context: dict | None = None,
 ) -> dict:
-    from .. import autoformalize_cache, autoformalize_files
+    from .. import autoformalize_workspace as autoformalize_cache, autoformalize_spec as autoformalize_files
     return _server_core._submit_formal_commit(
         _hooks, autoformalize_cache, autoformalize_files, autoformalize_contract, autoformalize_state,
         strategy_id, author, task_id, commit_sha, notes=notes, supersedes=supersedes, stage=stage,
@@ -258,7 +259,7 @@ def claim_strategy(strategy_id: str, author: str) -> dict:
 def reserve_files(author: str, task_id: str, paths: list[str],
                   share_with: list[str] | None = None) -> dict:
     """Reserve task files; only the owning task can explicitly grant other tasks sharing."""
-    from .. import autoformalize_files
+    from .. import autoformalize_spec as autoformalize_files
     return _server_core.reserve_files(_hooks, autoformalize_files, author, task_id, paths, share_with)
 
 
@@ -626,7 +627,7 @@ def validate_chunks() -> dict:
     draft_path = os.getenv("UNITY_AUTOFORMALIZE_DRAFT_PATH", "")
     if not draft_path:
         raise ValueError("validate_chunks requires an assigned chunking draft path")
-    from ..autoformalize_input import autoformalize_paths
+    from ..autoformalize_spec import autoformalize_paths
     from ..autoformalize_runtime import validate_chunking_draft
     from ..config import Paths
 

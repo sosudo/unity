@@ -11,8 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_jobs, optimize_lake_guard, optimize_permissions
-from unity import optimize_processes, optimize_spawn, optimize_worktree
+from unity import (
+    optimize_workspace as optimize_jobs, optimize_lake_guard, optimize_worktree as optimize_permissions,
+)
+from unity import optimize_spawn as optimize_processes, optimize_spawn, optimize_worktree
 from unity import optimize_mcp_bridge
 from unity import optimize_tasks
 

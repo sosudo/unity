@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from unity import bump_diagnostics as diagnostics
+from unity import bump_planner as diagnostics
 from test_bump_inventory import fixture_index
 
 

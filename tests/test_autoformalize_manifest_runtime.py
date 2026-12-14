@@ -171,7 +171,7 @@ class ManifestRuntimeSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 mock(ss, "source_issues_blocking_task", return_value=[])
             mock(ss, "ready_source_issues", return_value=source_issues or [])
             if source_worker is not None:
-                from unity import autoformalize_repairs
+                from unity import autoformalize_representation as autoformalize_repairs
                 mock(autoformalize_repairs, "source_repair_turn", side_effect=source_worker)
             mock(ss, "open_source_issues", return_value=[])
             mock(ss, "pending_replan", return_value=None)
@@ -434,7 +434,7 @@ class ManifestRuntimePersistedIntegrationTests(unittest.IsolatedAsyncioTestCase)
     """
 
     def setUp(self):
-        from unity.autoformalize_input import autoformalize_paths, snapshot_sources
+        from unity.autoformalize_spec import autoformalize_paths, snapshot_sources
         from unity.config import Paths
         from test_autoformalize_manifest_repair import informal_dag
 

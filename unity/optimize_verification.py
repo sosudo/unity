@@ -15,7 +15,7 @@ import uuid
 
 from . import artifacts
 from .optimize_metrics import compare_measurements, digest, load_metric, validate_measurement_binding
-from .core import verification as _verification_core
+from .core import workflow as _verification_core
 
 _RUNTIME = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
 _CONFIG = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
@@ -254,7 +254,7 @@ def scope_build_commands(scope=None, lake_args=(), *, modules=()):
 
 def build_scope(root, *, scope=None, lake_args=(), project_root=None, on_output=None, selected_files=()):
     """Run the full configured default build and any explicit selected modules."""
-    from . import optimize_jobs, optimize_workspace
+    from . import optimize_workspace as optimize_jobs, optimize_workspace
     root, owner = Path(root).resolve(), Path(project_root or root).resolve()
     scope = deepcopy(scope or {})
     lake_args = optimize_workspace.checked_lake_args(lake_args)

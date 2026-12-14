@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from unity import bump_jobs, bump_state, bump_tasks
+from unity import bump_workspace as bump_jobs, bump_state, bump_tasks
 from unity.forum import bump_server, web
 
 

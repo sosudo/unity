@@ -10,7 +10,7 @@ from pathlib import Path
 from rich.console import Console
 
 from . import library, prove_mcp, prove_state, worktree
-from .prove_questions import QuestionWakeups
+from .prove_mcp import QuestionWakeups
 from .forum import server as forum_server
 from .orchestrator import _preamble, load_prompt, stop_requested
 from .spawn import spawn
@@ -21,7 +21,7 @@ _console = Console()
 
 def _prove_codex_reasoning_effort(agent_name: str, value: str | None) -> str | None:
     """Get the Codex reasoning effort for one Prove agent."""
-    from .core.effort import codex_reasoning_effort
+    from .core.orchestrator import codex_reasoning_effort
 
     return codex_reasoning_effort("UNITY_PROVE_CODEX_REASONING_EFFORT", agent_name, value)
 

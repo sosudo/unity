@@ -7,7 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import artifacts, bump_jobs, bump_native
+from . import artifacts, bump_workspace as bump_jobs, bump_workspace as bump_native
 
 MAX_INDEX_BYTES = 64 * 1024 * 1024
 

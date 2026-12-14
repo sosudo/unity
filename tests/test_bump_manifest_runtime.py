@@ -171,7 +171,7 @@ class ManifestRuntimeSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 mock(ss, "source_issues_blocking_task", return_value=[])
             mock(ss, "ready_source_issues", return_value=source_issues or [])
             if source_worker is not None:
-                from unity import bump_repairs
+                from unity import bump_representation as bump_repairs
                 mock(bump_repairs, "source_repair_turn", side_effect=source_worker)
             mock(ss, "open_source_issues", return_value=[])
             mock(ss, "pending_replan", return_value=None)
@@ -434,7 +434,7 @@ class ManifestRuntimePersistedIntegrationTests(unittest.IsolatedAsyncioTestCase)
     """
 
     def setUp(self):
-        from unity.bump_input import bump_paths, snapshot_sources
+        from unity.bump_spec import bump_paths, snapshot_sources
         from unity.config import Paths
         from test_bump_manifest_repair import informal_dag, project_baseline
         from unity import bump_project

@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import uuid
 
-from . import artifacts, bump_dependencies, bump_jobs, bump_workspace
+from . import artifacts, bump_dependencies, bump_workspace as bump_jobs, bump_workspace
 from .config import Paths
 
 SCHEMA = bump_dependencies.SCHEMA

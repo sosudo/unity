@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from unity import bump_state
 from unity.forum import bump_server as server
-from unity.bump_review import RepresentationRepairRequest
+from unity.bump_spec import RepresentationRepairRequest
 from test_bump_manifest_repair import ManifestStateFixture
 
 

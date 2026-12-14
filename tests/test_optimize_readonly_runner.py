@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_permissions, optimize_spawn, optimize_verification
+from unity import optimize_worktree as optimize_permissions, optimize_spawn, optimize_verification
 
 
 class ReadOnlyRunnerTests(unittest.IsolatedAsyncioTestCase):

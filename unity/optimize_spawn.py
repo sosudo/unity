@@ -1,4 +1,4 @@
-"""Supply Optimize permissions, tools and process records to the shared agent launcher."""
+"""Start and stop Optimize workers and record their process identities."""
 
 import asyncio
 import hashlib
@@ -13,17 +13,67 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .roster import Agent
 from . import spawn as _shared_spawn
-from .execution_policy import ExecutionPolicy
 from .core import spawn as _spawn_core
 from .core.spawn import (
-    _agent_env, _drain_spawn_cleanup, _idle_guard, _max_retries,
-    _record_process_group_closed, _retry_sleep, _sum_usage, _ts,
+    _agent_env,
+    _drain_spawn_cleanup,
+    _idle_guard,
+    _max_retries,
+    _record_process_group_closed,
+    _retry_sleep,
+    _sum_usage,
+    _ts,
     _write_codex_agents,
 )
+from .execution_policy import ExecutionPolicy
+from .config import Agent
 
 _hooks = sys.modules[__name__]
+
+
+def assert_closed(root: 'Path') -> 'None':
+    """Read-only conservative registry check; never kill a saved PID on resume.
+
+    Old registrations do not contain sufficient birth identity to authorize a
+    signal. Any currently existing PID/group is therefore a blocker, even if it
+    may be unrelated PID reuse. Dead records remain as recoverable evidence.
+    """
+    directory = Path(root) / ".unity" / "jobs" / "optimize"
+    receipts = Path(root) / ".unity" / "forum" / "optimize" / "processes"
+    records = [(path, False) for path in directory.glob("*.json")]
+    records.extend((path, True) for path in receipts.glob("*.json") if not path.name.endswith(".closed.json"))
+    for path, worker_receipt in records:
+        if path.is_symlink(): raise ValueError("Optimize job registry contains a redirected record")
+        try:
+            content = path.read_bytes()
+            record = json.loads(content)
+            pid = int(record["pid"])
+            pgid = int(record.get("pgid") or 0)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError("cannot verify saved Optimize job closure: " + path.name) from exc
+        if pid <= 0 or pgid < 0: raise ValueError("invalid Optimize process registration")
+        if worker_receipt:
+            if record.get("sid") != pgid or pgid != pid or not (record.get("start_ticks") or record.get("birth")):
+                raise ValueError("worker receipt lacks complete process birth/session identity")
+            closure_path = path.with_suffix(".closed.json")
+            if closure_path.exists():
+                if closure_path.is_symlink(): raise ValueError("worker closure receipt is redirected")
+                closure = json.loads(closure_path.read_text())
+                if (closure.get("receipt_sha256") != hashlib.sha256(content).hexdigest()
+                        or closure.get("pgid") != pgid or closure.get("group_empty") is not True):
+                    raise ValueError("worker closure receipt does not bind its exact birth receipt")
+                continue
+        for target, group in ((pid, False), (pgid, True)):
+            if not target or (group and os.name != "posix"): continue
+            try:
+                (os.killpg if group else os.kill)(target, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                raise ValueError("cannot verify saved Optimize process closure; no signal sent") from exc
+            raise ValueError("a registered Optimize process or process group still exists; verify closure before resuming")
+
 
 _console = Console()
 
@@ -60,6 +110,7 @@ def _worktree_write_roots(cwd: Path, *, profile: str | None = None) -> tuple[Pat
     """
     import shutil
     import subprocess
+
     from .config import find_unity_dir
 
     cwd = Path(cwd).resolve()
@@ -103,7 +154,7 @@ def _worktree_write_roots(cwd: Path, *, profile: str | None = None) -> tuple[Pat
         cache = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, check=True)
         roots.append(Path(cache.stdout.strip()).resolve())
     if profile == "retrospective":
-        from .optimize_permissions import retrospective_library_root
+        from .optimize_worktree import retrospective_library_root
         roots.append(retrospective_library_root())
     if any(path != cwd and cwd.is_relative_to(path) for path in roots):
         raise ValueError("optimize shared write access cannot include the source checkout")
@@ -634,7 +685,7 @@ def _claude_options(cwd, system_prompt, mcp_servers, permission, env_overrides):
     if read_only and not roots:
         raise ValueError("Optimize read-only Claude turns require private worktree isolation")
     if roots:
-        from .optimize_permissions import claude_worktree_options
+        from .optimize_worktree import claude_worktree_options
         scratch = _claude_sandbox_tmpdir()
         try:
             if read_only:

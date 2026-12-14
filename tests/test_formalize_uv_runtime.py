@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 from unity.config import Paths
 from unity import formalize_orchestrator, formalize_runtime, formalize_spawn
-from unity.roster import Agent, Roster
+from unity.config import Agent, Roster
 
 
 class FormalizeUvRuntimeTests(unittest.TestCase):

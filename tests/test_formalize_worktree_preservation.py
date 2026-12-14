@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from unity import artifacts, formalize_representation, formalize_state
-from unity import formalize_worktree as worktree
+from unity import formalize_orchestrator as worktree
 from unity.forum import formalize_server
 
 

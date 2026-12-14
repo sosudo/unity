@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import bump_contract as contract, bump_input, bump_project as project
+from unity import bump_contract as contract, bump_spec as bump_input, bump_project as project
 
 
 def declaration(name, *, axioms=()):

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import bump_jobs, bump_lake_guard
+from unity import bump_workspace as bump_jobs, bump_lake_guard
 
 
 class WorkflowJobsTests(unittest.TestCase):

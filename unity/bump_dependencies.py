@@ -15,7 +15,7 @@ import tempfile
 from threading import get_ident
 import tomllib
 
-from . import artifacts, bump_jobs
+from . import artifacts, bump_workspace as bump_jobs
 
 SCHEMA = "compiler-migration-v2"
 _COMMIT = re.compile(r"[0-9a-fA-F]{40}")

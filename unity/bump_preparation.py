@@ -11,7 +11,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-from . import bump_jobs, bump_project, bump_workspace
+from . import bump_workspace as bump_jobs, bump_project, bump_workspace
 from .bump_inventory import digest
 
 ProjectError = ValueError
@@ -368,7 +368,7 @@ def optional_architect(target: Path, *, mode: str, version: str, build_dir: str 
         return {"status": "skipped", "reason": "disabled"}
     if mode != "auto":
         raise ValueError("LeanArchitect mode must be auto or off")
-    from .Architect import LEANARCHITECT_GIT, _set_requirement
+    from .lake import LEANARCHITECT_GIT, _set_requirement
     old_manifest = manifest(target)
     if any(row["name"] == "LeanArchitect" for row in old_manifest["packages"]):
         return {"status": "existing"}

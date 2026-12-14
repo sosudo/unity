@@ -5,9 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from unity import formalize_report, formalize_state as state
+from unity import formalize_representation as formalize_report, formalize_state as state
 from unity import formalize_project
-from unity.formalize_review import SemanticReview
+from unity.formalize_spec import SemanticReview
 from unity.formalize_spec import digest
 import test_formalize_manifest_repair as manifest_fixture
 from test_formalize_manifest_repair import informal_dag, machine_snapshot, semantic_evidence

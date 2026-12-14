@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from unity import artifacts, bump_orchestrator, bump_repairs, bump_representation
-from unity import bump_runtime, bump_spawn, bump_worktree, config
+from unity import artifacts, bump_orchestrator, bump_representation as bump_repairs, bump_representation
+from unity import bump_runtime, bump_spawn, bump_orchestrator as bump_worktree, config
 
 
 class BumpCleanupWrapperTests(unittest.IsolatedAsyncioTestCase):

@@ -235,6 +235,7 @@ async def _chunk_source(
 ) -> None:
     """Run chunking agents in turn until one publishes a valid plan."""
 
+    solve = pipeline == "solve"
     state = state_api.load_state(paths.forum)
     candidate = state_api.formal_source(state)
     if not candidate:
@@ -256,6 +257,9 @@ async def _chunk_source(
     for chunker in chunkers:
         while not hooks.stop_requested(paths.project_root):
             current = state_api.load_state(paths.forum)
+            if solve and (current.get("phase") != "chunking"
+                          or state_api.formal_source(current).get("candidate_id") != candidate["candidate_id"]):
+                return
             if state_api.chunking_attempt_count(current, candidate["candidate_id"], chunker.name) >= max_attempts:
                 break
             attempt = state_api.begin_chunking_attempt(paths.forum, candidate["candidate_id"], chunker.name)
@@ -277,11 +281,15 @@ async def _chunk_source(
                         if hooks.stop_requested(paths.project_root):
                             return None
                         current = state_api.load_state(paths.forum)
+                        if solve and current.get("phase") != "chunking":
+                            return None
                         try:
                             hooks.require_source_matches(paths, current)
                         except ValueError as exc:
                             raise click.ClickException(str(exc)) from exc
                         repaired = await hooks.run_source_repairs(roster, paths, max_attempts)
+                        if solve and repaired.get("phase") != "chunking":
+                            return None
                         if hooks.stop_requested(paths.project_root):
                             return None
                         if any(row.get("status") == "unresolved"
@@ -324,6 +332,9 @@ async def _chunk_source(
                             raise click.ClickException("Protected Lean environment changed; not retrying chunking")
                         with hooks._merge_lock(paths.project_root):
                             latest = state_api.load_state(paths.forum)
+                            if solve and (latest.get("phase") != "chunking"
+                                          or state_api.formal_source(latest).get("candidate_id") != candidate["candidate_id"]):
+                                return None
                             try:
                                 unchanged = read_chunking_draft(workspace.draft_path) == payload
                             except ValueError as exc:
@@ -350,7 +361,7 @@ async def _chunk_source(
                             assignments = (latest.get("replan") or {}).get("assignments", {})
                             # State and its immutable artifact are authoritative if the process
                             # exits before this convenience JSON mirror is replaced.
-                            artifacts._atomic_write(paths.forum / "dag.json",
+                            artifacts._atomic_write((paths.unity if pipeline in {"autoformalize", "solve"} else paths.forum) / "dag.json",
                                                     (json.dumps(dag, indent=2) + "\n").encode())
                         return None
 
@@ -366,7 +377,7 @@ async def _chunk_source(
 
                     try:
                         execution_started = True
-                        results = await hooks.dispatch(
+                        results = await (hooks.formal_dispatch if solve else hooks.dispatch)(
                             [chunker], roster, hooks.load_prompt(f"{hooks.PIPELINE}/CHUNKING"),
                             f"You are the chunker for execution {attempt['attempt']} ({chunker.name}). "
                             f"Read scope at {paths.unity_md} and the source/repair plan at {plan_path}. "
@@ -404,9 +415,10 @@ async def _chunk_source(
                                     record = store_bytes(paths.artifacts, resume_draft,
                                         kind=f'{pipeline}_chunking_draft', producer=chunker.name,
                                         source=attempt["attempt_id"])
-                                    state_api.save_chunking_draft(
-                                        paths.forum, attempt["attempt_id"], record["artifact_id"],
-                                    )
+                                    if not solve or state_api.load_state(paths.forum).get("phase") == "chunking":
+                                        state_api.save_chunking_draft(
+                                            paths.forum, attempt["attempt_id"], record["artifact_id"],
+                                        )
                                 except Exception as exc:
                                     workspace.preserve = True
                                     raise click.ClickException(
@@ -414,13 +426,15 @@ async def _chunk_source(
                                     ) from exc
                     if hooks.stop_requested(paths.project_root):
                         return
+                    if solve and installed is None and state_api.load_state(paths.forum).get("phase") != "chunking":
+                        return
                     error = next((result for result in results if isinstance(result, Exception)), None)
                     if error is not None:
                         raise error
                     if installed is None:
                         raise RuntimeError("chunker execution ended without controller plan publication")
             except click.ClickException:
-                if installed is None:
+                if installed is None and (not solve or state_api.load_state(paths.forum).get("phase") == "chunking"):
                     state_api.finish_chunking_attempt(paths.forum, attempt["attempt_id"],
                         succeeded=False, reason="controller/source/environment failure; see terminal diagnostic")
                 raise

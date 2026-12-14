@@ -3,15 +3,16 @@
 import asyncclick as click
 
 from .commands import (
-    new, init, autoformalize, formalize, prove, optimize, create, solve, verify, bump,
-    serve, update, doctor, help, agent, version, reset, clean,
-    complete, uninstall, source, metric, mcp, capture,
+    project, autoformalize, formalize, prove, optimize, worktree, solve, bump,
+    tools, maintenance, mcp,
 )
 
 _COMMANDS = (
-    new, init, autoformalize, formalize, prove, optimize, create, solve, verify, bump,
-    serve, update, doctor, help, agent, version, reset, clean,
-    complete, uninstall, source, metric, mcp, capture,
+    project.new, project.init, autoformalize.command, formalize.command, prove.command,
+    optimize.command, worktree.create, solve.command, worktree.verify, bump.command,
+    tools.serve, maintenance.update, tools.doctor, maintenance.help, tools.agent,
+    maintenance.version, maintenance.reset, maintenance.clean, project.complete,
+    maintenance.uninstall, project.source, tools.metric, mcp.command, tools.capture,
 )
 
 
@@ -20,8 +21,8 @@ def cli():
     """Unity — multi-agent autoformalization for Lean 4."""
 
 
-for _mod in _COMMANDS:
-    cli.add_command(_mod.command)
+for _command in _COMMANDS:
+    cli.add_command(_command)
 
 
 def main():

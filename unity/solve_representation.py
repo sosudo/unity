@@ -1,18 +1,30 @@
-"""Review how each Solve task represents the source in Lean. This review cannot approve a proof."""
+"""Check Solve representations, repair source problems and write the report."""
 
 from __future__ import annotations
 
 import asyncio
-import sys
-from copy import deepcopy
-from functools import lru_cache
+import fcntl
 import hashlib
 import json
-from pathlib import Path
+import os
+import sys
 import time
+from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
 
-from .solve_review import RepresentationReview, SourceDiagnosis
+from . import artifacts, solve_contract, solve_state, worktree
 from .core import representation as _representation_core
+from .core.representation import _merge_lock, repair_attempt_limit
+from .solve_formal_orchestrator import (
+    _preamble,
+    build_solve_formal_mcp,
+    load_prompt,
+    load_role_prompt,
+    stop_requested,
+)
+from .solve_formal_spawn import spawn
+from .solve_spec import RepresentationReview, SemanticReview, SourceDiagnosis, require_source_matches
 
 _hooks = sys.modules[__name__]
 
@@ -26,8 +38,8 @@ def _state():
 @lru_cache(maxsize=1)
 def _policy_hash() -> str:
     root = Path(__file__).parent
-    files = (root / "core/representation.py", root / "core/review.py",
-             Path(__file__), root / "solve_review.py",
+    files = (root / "core/representation.py",
+             Path(__file__), root / "solve_spec.py",
              root / "prompts/solve/REPRESENTATION_REVIEW.md",
              root / "prompts/SOLVE_REPRESENTATION_REVIEW_TOOLS.md",
              root / "prompts/solve/SOURCE_REPAIR.md")
@@ -173,12 +185,15 @@ def submit_source_diagnosis(forum_dir: Path, author: str, issue_id: str, review:
 async def representation_review_turn(agent, roster, paths, task_id: str,
                                      *, interrupt_event: asyncio.Event | None = None) -> dict:
     """One fresh review context using existing workers, worktrees and telemetry."""
-    from . import artifacts, worktree
-    from .solve_formal_orchestrator import _preamble, build_solve_formal_mcp, stop_requested
+    from . import artifacts as review_artifacts
+    from . import worktree as review_worktree
+    from .solve_formal_orchestrator import _preamble as review_preamble
+    from .solve_formal_orchestrator import build_solve_formal_mcp
+    from .solve_formal_orchestrator import stop_requested as review_stop_requested
     from .solve_formal_runtime import _agent_runtime_env, _formal_worktree
-    from .solve_formal_spawn import spawn
+    from .solve_formal_spawn import spawn as review_spawn
 
-    if stop_requested(paths.project_root):
+    if review_stop_requested(paths.project_root):
         return {"status": "stopped"}
     claim = claim_representation_review(paths.forum, task_id, agent.name)
     if claim["status"] != "claimed":
@@ -192,23 +207,23 @@ async def representation_review_turn(agent, roster, paths, task_id: str,
         if not current or current["input_sha256"] != record["input_sha256"]:
             return {"status": "stale"}
         tree = _formal_worktree(paths.project_root, agent.name)
-        worktree.link_runtime_state(tree, paths.project_root)
-        worktree.symlink_lake_cache(tree, paths.project_root)
+        review_worktree.link_runtime_state(tree, paths.project_root)
+        review_worktree.symlink_lake_cache(tree, paths.project_root)
         contract = state["formalization"]["contract"]
         material = {"input": record["input"], "main_sha": record["main_sha"],
                     "declarations": {name: contract["targets"][name] for name in record["input"]["targets"]},
                     "repairs": {key: state["source_repairs"][key] for key in record["input"]["repairs"]},
                     "source_diagnosis": record.get("source_diagnosis")}
-        artifact = artifacts.store_text(paths.project_root / ".unity" / "artifacts",
+        artifact = review_artifacts.store_text(paths.project_root / ".unity" / "artifacts",
             json.dumps(material, sort_keys=True), kind="solve_representation_review",
             producer="Unity", source=record["input_sha256"])
         prompt_dir = Path(__file__).parent / "prompts"
-        system = (_preamble(agent, roster, icrl_enabled=False)
+        system = (review_preamble(agent, roster, icrl_enabled=False)
                   + "\n" + (prompt_dir / "solve/REPRESENTATION_REVIEW.md").read_text()
                   + "\n" + (prompt_dir / "SOLVE_REPRESENTATION_REVIEW_TOOLS.md").read_text())
         env = _agent_runtime_env(paths, state, agent.name, task_id=task_id)
         env["UNITY_SOLVE_PROFILE"] = "representation_review"
-        result = await spawn(agent, system,
+        result = await review_spawn(agent, system,
             f"Review task {task_id}, input {record['input_sha256']}. Exact review artifact: {artifact['artifact_id']}. "
             "Read it with artifact_read. Your own worktree can contain unrelated private work; preserve it. "
             "Inspect the bound accepted revision, not your worktree's current files. Submit the structured review.",
@@ -230,3 +245,166 @@ async def representation_review_turn(agent, roster, paths, task_id: str,
             [row.name for row in roster.agents], error,
             interrupted=interrupted or bool(interrupt_event and interrupt_event.is_set()))
     return {"status": "attempted", "review": record, "error": error}
+
+
+def completion_report(state: dict, *, accepted: bool = True) -> dict:
+    """Describe exact recorded coverage; accepted reports require valid gate evidence."""
+    formal, snapshot, verdict, spec, coverage, repairs = _representation_core.report_data(
+        _hooks, solve_state, state, accepted=accepted,
+    )
+    return deepcopy({
+        "schema_version": 1, "pipeline": "solve", "run_id": state.get("run_id"),
+        "status": "accepted" if accepted else "incomplete", "phase": state.get("phase"),
+        "original_source": solve_state.formal_source(state),
+        "solution_gate": state.get("solution"),
+        "scope_sha256": state.get("problem_sha256"),
+        "formalization_revision": formal.get("revision"), "main_sha": formal.get("main_sha"),
+        "contract_sha256": (formal.get("contract") or {}).get("sha256"),
+        "scope": spec.get("scope", {}), "source_anchors": spec.get("anchors", []),
+        "prerequisites": spec.get("prerequisites", []),
+        "source_issues": list(state.get("source_issues", {}).values()),
+        "source_repairs": repairs, "source_repairs_sha256": solve_state.repair_digest(state),
+        "machine_review": snapshot, "critic_verdict": verdict,
+        "machine_review_scope": "accepted exact revision" if accepted else "historical recorded evidence only",
+        "coverage": coverage,
+        "qualification": (
+            "Machine checks validate the recorded Lean revision. Faithfulness and source-repair "
+            "justification are the recorded critic's semantic judgments, not mechanically proven "
+            "equivalence to natural language. The original documents are identified by the "
+            "accepted immutable paper; source repairs are proposals requiring independent paper review."
+        ),
+    })
+
+
+def persist_report(paths, *, accepted: bool = True) -> dict:
+    """Publish an idempotent immutable report without recompiling or changing acceptance.
+
+    Incomplete reports describe observed recorded state, not a currently verified
+    or accepted source revision. Accepted reports are rechecked against current
+    inputs under the same merge lock used by candidate integration.
+    """
+    return _representation_core.persist_report(
+        _hooks, solve_contract, solve_state, 'solve', paths, accepted=accepted,
+    )
+
+
+async def source_repair_turn(
+    agent, roster, paths, issue_id: str, max_attempts: int | float,
+    *, interrupt_event: asyncio.Event | None = None,
+) -> dict:
+    """Atomically claim one issue and run exactly one outer repair attempt."""
+    from .solve_formal_runtime import _agent_runtime_env, _formal_worktree, forum_brief
+
+    if stop_requested(paths.project_root):
+        return {"status": "stopped"}
+    claim = solve_state.claim_source_issue(paths.forum, issue_id, agent.name, max_attempts)
+    if claim["status"] != "claimed":
+        return claim
+    error = ""
+    try:
+        state = solve_state.load_state(paths.forum)
+        diagnosis = source_diagnosis_input(state, issue_id)
+        tree = _formal_worktree(paths.project_root, agent.name)
+        worktree.link_runtime_state(tree, paths.project_root)
+        worktree.symlink_lake_cache(tree, paths.project_root)
+        env = _agent_runtime_env(paths, state, agent.name)
+        env["UNITY_SOLVE_PROFILE"] = "source_repair"
+        system = (
+            _preamble(agent, roster, icrl_enabled=False)
+            + "\n" + load_role_prompt("SOURCE_REPAIR")
+            + "\n" + load_prompt("SOLVE_SOURCE_REPAIR_TOOLS")
+            + "\n" + forum_brief(paths, "source_repair", agent.name)
+        )
+        result = await spawn(
+            agent, system,
+            "Diagnose this exact reported issue before assuming the source is defective:\n"
+            + json.dumps(claim["issue"], sort_keys=True)
+            + "\nExact diagnosis input: " + json.dumps(diagnosis, sort_keys=True)
+            + "\nSubmit source diagnosis first: false alarm, encoding error, actual source defect, or uncertain. "
+              "For a confirmed paper defect, write a corrected complete paper to a private scratch "
+              "artifact and call propose_source_fix, or call reopen_solving if more informal work is needed. "
+              "Corrections require independent solution review. Never edit accepted PROOF.tex or Lean "
+              "project files during this repair turn. Preserve unfinished formalization work.",
+            tree, build_solve_formal_mcp(paths, "source_repair"),
+            interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
+            mcp_profile="solve",
+            log_context={"command": "solve", "run_id": state.get("run_id"),
+                         "phase": state["phase"], "role": "source_repair", "issue_id": issue_id,
+                         "attempt_id": claim["attempt_id"]},
+        )
+        if isinstance(result, BaseException):
+            error = f"{type(result).__name__}: {result}"
+    except asyncio.CancelledError:
+        error = "source repair interrupted"
+        raise
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        current = solve_state.load_state(paths.forum)
+        if issue_id in current.get("source_issues", {}):
+            issue = solve_state.finish_source_repair_attempt(
+                paths.forum, issue_id, agent.name, claim["attempt_id"], error=error,
+            )
+        else:
+            # Reopening the paper archives old formalization issues atomically.
+            issue = {**claim["issue"], "status": "superseded"}
+    current = solve_state.load_state(paths.forum)
+    if (current.get("phase") in {"chunking", "formalizing", "critic"}
+            and issue_id in current.get("source_issues", {})
+            and (source_diagnosis_current(current, issue_id) or {}).get("verdict") == "source_defect"):
+        # The worker had an opportunity to submit a complete local paper fix.
+        # If it only diagnosed/proposed a repair, return that evidence to the
+        # existing informal loop rather than adopting different mathematics.
+        def reopen():
+            from .solve_formal_runtime import _merge_lock
+            with _merge_lock(paths.project_root):
+                latest = solve_state.load_state(paths.forum)
+                if (latest.get("phase") in {"chunking", "formalizing", "critic"}
+                        and issue_id in latest.get("source_issues", {})
+                        and (source_diagnosis_current(latest, issue_id) or {}).get("verdict") == "source_defect"):
+                    solve_state.reopen_solution(
+                        paths.forum, agent.name,
+                        f"Confirmed source issue {issue_id}: {issue.get('description', '')}. "
+                        "Review the archived diagnosis/repair evidence and submit a corrected paper.",
+                    )
+        await asyncio.to_thread(reopen)
+        issue = {**issue, "status": "superseded"}
+    return {"status": "attempted", "issue": issue, "error": error}
+
+
+async def run_source_repairs(roster, paths, max_attempts, issue_ids=None) -> dict:
+    """Rotate the existing roster over requested open issues; never run model rounds."""
+    allowed = set(issue_ids) if issue_ids is not None else None
+    agents = [roster.primary] + [a for a in roster.agents if a.name != roster.primary.name]
+    processed = set()
+    while not stop_requested(paths.project_root):
+        state = solve_state.load_state(paths.forum)
+        if state.get("phase") not in {"chunking", "formalizing", "critic"}:
+            break
+        issue = next((issue for issue in solve_state.ready_source_issues(state)
+                      if issue["issue_id"] not in processed
+                      and (allowed is None or issue["issue_id"] in allowed)), None)
+        if issue is None:
+            break
+        issue_id = issue["issue_id"]
+        processed.add(issue_id)
+        exhausted = set()
+        for agent in agents:
+            while not stop_requested(paths.project_root):
+                result = await source_repair_turn(agent, roster, paths, issue_id, max_attempts)
+                status = result["status"]
+                if status == "exhausted":
+                    exhausted.add(agent.name)
+                    break
+                if status != "attempted" or result["issue"].get("status") != "open":
+                    break
+            state = solve_state.load_state(paths.forum)
+            if not any(item["issue_id"] == issue_id for item in solve_state.ready_source_issues(state)):
+                break
+        if len(exhausted) == len(agents):
+            solve_state.mark_source_issue_unresolved(
+                paths.forum, issue_id, "Every configured agent exhausted its source-repair attempts",
+            )
+        if stop_requested(paths.project_root):
+            break
+    return solve_state.load_state(paths.forum)

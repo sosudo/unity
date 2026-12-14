@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .roster import Agent
+from .config import Agent
 from .core import spawn as _spawn_core
 from .core.spawn import (
     _agent_env, _idle_guard, _max_retries, _process_group_wrapper, _retry_sleep, _sum_usage, _ts,
@@ -23,7 +23,7 @@ from .core.spawn import (
 
 def _claude_worktree_options_import():
     """Load the Claude worktree settings when the worker needs them."""
-    from .autoformalize_permissions import claude_worktree_options
+    from .autoformalize_orchestrator import claude_worktree_options
     return claude_worktree_options
 
 

@@ -6,7 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from . import blueprint, prove_contract, prove_source_scan
+from . import blueprint, prove_contract, prove_contract as prove_source_scan
 
 
 _DECL_HEAD_RE = re.compile(

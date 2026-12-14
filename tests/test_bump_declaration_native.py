@@ -20,7 +20,7 @@ from unity import bump_contract as contract
 from unity import bump_migration as migration
 from unity import bump_preparation as preparation
 from unity import bump_state as state
-from unity.bump_input import bump_paths
+from unity.bump_spec import bump_paths
 from unity.config import Paths
 
 

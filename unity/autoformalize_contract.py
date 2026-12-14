@@ -14,8 +14,12 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from types import MethodType as _MethodType
 
-from . import artifacts, autoformalize_cache, autoformalize_jobs, autoformalize_native, autoformalize_workspace
+from . import (
+    artifacts, autoformalize_workspace as autoformalize_cache, autoformalize_workspace as autoformalize_jobs,
+    autoformalize_workspace as autoformalize_native, autoformalize_workspace,
+)
 from .autoformalize_spec import library_declarations, normalize_outputs, normalize_requirements, normalize_spec, task_spec_hash
 from .core import contract as _contract_core
 from .core.contract import (
@@ -56,40 +60,22 @@ def policy_hash() -> str:
     """Bind reuse to the current autoformalize checking implementation."""
     directory = Path(__file__).parent
     policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
-        "autoformalize_contract.py", "autoformalize_contract.lean",
-        "autoformalize_spec.py", "autoformalize_runtime.py", "autoformalize_state.py",
-        "autoformalize_workspace.py", "autoformalize_workspace.lean",
-        "autoformalize_native.py", "autoformalize_jobs.py", "autoformalize_cache.py",
-        "core/contract.py", "core/spec.py", "core/runtime.py", "core/workers.py", "core/state.py",
-        "core/workspace.py", "core/native.py", "core/jobs.py", "core/cache.py",
+        "autoformalize_contract.py", "autoformalize_contract.lean", "autoformalize_spec.py",
+        "autoformalize_runtime.py", "autoformalize_state.py", "autoformalize_workspace.py",
+        "autoformalize_workspace.lean", "core/contract.py", "core/spec.py", "core/runtime.py",
+        "core/workers.py", "core/state.py", "core/workspace.py",
     )}
     return digest(policy)
 
 
-def observe_failure_inputs(root: Path, contract: dict) -> dict:
-    """Read current retry inputs only when a known rejection needs comparison."""
-    return _contract_core.observe_failure_inputs(_hooks, root, contract)
+observe_failure_inputs = _MethodType(_contract_core.observe_failure_inputs, _hooks)
+source_files = _MethodType(_contract_core.source_files, _hooks)
 
 
-def source_files(root: Path, *, build_dir: str | None = None) -> list[Path]:
-    """Include untracked Lean sources too; Git HEAD alone is not a build identity."""
-    return _contract_core.source_files(_hooks, root, build_dir=build_dir)
+_file_hashes = _MethodType(_contract_core._file_hashes, _hooks)
 
 
-def _file_hashes(
-    root: Path, *, build_dir: str | None = None,
-    allow_internal_file_symlinks: bool = False,
-) -> dict:
-    # Lean elaboration can read non-Lean inputs (e.g. include_str). Include all
-    # local non-runtime inputs, even when untracked or ignored by Git.
-    return _contract_core._file_hashes(
-        _hooks, root, build_dir=build_dir, allow_internal_file_symlinks=allow_internal_file_symlinks,
-    )
-
-
-def _dependency_file_hashes(root: Path) -> dict:
-    """Exclude conventional Lake hash caches, not their actual source inputs."""
-    return _contract_core._dependency_file_hashes(_hooks, root)
+_dependency_file_hashes = _MethodType(_contract_core._dependency_file_hashes, _hooks)
 
 
 def _dependencies(root: Path) -> dict:
@@ -106,16 +92,8 @@ def environment_identity(root: Path) -> dict:
 
 
 def source_identity(root: Path, *, layout: dict | None = None) -> dict:
-    """Bind source bytes AND Lake ownership; only reuse layout within a candidate.
-
-    Fresh boundary calls rediscover the layout and fingerprint dependencies. The
-    versioned hash also invalidates pre-layout-bound verification receipts.
-    """
-    layout = workspace_layout(root) if layout is None else layout
-    return {"main_sha": _git(root, "rev-parse", "HEAD"),
-            "source_sha256": digest({"version": 2, "workspace": layout,
-                                     "files": _file_hashes(root, build_dir=layout["build_dir"])}),
-            "environment": environment_identity(root)}
+    """Return the commit, source digest and environment for the current project."""
+    return _contract_core.source_identity(_hooks, root, layout, project=False)
 
 
 def workspace_layout(root: Path) -> dict:
@@ -126,8 +104,7 @@ def workspace_modules(root: Path) -> dict[str, str]:
     return workspace_layout(root)["modules"]
 
 
-def module_for_file(root: Path, filename: str, modules: dict | None = None) -> str:
-    return _contract_core.module_for_file(_hooks, root, filename, modules)
+module_for_file = _MethodType(_contract_core.module_for_file, _hooks)
 
 
 def inspect_environment(root: Path, tasks: list[dict], *, layout: dict | None = None,
@@ -148,9 +125,7 @@ def inspect_declarations(root: Path, tasks: list[dict]) -> dict:
     return inspect_environment(root, tasks)["targets"]
 
 
-def _external_records(records: dict, *, fingerprint_version: int = 1) -> dict:
-    """Freeze kernel identities; human-readable signatures are display evidence only."""
-    return _contract_core._external_records(_hooks, records, fingerprint_version=fingerprint_version)
+_external_records = _MethodType(_contract_core._external_records, _hooks)
 
 
 def build_sources(root: Path, *, full: bool = False, layout: dict | None = None,
@@ -249,53 +224,18 @@ def carry_forward_revalidation(paths, new_contract: dict, old_state: dict,
 
 
 def snapshot_is_current(paths, state: dict, snapshot: dict, *, require_complete: bool = True) -> bool:
-    from .autoformalize_input import source_matches
+    """Check the review snapshot against the current project."""
+    from .autoformalize_spec import source_matches
     from .autoformalize_representation import snapshot as representation_snapshot
     from .autoformalize_state import repair_digest
-
-    if not snapshot:
-        return False
-    current = source_identity(paths.project_root)
-    formal = state["formalization"]
-    contract = formal.get("contract") or {}
-    source = state.get("input_source") or {}
-    return (
-        snapshot.get("policy_sha256") == policy_hash()
-        and (snapshot.get("passed") is not True
-             or autoformalize_cache.compiled_receipt_current(paths.project_root, snapshot.get("compiled_receipt")))
-        and current["main_sha"] == snapshot.get("main_sha") == formal.get("main_sha")
-        and current["source_sha256"] == snapshot.get("source_sha256")
-        and current["environment"] == snapshot.get("environment")
-        and contract.get("sha256") == snapshot.get("contract_sha256")
-        and contract.get("version") in {2, 3}
-        and (not require_complete or (bool(state["formal_tasks"])
-             and all(task.get("status") == "complete" for task in state["formal_tasks"].values())))
-        and snapshot.get("task_statuses") == {
-            key: task.get("status") for key, task in state["formal_tasks"].items()}
-        and (contract.get("version") != 3
-             or (contract.get("sha256") == _seal_contract(contract)["sha256"]
-                 and {row["lean_decl"]: row["task_id"] for row in _binding_tasks(contract)}
-                 == snapshot.get("declarations")))
-        and contract.get("spec_sha256") == snapshot.get("spec_sha256")
-        == digest(formal.get("spec")) == digest(contract.get("spec"))
-        and snapshot.get("repairs_sha256") == repair_digest(state)
-        and snapshot.get("external_declarations") == _external_evidence(contract)
-        and snapshot.get("prerequisite_declarations", {}) == _prerequisite_evidence(contract)
-        and snapshot.get("representation_reviews", {}) == representation_snapshot(state)
-        and formal.get("revision") == snapshot.get("formalization_revision")
-        and formal.get("solution_candidate") == snapshot.get("solution_candidate")
-        == contract.get("solution_candidate") == source.get("candidate_id")
-        and formal.get("solution_sha256") == snapshot.get("solution_sha256")
-        == contract.get("solution_sha256") == source.get("sha256")
-        and {key: task.get("accepted_candidate") for key, task in state["formal_tasks"].items()}
-        == snapshot.get("accepted_candidates")
-        and _problem_matches(paths, state)
-        and source_matches(paths, state)
+    return _contract_core.snapshot_is_current(
+        _hooks, autoformalize_cache, source_matches, representation_snapshot, repair_digest,
+        paths, state, snapshot, require_complete=require_complete,
     )
 
 
 def verify_final_project(paths, state: dict) -> dict:
-    from .autoformalize_input import source_matches
+    from .autoformalize_spec import source_matches
     from .autoformalize_representation import snapshot as representation_snapshot
     from .autoformalize_state import interface_available, repair_digest
     return _contract_core.verify_final_project(

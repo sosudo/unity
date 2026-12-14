@@ -12,7 +12,7 @@ class DeltaProjectTests(ExistingProjectTests):
     def capture(self, targets="Add a new theorem about the supplied source."):
         self.layout["default_modules"] = {"Main.lean": "Main"}
         self.layout["unknown_default_targets"] = []
-        with patch("unity.formalize_scope._headers", side_effect=lambda root, paths: {p: [] for p in paths}):
+        with patch('unity.formalize_project._headers', side_effect=lambda root, paths: {p: [] for p in paths}):
             return project.capture_baseline(self.root, targets, project_scope="changes")
 
     def test_lightweight_capture_never_requests_native_inventory(self):
@@ -129,7 +129,7 @@ class DeltaProjectTests(ExistingProjectTests):
         (self.root / "Main.lean").write_text("theorem target : True := by sorry\n\ntheorem added : True := by trivial\n")
         hashes = {**baseline["files"], "Main.lean": "changed"}
         with patch.object(contract, "_file_hashes", return_value=hashes), \
-             patch("unity.formalize_scope._headers", return_value={"Main.lean": [], "Other.lean": [], "Broken.lean": ["Main"]}):
+             patch('unity.formalize_project._headers', return_value={"Main.lean": [], "Other.lean": [], "Broken.lean": ["Main"]}):
             modules = delta.verification_modules(self.root, baseline, layout)
         self.assertEqual(modules, {"Main.lean": "Main"})
 
@@ -158,7 +158,7 @@ class DeltaProjectTests(ExistingProjectTests):
         baseline["files"]["Used.lean"] = "fixed"
         hashes = {**baseline["files"], "Main.lean": "changed", "New.lean": "new"}
         with patch.object(contract, "_file_hashes", return_value=hashes), \
-             patch("unity.formalize_scope._headers", return_value={"Main.lean": [], "Other.lean": [],
+             patch('unity.formalize_project._headers', return_value={"Main.lean": [], "Other.lean": [],
                                                                    "Used.lean": ["Main"], "New.lean": ["Used"]}):
             modules = delta.verification_modules(self.root, baseline, layout)
         self.assertEqual(set(modules), {"Main.lean", "Used.lean", "New.lean"})

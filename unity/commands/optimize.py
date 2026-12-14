@@ -3,7 +3,7 @@ import math
 import os
 import asyncclick as click
 from ..config import load_paths
-from ..roster import load_roster
+from ..config import load_roster
 
 def _attempt_limit():
     value = os.getenv("MAX_ATTEMPTS", "").strip()

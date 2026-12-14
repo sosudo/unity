@@ -8,8 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import bump_contract as contract, bump_files, bump_project as project
-from unity import bump_scope as scope, bump_workspace
+from unity import bump_contract as contract, bump_spec as bump_files, bump_project as project
+from unity import bump_project as scope, bump_workspace
 from test_bump_project import git, inventory, record
 
 
@@ -170,7 +170,7 @@ class LibraryScopeTests(unittest.TestCase):
         broken = copy.deepcopy(policy)
         broken["editable_modules"]["scripts/Broken.lean"] = "Broken"
         self.assertTrue(scope.errors(broken))
-        self.assertTrue(scope.errors(scope._seal(broken)))
+        self.assertTrue(scope.errors(scope._seal_scope(broken)))
         missing = copy.deepcopy(self.layout)
         del missing["module_owners"]
         with self.assertRaisesRegex(ValueError, "native Lake ownership"):

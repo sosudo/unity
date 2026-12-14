@@ -7,7 +7,7 @@ import unittest
 
 from unity import artifacts
 from unity.config import Paths
-from unity.formalize_input import (
+from unity.formalize_spec import (
     formalize_paths, require_source_matches, scope_bytes, snapshot_sources, source_matches,
 )
 

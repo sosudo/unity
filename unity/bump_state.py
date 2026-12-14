@@ -13,9 +13,10 @@ import time
 import uuid
 from copy import deepcopy
 from pathlib import Path
+from types import MethodType as _MethodType
 from typing import Iterator, TypedDict
 
-from .bump_review import RepresentationRepairRequest, SemanticReview
+from .bump_spec import RepresentationRepairRequest, SemanticReview
 from .bump_spec import (
     digest, informal_interpretation_hash, normalize_informal_nodes, normalize_outputs,
     normalize_requirements, normalize_spec, task_spec_hash,
@@ -49,6 +50,34 @@ def _adopted_output_records_import():
     return adopted_output_records
 
 
+def _policy_hash_import():
+    """Get the function that calculates the verification policy hash."""
+    from .bump_contract import policy_hash
+    return policy_hash
+
+
+def _queue_representation_review_import():
+    """Get the function that requests a representation review."""
+    from .bump_representation import queue_representation_review
+    return queue_representation_review
+
+
+def _require_merge_identities(state: dict) -> None:
+    """Check the task identities before the merge."""
+    from .bump_migration import require_task_identities
+    require_task_identities(state)
+
+
+def _provisional_merge(current_contract: dict, verification: dict, candidate: dict) -> bool:
+    """Check that a provisional repair still requires native verification."""
+    from .bump_migration import is_migration
+    provisional = is_migration(current_contract) and verification.get("mode") == "diagnostic_repair"
+    if provisional and (verification.get("native_pending") is not True
+                        or candidate.get("stage", "complete") != "complete"):
+        raise ValueError("declaration repair must explicitly retain pending native verification")
+    return provisional
+
+
 _hooks = sys.modules[__name__]
 
 
@@ -70,8 +99,7 @@ def _default_state() -> dict:
     return _state_core._default_state(_hooks, 'bump')
 
 
-def _read_unlocked(forum_dir: Path) -> dict:
-    return _state_core._read_unlocked(_hooks, forum_dir)
+_read_unlocked = _MethodType(_state_core._read_unlocked, _hooks)
 
 
 def load_state(forum_dir: Path) -> dict:
@@ -96,8 +124,7 @@ def source_reference_ids(state: dict) -> set[str]:
     return source_refs(state)
 
 
-def candidate_is_current(state: dict, candidate: dict) -> bool:
-    return _state_core.candidate_is_current(_hooks, state, candidate)
+candidate_is_current = _MethodType(_state_core.candidate_is_current, _hooks)
 
 
 _FAILURE_OBSERVATION_FIELDS = (
@@ -114,9 +141,7 @@ def candidate_failure_key(candidate: dict, observation: dict | None) -> str | No
     return _state_core.candidate_failure_key(_hooks, candidate, observation)
 
 
-def matching_failed_candidate(state: dict, candidate: dict, observation: dict | None) -> dict | None:
-    """Reuse only an exact deterministic failure with current accepted-state CAS."""
-    return _state_core.matching_failed_candidate(_hooks, state, candidate, observation)
+matching_failed_candidate = _MethodType(_state_core.matching_failed_candidate, _hooks)
 
 
 def _known_anchors(state: dict) -> set[str]:
@@ -124,9 +149,7 @@ def _known_anchors(state: dict) -> set[str]:
         (state["formalization"].get("spec") or {}).get("anchors", [])}
 
 
-def report_source_issue(forum_dir: Path, author: str, anchor_ids: list[str],
-                        description: str, task_ids: list[str] | None = None) -> dict:
-    return _state_core.report_source_issue(_hooks, forum_dir, author, anchor_ids, description, task_ids)
+report_source_issue = _MethodType(_state_core.report_source_issue, _hooks)
 
 
 def ready_source_issues(state: dict) -> list[dict]:
@@ -134,38 +157,16 @@ def ready_source_issues(state: dict) -> list[dict]:
     return _state_core.ready_source_issues(source_diagnosis_current, state)
 
 
-def claim_source_issue(forum_dir: Path, issue_id: str, author: str,
-                       max_attempts: int | float) -> dict:
-    return _state_core.claim_source_issue(_hooks, forum_dir, issue_id, author, max_attempts)
+claim_source_issue = _MethodType(_state_core.claim_source_issue, _hooks)
+finish_source_repair_attempt = _MethodType(_state_core.finish_source_repair_attempt, _hooks)
+mark_source_issue_unresolved = _MethodType(_state_core.mark_source_issue_unresolved, _hooks)
 
 
-def finish_source_repair_attempt(forum_dir: Path, issue_id: str, author: str,
-                                 attempt_id: str, *, error: str = "") -> dict:
-    return _state_core.finish_source_repair_attempt(
-        _hooks, forum_dir, issue_id, author, attempt_id, error=error,
-    )
+recover_source_repairs = _MethodType(_state_core.recover_source_repairs, _hooks)
 
 
-def mark_source_issue_unresolved(forum_dir: Path, issue_id: str, reason: str) -> dict:
-    return _state_core.mark_source_issue_unresolved(_hooks, forum_dir, issue_id, reason)
-
-
-def recover_source_repairs(forum_dir: Path) -> None:
-    """Controller startup recovery after terminating the previous run's workers."""
-    return _state_core.recover_source_repairs(_hooks, forum_dir)
-
-
-def submit_source_repair(forum_dir: Path, author: str, issue_id: str,
-                         explanation: str, evidence: str, replacement: str = "",
-                         artifact_id: str = "") -> dict:
-    return _state_core.submit_source_repair(
-        _hooks, forum_dir, author, issue_id, explanation, evidence, replacement, artifact_id,
-    )
-
-
-def repair_digest(state: dict) -> str:
-    # Ownership/retry chatter is telemetry, not semantic evidence.
-    return _state_core.repair_digest(_hooks, state)
+submit_source_repair = _MethodType(_state_core.submit_source_repair, _hooks)
+repair_digest = _MethodType(_state_core.repair_digest, _hooks)
 
 
 def initialize_source(forum_dir: Path, problem_sha256: str, main_sha: str,
@@ -181,100 +182,18 @@ def set_phase(forum_dir: Path, phase: str, *, reason: str = "") -> dict:
     return _state_core.set_phase(_hooks, 'bump', forum_dir, phase, reason=reason)
 
 
-def register_strategy(
-    forum_dir: Path,
-    author: str,
-    description: str,
-    *,
-    target: str = "",
-    family: str = "",
-    central_claim: str = "",
-) -> dict:
-    return _state_core.register_strategy(
-        _hooks, forum_dir, author, description, target=target, family=family, central_claim=central_claim,
-    )
+register_strategy = _MethodType(_state_core.register_strategy, _hooks)
+claim_strategy = _MethodType(_state_core.claim_strategy, _hooks)
+assist_strategy = _MethodType(_state_core.assist_strategy, _hooks)
+release_strategy = _MethodType(_state_core.release_strategy, _hooks)
+release_author_claims = _MethodType(_state_core.release_author_claims, _hooks)
+publish_finding = _MethodType(_state_core.publish_finding, _hooks)
+report_obstacle = _MethodType(_state_core.report_obstacle, _hooks)
+ask_question = _MethodType(_state_core.ask_question, _hooks)
+answer_question = _MethodType(_state_core.answer_question, _hooks)
 
 
-def claim_strategy(forum_dir: Path, strategy_id: str, author: str) -> dict:
-    return _state_core.claim_strategy(_hooks, forum_dir, strategy_id, author)
-
-
-def assist_strategy(forum_dir: Path, strategy_id: str, author: str, contribution: str = "") -> dict:
-    return _state_core.assist_strategy(_hooks, forum_dir, strategy_id, author, contribution)
-
-
-def release_strategy(
-    forum_dir: Path,
-    strategy_id: str,
-    author: str,
-    *,
-    reason: str = "",
-    incorrect: bool = False,
-) -> dict:
-    return _state_core.release_strategy(
-        _hooks, forum_dir, strategy_id, author, reason=reason, incorrect=incorrect,
-    )
-
-
-def release_author_claims(forum_dir: Path, author: str, reason: str) -> list[str]:
-    return _state_core.release_author_claims(_hooks, forum_dir, author, reason)
-
-
-def publish_finding(
-    forum_dir: Path,
-    author: str,
-    kind: str,
-    title: str,
-    content: str,
-    confidence: int,
-    *,
-    target: str = "",
-    strategy_id: str = "",
-    evidence: str = "",
-    supersedes: str = "",
-    declarations: list[str] | None = None,
-    code_artifacts: list[dict] | None = None,
-    code_context: dict | None = None,
-) -> dict:
-    return _state_core.publish_finding(
-        _hooks, forum_dir, author, kind, title, content, confidence, target=target,
-        strategy_id=strategy_id, evidence=evidence, supersedes=supersedes, declarations=declarations,
-        code_artifacts=code_artifacts, code_context=code_context,
-    )
-
-
-def report_obstacle(
-    forum_dir: Path,
-    author: str,
-    goal_state: str,
-    *,
-    target: str = "",
-    tried: str = "",
-    hypothesis: str = "",
-) -> dict:
-    return _state_core.report_obstacle(
-        _hooks, forum_dir, author, goal_state, target=target, tried=tried, hypothesis=hypothesis,
-    )
-
-
-def ask_question(
-    forum_dir: Path,
-    author: str,
-    body: str,
-    *,
-    to: str = "",
-    target: str = "",
-) -> dict:
-    return _state_core.ask_question(_hooks, forum_dir, author, body, to=to, target=target)
-
-
-def answer_question(forum_dir: Path, question_id: str, author: str, body: str) -> dict:
-    return _state_core.answer_question(_hooks, forum_dir, question_id, author, body)
-
-
-def begin_chunking_attempt(forum_dir: Path, candidate_id: str, author: str) -> dict:
-    """Persist an attempt before dispatch so crashes and interrupted runs still count."""
-    return _state_core.begin_chunking_attempt(_hooks, forum_dir, candidate_id, author)
+begin_chunking_attempt = _MethodType(_state_core.begin_chunking_attempt, _hooks)
 
 
 def finish_chunking_attempt(
@@ -293,48 +212,24 @@ def finish_chunking_attempt(
                                         reason=reason, chunk_count=chunk_count)
 
 
-def _record_chunking_outcome(state: dict, attempt_id: str, *, succeeded: bool,
-                             reason: str = "", chunk_count: int = 0) -> dict:
-    return _state_core._record_chunking_outcome(
-        _hooks, state, attempt_id, succeeded=succeeded, reason=reason, chunk_count=chunk_count,
-    )
+_record_chunking_outcome = _MethodType(_state_core._record_chunking_outcome, _hooks)
 
 
-def record_chunking_feedback(forum_dir: Path, attempt_id: str, diagnostic: dict,
-                             *, artifact_id: str | None = None) -> None:
-    """Telemetry for an editable proposal, not a failed execution or model memory."""
-    return _state_core.record_chunking_feedback(
-        _hooks, forum_dir, attempt_id, diagnostic, artifact_id=artifact_id,
-    )
+record_chunking_feedback = _MethodType(_state_core.record_chunking_feedback, _hooks)
 
 
-def record_chunking_exhausted(forum_dir: Path, reason: str) -> None:
-    return _state_core.record_chunking_exhausted(_hooks, forum_dir, reason)
+record_chunking_exhausted = _MethodType(_state_core.record_chunking_exhausted, _hooks)
 
 
-def save_chunking_draft(forum_dir: Path, attempt_id: str, artifact_id: str) -> None:
-    """Preserve interrupted execution input without changing its outcome or correction count."""
-    return _state_core.save_chunking_draft(_hooks, forum_dir, attempt_id, artifact_id)
+save_chunking_draft = _MethodType(_state_core.save_chunking_draft, _hooks)
+_replan_input = _MethodType(_state_core._replan_input, _hooks)
 
 
-def _replan_input(state: dict) -> str:
-    """Meaningful plan inputs, excluding receipts, counters and event chatter."""
-    return _state_core._replan_input(_hooks, state)
+_queue_replan = _MethodType(_state_core._queue_replan, _hooks)
 
 
-def _queue_replan(state: dict, author: str, reason: str, task_ids=None) -> dict:
-    return _state_core._queue_replan(_hooks, state, author, reason, task_ids)
-
-
-def request_rechunk(forum_dir: Path, author: str, reason: str,
-                    task_ids: list[str] | None = None) -> dict:
-    """Queue an encoding change; the controller drains integration before replanning."""
-    return _state_core.request_rechunk(_hooks, forum_dir, author, reason, task_ids)
-
-
-def begin_replan(forum_dir: Path, request_id: str, *, assignments: dict | None = None) -> dict:
-    """Controller-only transition, after owned jobs and workers have been drained."""
-    return _state_core.begin_replan(_hooks, forum_dir, request_id, assignments=assignments)
+request_rechunk = _MethodType(_state_core.request_rechunk, _hooks)
+begin_replan = _MethodType(_state_core.begin_replan, _hooks)
 
 
 def _contract_digest(contract: dict) -> str:
@@ -349,7 +244,7 @@ def _invalidate_informal_tasks(state: dict, seeds: set[str], *, reason: str) -> 
 
 def _migration_task_hints_and_reservations(state: dict, previous_tasks: dict) -> None:
     """Expose bound original files without promoting repair or trust evidence."""
-    from . import bump_files
+    from . import bump_spec as bump_files
 
     by_file = {}
     for key, task in state["formal_tasks"].items():
@@ -385,122 +280,30 @@ def _bind_migration_tasks(state: dict, *, previous_tasks: dict,
     _migration_task_hints_and_reservations(state, previous_tasks)
 
 
-def prepare_informal_plan(state: dict, dag: dict, *, main_sha: str, contract: dict,
-                          attempt_id: str | None = None,
-                          compiler_metadata: dict | None = None) -> dict:
-    """Compute publication on a private copy; no state, artifacts or source writes."""
-    state = deepcopy(state)
-    if state["phase"] != "chunking":
-        raise ValueError("informal plans can only be initialized during chunking")
-    source = formal_source(state)
-    if not _FULL_SHA_RE.fullmatch(main_sha):
-        raise ValueError("formalization requires a full main commit")
-    requirements = normalize_requirements(dag["requirements"], dag["chunks"], source_refs(state))
-    spec = normalize_spec(dag["spec"], source=source, requirements=requirements,
-                          tasks=dag["chunks"], allow_unresolved=True)
-    nodes = normalize_informal_nodes(dag["chunks"], requirements, spec, source)
-    if (contract.get("version") != 3 or contract.get("sha256") != _contract_digest(contract)
-            or contract.get("solution_candidate") != source.get("candidate_id")
-            or contract.get("solution_sha256") != source.get("sha256")
-            or contract.get("spec_sha256") != digest(spec)
-            or contract.get("requirements") != requirements
-            or not isinstance(contract.get("environment"), dict)):
-        raise ValueError("informal plan requires a current controller-built source contract")
-    previous = state["formalization"]
-    if state.get("project_baseline") is not None:
-        from .bump_contract import _baseline_matches
-        if not _baseline_matches(state, contract):
-            raise ValueError("informal plan must preserve the original project baseline")
-        previous_baseline = (previous.get("contract") or {}).get("project_baseline")
-        if previous_baseline and contract.get("project_baseline") != previous_baseline:
-            raise ValueError("replanning cannot change existing-project target scope")
-    obligations = _source_obligations(requirements, spec)
-    if previous.get("source_obligations") and previous["source_obligations"] != obligations:
-        raise ValueError("replanning cannot rewrite original source obligations")
-    old = state["formal_tasks"]
-    if old.keys() - nodes.keys():
-        raise ValueError("removing chunks requires explicit refine_chunks replacement history")
-    _adopt_repairs(state, spec)
-    tasks, affected = {}, set()
-    for key, node in nodes.items():
-        prior = old.get(key)
-        tasks[key] = {**deepcopy(prior or {}), **node,
-            "description": node["informal_statement"],
-            "revision": (prior or {}).get("revision", 1),
-            "interpretation_sha256": informal_interpretation_hash(node)}
-        if prior and informal_interpretation_hash(prior) != informal_interpretation_hash(node):
-            tasks[key].setdefault("interpretation_history", []).append({
-                "timestamp": time.time(), "interpretation": {field: deepcopy(prior.get(field)) for field in node}})
-            affected.add(key)
-        if not prior:
-            tasks[key].update(status="pending", accepted_candidate=None, outputs=[], lean_decl="", lean_file="",
-                representation={"status": "missing", "candidate_id": None},
-                verification={"status": "pending", "candidate_id": None},
-                faithfulness={"status": "unreviewed", "verdict_id": None})
-    # Carry existing exact target protections across unrelated metadata edits;
-    # newly generated source contracts must not silently drop adopted targets.
-    if (previous.get("contract") or {}).get("version") == 3:
-        if contract.get("environment") != previous["contract"].get("environment"):
-            raise ValueError("replanning cannot silently replace the protected Lean environment")
-        contract = deepcopy(contract)
-        # Existing protected fingerprints must retain their serialization policy.
-        contract["fingerprint_version"] = previous["contract"].get("fingerprint_version", 1)
-        if "representation_review_policy" in previous["contract"]:
-            contract["representation_review_policy"] = previous["contract"]["representation_review_policy"]
-        else:
-            contract.pop("representation_review_policy", None)
-        for field in ("targets", "bindings", "external_declarations", "prerequisite_declarations"):
-            if field in previous["contract"] or field != "prerequisite_declarations":
-                contract[field] = deepcopy(previous["contract"].get(field, {}))
-        from .bump_contract import adopted_output_records
-        contract["adopted_outputs"] = adopted_output_records(previous["contract"])
-        for field, kind in (("external_declarations", "library"), ("prerequisite_declarations", "declaration")):
-            if field in contract:
-                names = {row["resolution"]["declaration"] for row in spec["prerequisites"]
-                         if row["resolution"]["kind"] == kind}
-                contract[field] = {name: record for name, record in contract[field].items() if name in names}
-    contract = deepcopy(contract)
-    contract["obligation_ids"] = sorted(tasks)
-    contract["sha256"] = _contract_digest(contract)
-    state["formal_tasks"] = tasks
-    revision = previous.get("revision", 0) + 1
-    state["formalization"] = {"revision": revision, "status": "active",
-        "solution_candidate": source["candidate_id"], "solution_sha256": source["sha256"],
-        "main_sha": main_sha, "requirements": requirements, "spec": spec, "contract": contract,
-        "source_obligations": obligations, "review_snapshot": None, "pending_verdict_id": None}
+def _baseline_matches_import():
+    """Get the function that checks the original project baseline."""
+    from .bump_contract import _baseline_matches
+    return _baseline_matches
+
+
+def _bind_plan_tasks(state: dict, contract: dict, old: dict, compiler_metadata: dict | None) -> None:
+    """Keep the original task identities when the migration plan changes."""
     from .bump_migration import is_migration
     if is_migration(contract):
         _bind_migration_tasks(state, previous_tasks=old, compiler_metadata=compiler_metadata)
-    if affected:
-        affected = _invalidate_informal_tasks(state, affected, reason="informal interpretation changed")
-    carried = [key for key, task in tasks.items() if task["status"] == "complete"]
-    state["phase"] = "formalizing"
-    from .bump_representation import queue_representation_review
-    for key in tasks:
-        queue_representation_review(state, key)
-    replan = state.get("replan") or {}
-    if replan:
-        replan.update(status="complete", affected_tasks=sorted(affected), carried_tasks=carried)
-        request = state["replan_requests"][replan["request_id"]]
-        request.update(status="complete", no_op=request.get("input_sha256") == _replan_input(state))
-    _event(state, "formalization_initialized", formalization_revision=revision,
-           tasks=list(tasks), solution_candidate=source["candidate_id"],
-           affected_tasks=sorted(affected), carried_tasks=carried)
-    if attempt_id is not None:
-        _record_chunking_outcome(state, attempt_id, succeeded=True, chunk_count=len(tasks))
-        state["formalization"]["chunking_attempt_id"] = attempt_id
-    return state
 
 
-def initialize_informal_plan(forum_dir: Path, dag: dict, *, main_sha: str, contract: dict,
-                             attempt_id: str | None = None,
-                             expected_revision: int | None = None,
-                             plan_artifact: str | None = None) -> dict:
-    """Publish a checked plan and its attempt outcome in one transaction."""
-    return _state_core.initialize_informal_plan(
-        _hooks, forum_dir, dag, main_sha=main_sha, contract=contract, attempt_id=attempt_id,
-        expected_revision=expected_revision, plan_artifact=plan_artifact,
+def prepare_informal_plan(state: dict, dag: dict, *, main_sha: str, contract: dict,
+                          attempt_id: str | None = None,
+                          compiler_metadata: dict | None = None) -> dict:
+    """Prepare the new plan without a change to the saved state."""
+    return _state_core.prepare_informal_plan(
+        _hooks, "bump", state, dag, main_sha=main_sha, contract=contract,
+        attempt_id=attempt_id, compiler_metadata=compiler_metadata,
     )
+
+
+initialize_informal_plan = _MethodType(_state_core.initialize_informal_plan, _hooks)
 
 
 def _migration_plan(state: dict, dag: dict, *, main_sha: str, contract: dict,
@@ -529,7 +332,7 @@ def _migration_plan(state: dict, dag: dict, *, main_sha: str, contract: dict,
             raise ValueError("compiler task requires original declaration identities")
         if migration["kind"] != "command" and not migration["original_ids"]:
             raise ValueError("declaration repair cannot omit its original identities")
-        from .bump_files import normalize_paths
+        from .bump_spec import normalize_paths
         path = normalize_paths([migration.get("path")])[0]
         if not path.endswith(".lean") or not isinstance(migration.get("module"), str):
             raise ValueError("compiler task requires its original Lean source module")
@@ -620,188 +423,22 @@ class ChunkRefinement(TypedDict, total=False):
     prerequisite_resolutions: list[dict]
 
 
+def _refine_migration_tasks(state: dict, formal: dict, changes: dict, previous_tasks: dict) -> None:
+    """Update the migration tasks and their file reservations after a change."""
+    from .bump_migration import is_migration, refine
+    if is_migration(formal["contract"]):
+        refine(state, changes, previous_tasks=previous_tasks)
+        _migration_task_hints_and_reservations(state, previous_tasks)
+
+
 def refine_chunks(forum_dir: Path, author: str, expected_revision: int, changes: ChunkRefinement) -> dict:
-    """Atomic graph edits, never model-written proof/faithfulness statuses."""
-    author = _text(author, "author", 100)
-    if not isinstance(changes, dict) or set(changes) - {"upserts", "replacements", "reopen_representations", "prerequisite_resolutions"}:
-        raise ValueError("refinement requires upserts, replacements or reopen_representations")
-    upserts, replacements = changes.get("upserts", []), changes.get("replacements", [])
-    reopens = changes.get("reopen_representations", [])
-    resolutions = changes.get("prerequisite_resolutions", [])
-    if (not isinstance(upserts, list) or not isinstance(replacements, list) or not isinstance(reopens, list)
-            or not isinstance(resolutions, list) or not (upserts or replacements or reopens or resolutions)):
-        raise ValueError("refinement requires nonempty changes")
-    with transaction(forum_dir) as state:
-        if type(expected_revision) is not int or expected_revision != state["revision"]:
-            return {"status": "conflict", "revision": state["revision"]}
-        if state["phase"] != "formalizing" or (state["formalization"].get("contract") or {}).get("version") != 3:
-            raise ValueError("refinement requires an active informal formalization plan")
-        from .bump_migration import require_task_identities
-        require_task_identities(state)
-        formal, tasks = state["formalization"], state["formal_tasks"]
-        previous_tasks = deepcopy(tasks)
-        if any(row.get("status") == "merging" for row in state["formal_candidates"].values()):
-            raise ValueError("cannot refine while an exact candidate is integrating")
-        node_fields = {"id", "task_id", "title", "predicted_kind", "informal_statement", "informal_proof",
-                       "statement_dependencies", "proof_dependencies", "dependencies", "source_components",
-                       "anchor_ids", "requirement_ids", "proposed_formal_statement", "proposed_formal_strategy"}
-        rows = {key: {field: deepcopy(task[field]) for field in node_fields if field in task}
-                for key, task in tasks.items()}
-        reopen_ids = set()
-        for row in reopens:
-            if not isinstance(row, dict) or set(row) != {"task_id", "reason"}:
-                raise ValueError("representation reopening requires task_id and reason")
-            key = _text(row["task_id"], "task_id")
-            _text(row["reason"], "representation correction reason")
-            if key not in tasks or key in reopen_ids:
-                raise ValueError("representation reopening has unknown or duplicate task ids")
-            reopen_ids.add(key)
-        changed_ids = set()
-        for row in upserts:
-            if not isinstance(row, dict) or set(row) - node_fields:
-                raise ValueError("node updates may only contain informal metadata, not runtime status or outputs")
-            key = _text(row.get("id", row.get("task_id")), "node id")
-            if key in changed_ids:
-                raise ValueError("duplicate upsert id")
-            if key in state["retired_tasks"] and key not in tasks:
-                raise ValueError("retired node ids cannot be reused; choose a fresh stable id")
-            changed_ids.add(key)
-            rows[key] = {**rows.get(key, {}), **deepcopy(row), "id": key, "task_id": key}
-        removed, replacement_map = set(), {}
-        for row in replacements:
-            if not isinstance(row, dict) or set(row) != {"old_ids", "new_ids", "reason"}:
-                raise ValueError("replacement requires old_ids, new_ids and reason")
-            old_ids = _reference_list(row["old_ids"], "old_ids")
-            new_ids = _reference_list(row["new_ids"], "new_ids")
-            _text(row["reason"], "replacement reason")
-            if (set(old_ids) - tasks.keys() or set(new_ids) - rows.keys()
-                    or set(old_ids) & set(new_ids) or removed & set(old_ids)):
-                raise ValueError("replacement references unknown, overlapping or repeated nodes")
-            removed.update(old_ids)
-            replacement_map.update({key: new_ids for key in old_ids})
-        if removed & {key for values in replacement_map.values() for key in values}:
-            raise ValueError("replacement cannot refer to another removed node")
-        for key in removed:
-            rows.pop(key)
-        def remap(ids):
-            return sorted({new for key in ids for new in replacement_map.get(key, [key])})
-        requirements = deepcopy(formal["requirements"])
-        for requirement in requirements:
-            requirement["tasks"] = remap(requirement["tasks"])
-        # Adding a supporting node is an explicit additional implementation of its
-        # cited obligations. It cannot remove another node's coverage implicitly.
-        for key in changed_ids - tasks.keys():
-            for requirement in requirements:
-                if requirement["id"] in rows[key].get("requirement_ids", []):
-                    requirement["tasks"] = sorted(set(requirement["tasks"]) | {key})
-        spec = deepcopy(formal["spec"])
-        prerequisites = {row["id"]: row for row in spec["prerequisites"]}
-        resolved_ids, correspondence_affected = set(), set()
-        for row in resolutions:
-            if not isinstance(row, dict) or set(row) != {"id", "resolution"}:
-                raise ValueError("prerequisite resolution edit requires id and resolution")
-            key = _text(row["id"], "prerequisite id")
-            if key not in prerequisites or key in resolved_ids:
-                raise ValueError("prerequisite resolution has unknown or duplicate ids")
-            resolved_ids.add(key)
-            if prerequisites[key]["resolution"] != row["resolution"]:
-                correspondence_affected.update(prerequisites[key]["needed_by"])
-            prerequisites[key]["resolution"] = deepcopy(row["resolution"])
-        for prerequisite in spec["prerequisites"]:
-            prerequisite["needed_by"] = remap(prerequisite["needed_by"])
-            resolution = prerequisite["resolution"]
-            if resolution.get("kind") == "task" and resolution["task_id"] in replacement_map:
-                replacement = replacement_map[resolution["task_id"]]
-                if len(replacement) != 1:
-                    raise ValueError("split a referenced prerequisite only after refining its explicit resolution")
-                resolution["task_id"] = replacement[0]
-        for row in rows.values():
-            for field in ("statement_dependencies", "proof_dependencies"):
-                row[field] = remap(row.get(field, []))
-            row["dependencies"] = sorted(set(row["statement_dependencies"]) | set(row["proof_dependencies"]))
-            row["requirement_ids"] = sorted(req["id"] for req in requirements if row["id"] in req["tasks"])
-        requirements = normalize_requirements(requirements, rows, source_refs(state))
-        spec = normalize_spec(spec, source=formal_source(state), requirements=requirements, tasks=rows, allow_unresolved=True)
-        nodes = normalize_informal_nodes(rows, requirements, spec, formal_source(state))
-        if (not removed and not reopen_ids and requirements == formal["requirements"]
-                and spec == formal["spec"] and nodes.keys() == tasks.keys()
-                and all(all(task.get(field) == value for field, value in nodes[key].items())
-                        for key, task in tasks.items())):
-            return {"status": "noop", "revision": expected_revision, "affected_tasks": []}
-        # Adding/correcting a proof-only graph edge does not change the adopted
-        # Lean statement or its kernel proof. Re-review its correspondence, but
-        # retain exact machine evidence; statement/meaning changes still reopen.
-        def representation_meaning(task):
-            return informal_interpretation_hash({**task, "proof_dependencies": []})
-        proof_edges_changed = {key for key in nodes.keys() & tasks.keys()
-                               if nodes[key].get("proof_dependencies") != tasks[key].get("proof_dependencies")}
-        correspondence_affected.update(proof_edges_changed)
-        affected = removed | reopen_ids | {key for key in nodes.keys() & tasks.keys()
-                              if representation_meaning(nodes[key]) != representation_meaning(tasks[key])}
-        affected = _invalidate_informal_tasks(state, affected, reason="informal graph refined") if affected else set()
-        for key in removed:
-            retired = tasks.pop(key)
-            retired.update(status="superseded", replaced_by=replacement_map[key])
-            state["retired_tasks"][key] = retired
-        for key, node in nodes.items():
-            previous = deepcopy(tasks.get(key, {}))
-            tasks[key] = {**previous, **node, "description": node["informal_statement"],
-                          "interpretation_sha256": informal_interpretation_hash(node)}
-            if previous and any(previous.get(field) != node.get(field) for field in node):
-                tasks[key].setdefault("interpretation_history", []).append({"author": author, "timestamp": time.time(),
-                    "interpretation": {field: previous.get(field) for field in node_fields}})
-            if not previous:
-                tasks[key].update(revision=1, status="pending", accepted_candidate=None, outputs=[], lean_decl="", lean_file="",
-                    representation={"status": "missing", "candidate_id": None},
-                    verification={"status": "pending", "candidate_id": None},
-                    faithfulness={"status": "unreviewed", "verdict_id": None})
-        formal.update(requirements=requirements, spec=spec)
-        formal["contract"].update(requirements=deepcopy(requirements), spec=deepcopy(spec),
-                                  spec_sha256=digest(spec), obligation_ids=sorted(tasks))
-        from .bump_migration import is_migration, refine
-        if is_migration(formal["contract"]):
-            refine(state, changes, previous_tasks=previous_tasks)
-            _migration_task_hints_and_reservations(state, previous_tasks)
-        for evidence_field, kind in (("external_declarations", "library"),
-                                     ("prerequisite_declarations", "declaration")):
-            names = {row["resolution"]["declaration"] for row in spec["prerequisites"]
-                     if row["resolution"]["kind"] == kind}
-            if evidence_field in formal["contract"] or names:
-                formal["contract"][evidence_field] = {key: row for key, row in
-                    formal["contract"].get(evidence_field, {}).items() if key in names}
-        for task_id in _dependent_closure(tasks, correspondence_affected) & tasks.keys():
-            task = tasks[task_id]
-            task.setdefault("history", []).append({"timestamp": time.time(), "reason": "prerequisite resolution refined",
-                                                    "faithfulness": deepcopy(task["faithfulness"])})
-            task["faithfulness"] = {"status": "stale", "verdict_id": None}
-        formal["contract"]["sha256"] = _contract_digest(formal["contract"])
-        from .bump_representation import queue_representation_review
-        for key in tasks:
-            queue_representation_review(state, key)
-        _invalidate_review(state)
-        record = {"author": author, "timestamp": time.time(), "previous_revision": expected_revision,
-                  "changes": deepcopy(changes), "affected_tasks": sorted(affected)}
-        state["refinements"].append(record)
-        _event(state, "chunks_refined", author=author, affected_tasks=sorted(affected),
-               task_ids=sorted(changed_ids), replacements=deepcopy(replacements))
-    return {"status": "refined", "revision": expected_revision + 1, "affected_tasks": sorted(affected)}
-
-
-def initialize_formal_tasks(
-    forum_dir: Path,
-    chunks: list[dict],
-    *,
-    solution_candidate: str,
-    solution_sha256: str,
-    main_sha: str,
-    requirements: list[dict],
-    contract: dict,
-    revalidation: dict | None = None,
-) -> dict:
-    return _state_core.initialize_formal_tasks(
-        _hooks, forum_dir, chunks, solution_candidate=solution_candidate, solution_sha256=solution_sha256,
-        main_sha=main_sha, requirements=requirements, contract=contract, revalidation=revalidation,
+    """Check and apply all changes to the informal graph in one transaction."""
+    return _state_core._refine_chunks(
+        _hooks, forum_dir, author, expected_revision, changes, bump=True,
     )
+
+
+initialize_formal_tasks = _MethodType(_state_core.initialize_formal_tasks, _hooks)
 
 
 def _validate_requirements(requirements, tasks: dict, source_refs: set[str]) -> list[dict]:
@@ -846,26 +483,14 @@ def _manifest_repair_context(state: dict, task_id: str) -> dict:
     return _state_core._manifest_repair_context(_hooks, state, task_id)
 
 
-def current_manifest_repairs(state: dict, task_id: str = "") -> list[dict]:
-    """Current scheduling diagnostics, including exhausted ones; never receipts."""
-    return _state_core.current_manifest_repairs(_hooks, state, task_id)
+current_manifest_repairs = _MethodType(_state_core.current_manifest_repairs, _hooks)
 
 
-def _record_manifest_repair(state: dict, task_id: str, blockers: list[dict], *,
-                            origin: str, kind: str = "output_manifest", evidence: dict | None = None) -> dict | None:
-    return _state_core._record_manifest_repair(
-        _hooks, state, task_id, blockers, origin=origin, kind=kind, evidence=evidence,
-    )
+_record_manifest_repair = _MethodType(_state_core._record_manifest_repair, _hooks)
 
 
-def _record_encoding_repair(state: dict, task_id: str, review: dict, *, context: dict) -> dict:
-    """One semantic retry budget, with a separately refreshed dispatch identity."""
-    return _state_core._record_encoding_repair(_hooks, state, task_id, review, context=context)
-
-
-def _reconcile_rejected_representation(state: dict, task_id: str, review: dict) -> None:
-    """A proof of the same rejected statement is useful work, not acceptance."""
-    return _state_core._reconcile_rejected_representation(_hooks, state, task_id, review)
+_record_encoding_repair = _MethodType(_state_core._record_encoding_repair, _hooks)
+_reconcile_rejected_representation = _MethodType(_state_core._reconcile_rejected_representation, _hooks)
 
 
 def reconcile_rejected_representations(forum_dir: Path) -> dict:
@@ -874,27 +499,12 @@ def reconcile_rejected_representations(forum_dir: Path) -> dict:
     return _state_core.reconcile_rejected_representations(_hooks, current_representation_review, forum_dir)
 
 
-def begin_manifest_repair_attempt(forum_dir: Path, repair_id: str, author: str, *,
-                                  input_sha256: str | None = None) -> dict:
-    return _state_core.begin_manifest_repair_attempt(
-        _hooks, forum_dir, repair_id, author, input_sha256=input_sha256,
-    )
+begin_manifest_repair_attempt = _MethodType(_state_core.begin_manifest_repair_attempt, _hooks)
+finish_manifest_repair_attempt = _MethodType(_state_core.finish_manifest_repair_attempt, _hooks)
+mark_manifest_repair_exhausted = _MethodType(_state_core.mark_manifest_repair_exhausted, _hooks)
 
 
-def finish_manifest_repair_attempt(forum_dir: Path, repair_id: str, author: str, outcome: str) -> None:
-    return _state_core.finish_manifest_repair_attempt(_hooks, forum_dir, repair_id, author, outcome)
-
-
-def mark_manifest_repair_exhausted(forum_dir: Path, repair_id: str) -> None:
-    return _state_core.mark_manifest_repair_exhausted(_hooks, forum_dir, repair_id)
-
-
-def preflight_formal_submission(forum_dir: Path, strategy_id: str, author: str, task_id: str, *,
-                                stage: str = "complete", outputs: list[dict] | None = None) -> dict:
-    """Reject known metadata errors before staging, without queueing a candidate."""
-    return _state_core.preflight_formal_submission(
-        _hooks, forum_dir, strategy_id, author, task_id, stage=stage, outputs=outputs,
-    )
+preflight_formal_submission = _MethodType(_state_core.preflight_formal_submission, _hooks)
 
 
 def ready_formal_tasks(state: dict) -> list[dict]:
@@ -902,8 +512,7 @@ def ready_formal_tasks(state: dict) -> list[dict]:
     return [task for task in tasks.values() if task_ready(state, task)]
 
 
-def interface_available(state: dict, task: dict | str) -> bool:
-    return _state_core.interface_available(_hooks, state, task)
+interface_available = _MethodType(_state_core.interface_available, _hooks)
 
 
 def task_ready(state: dict, task: dict | str) -> bool:
@@ -931,60 +540,38 @@ def task_ready(state: dict, task: dict | str) -> bool:
                for dep in task.get("dependencies", []))
 
 
-def repair_available_to(state: dict, author: str, task_id: str,
-                        repair_id: str, input_sha256: str) -> bool:
-    """Permission to repair one current input, never permission to accept it."""
-    return _state_core.repair_available_to(_hooks, state, author, task_id, repair_id, input_sha256)
+repair_available_to = _MethodType(_state_core.repair_available_to, _hooks)
 
 
-def _rejection_identity(state: dict, author: str, task_id: str) -> str | None:
-    # Retain a participant's observed rejection after yielding releases its claim.
-    # Otherwise detaching an assistant would itself appear to be new progress.
-    return _state_core._rejection_identity(_hooks, state, author, task_id)
+_rejection_identity = _MethodType(_state_core._rejection_identity, _hooks)
 
 
 def _attempt_progress(state: dict, author: str, task_id: str) -> str:
-    from .bump_files import reservations
+    from .bump_spec import reservations
     from .bump_representation import snapshot as representation_snapshot
     return _state_core._attempt_progress(
         _hooks, reservations, representation_snapshot, state, author, task_id,
     )
 
 
-def _failure_progress(candidate: dict) -> str | None:
-    return _state_core._failure_progress(_hooks, candidate)
+_failure_progress = _MethodType(_state_core._failure_progress, _hooks)
 
 
-def snapshot_attempt(state: dict, author: str, task_id: str) -> dict:
-    """Serializable launch identity; telemetry and global revisions are not memory."""
-    return _state_core.snapshot_attempt(_hooks, state, author, task_id)
+snapshot_attempt = _MethodType(_state_core.snapshot_attempt, _hooks)
+task_available_to = _MethodType(_state_core.task_available_to, _hooks)
 
 
-def task_available_to(state: dict, author: str, task_id: str) -> bool:
-    """A globally ready task is not automatically a fresh attempt for every agent."""
-    return _state_core.task_available_to(_hooks, state, author, task_id)
+_record_yield = _MethodType(_state_core._record_yield, _hooks)
 
 
-def _record_yield(state: dict, author: str, task_id: str, reason: str,
-                  waiting_for: list[str], snapshot: dict) -> dict:
-    return _state_core._record_yield(_hooks, state, author, task_id, reason, waiting_for, snapshot)
+yield_task = _MethodType(_state_core.yield_task, _hooks)
+record_worker_yield = _MethodType(_state_core.record_worker_yield, _hooks)
+_representation_submission_context = _MethodType(_state_core._representation_submission_context, _hooks)
 
 
-def yield_task(forum_dir: Path, author: str, task_id: str, reason: str,
-               waiting_for: list[str] | None = None) -> dict:
-    """Atomically defer this agent's attempt, without blocking peers or deleting work."""
-    return _state_core.yield_task(_hooks, forum_dir, author, task_id, reason, waiting_for)
-
-
-def record_worker_yield(forum_dir: Path, author: str, task_id: str, reason: str,
-                        *, snapshot: dict) -> dict:
-    """Normal worker exit fallback; never overwrite a newer explicit yield."""
-    return _state_core.record_worker_yield(_hooks, forum_dir, author, task_id, reason, snapshot=snapshot)
-
-
-def _representation_submission_context(state: dict, task_id: str) -> dict:
-    """Identity of accepted state observed by the server's immutable Git check."""
-    return _state_core._representation_submission_context(_hooks, state, task_id)
+def _requires_outputs(task: dict) -> bool:
+    """Require declaration outputs unless the task repairs a command."""
+    return task.get("migration", {}).get("kind") != "command"
 
 
 def submit_formal_candidate(
@@ -1008,191 +595,16 @@ def submit_formal_candidate(
     inventory_observation: dict | None = None,
     submission_context: dict | None = None,
 ) -> dict:
-    from . import bump_files
-
-    cleanup = bump_files.normalize_cleanup(obsolete_files)
-    paths = bump_files.normalize_paths(changed_paths or [])
-    deletions = bump_files.normalize_paths(deleted_paths or [])
-    if stage not in {"representation", "complete"}:
-        raise ValueError("candidate stage must be representation or complete")
-    normalized_outputs = normalize_outputs(outputs) if outputs is not None else None
-    commit_sha = commit_sha.casefold()
-    if not _FULL_SHA_RE.fullmatch(commit_sha):
-        raise ValueError("commit_sha must be a full 40-character commit")
-    if not _FULL_SHA_RE.fullmatch(base_main_sha.casefold()):
-        raise ValueError("base_main_sha must be a full 40-character commit")
-    if not _ARTIFACT_SHA_RE.fullmatch(diff_sha256):
-        raise ValueError("diff_sha256 must be a full SHA-256")
-    with transaction(forum_dir) as state:
-        if state["phase"] != "formalizing":
-            raise ValueError("formal candidates can only be submitted during formalizing")
-        task = state["formal_tasks"].get(task_id)
-        if not task or task.get("status") == "complete":
-            raise ValueError("formal task is unknown or already complete")
-        bindings = normalized_outputs if normalized_outputs is not None else deepcopy(task.get("outputs", []))
-        contract = state["formalization"].get("contract") or {}
-        if (contract.get("version") == 3 and not bindings
-                and task.get("migration", {}).get("kind") != "command"):
-            raise ValueError("a first candidate requires its declaration/file outputs")
-        strategy = state["strategies"].get(strategy_id)
-        if (
-            not strategy
-            or strategy.get("phase") != "formalizing"
-            or strategy.get("target") != task_id
-            or not strategy_is_current(state, strategy)
-        ):
-            raise ValueError("candidate strategy does not target this formal task/revision")
-        if strategy.get("status") not in {"claimed", "paused"}:
-            raise ValueError("candidate strategy is no longer active")
-        if not participates(strategy, author):
-            raise ValueError("candidate author does not own or assist the strategy")
-        for existing in state["formal_candidates"].values():
-            if (
-                existing.get("task_id") == task_id
-                and candidate_is_current(state, existing)
-                and existing.get("status") in {"submitted", "merging"}
-            ):
-                if (
-                    existing.get("strategy_id") == strategy_id
-                    and author_key(existing.get("author")) == author_key(author)
-                    and existing.get("commit_sha") == commit_sha
-                    and existing.get("base_main_sha") == base_main_sha.casefold()
-                    and existing.get("diff_sha256") == diff_sha256
-                    and existing.get("stage", "complete") == stage
-                    and existing.get("outputs", []) == bindings
-                    and existing.get("obsolete_files", []) == cleanup
-                ):
-                    return {"status": "submitted", "candidate": existing, "idempotent": True}
-                return {"status": "conflict", "candidate": existing}
-        if strategy.get("status") != "claimed" or task.get("status") != "pending":
-            raise ValueError("formal strategy/task is not accepting a new candidate")
-        if submission_context is not None and submission_context != _manifest_repair_context(state, task_id):
-            return {"status": "retry", "task_id": task_id,
-                    "next_action": "Accepted state changed after preflight; refresh and retry the preserved source."}
-        if supersedes and supersedes not in state["formal_candidates"]:
-            raise ValueError(f"unknown superseded candidate '{supersedes}'")
-        if contract.get("version") == 3:
-            blockers = submission_blockers(state, task_id, stage, outputs=bindings)
-            if blockers:
-                repair = _record_manifest_repair(state, task_id, blockers, origin="preflight")
-                return {"status": "blocked", "task_id": task_id, "commit_sha": commit_sha,
-                        "blockers": blockers, "repair": repair, "error": "; ".join(row["message"] for row in blockers),
-                        "next_action": "Correct the listed evidence or explicitly refine changed representations; preserve "
-                                       "the existing proof. No candidate, build, or review interrupt was queued."}
-        files = {"task_id": task_id, "outputs": bindings, "changed_paths": paths, "deleted_paths": deletions,
-                 "obsolete_files": cleanup}
-        blockers = bump_files.validate_candidate_files(state, files)
-        if blockers:
-            return {"status": "blocked", "task_id": task_id, "commit_sha": commit_sha,
-                    "blockers": blockers, "error": "; ".join(row["message"] for row in blockers)}
-        if inventory_observation is not None:
-            if inventory_observation.get("state_context") != failure_state_context(state):
-                return {"status": "retry", "task_id": task_id,
-                        "next_action": "Accepted state changed during submission; refresh and retry."}
-            blockers = bump_files.inventory_blockers(bindings, inventory_observation["project_declarations"])
-            if blockers:
-                for blocker in blockers:
-                    blocker["task_ids"] = [task_id]
-                return {"status": "blocked", "task_id": task_id, "commit_sha": commit_sha,
-                        "blockers": blockers, "error": "; ".join(row["message"] for row in blockers)}
-        proposal = {"task_id": task_id, "task_revision": task["revision"],
-                    "solution_sha256": formal_source(state).get("sha256"),
-                    "base_main_sha": base_main_sha.casefold(), "diff_sha256": diff_sha256,
-                    "stage": stage, "outputs": bindings, "obsolete_files": cleanup}
-        if failure_observation is not None:
-            if any(failure_observation.get(key) != value for key, value in failure_state_context(state).items()):
-                return {"status": "retry", "task_id": task_id,
-                        "next_action": "Accepted state changed during submission; refresh the brief and retry."}
-            existing = matching_failed_candidate(state, proposal, failure_observation)
-            if existing is not None:
-                return {"status": "unchanged_failed", "candidate": deepcopy(existing),
-                        "blockers": deepcopy(existing["blockers"]), "error": existing.get("error", ""),
-                        "next_action": "Resolve the listed blockers before resubmitting these unchanged inputs. "
-                                       "Publish a precise blocker and yield the attempt when no repair is available."}
-        # This observation is computed by the server from immutable Git trees,
-        # never supplied by an MCP caller. Recheck it under the existing state
-        # lock before suppressing a submission; do not acquire the merge lock
-        # here (finalization already owns the author lock).
-        if stage == "representation" and representation_observation is not None:
-            if representation_observation != _representation_submission_context(state, task_id):
-                return {
-                    "status": "retry", "task_id": task_id,
-                    "next_action": "Accepted state changed during submission; refresh the brief and retry.",
-                }
-            representation = task.get("representation", {})
-            adopted = state["formal_candidates"].get(representation.get("candidate_id"), {})
-            if (representation.get("status") == "adopted"
-                    and bindings == task.get("outputs", [])
-                    and adopted.get("task_id") == task_id
-                    and adopted.get("status") == "merged"
-                    and candidate_is_current(state, adopted)):
-                return {
-                    "status": "already_adopted", "task_id": task_id,
-                    "candidate_id": adopted["candidate_id"],
-                    "next_action": (
-                        "This representation is adopted but its targeted review is not aligned yet. "
-                        "Refresh bump_task; do not resubmit unchanged statements or begin dependent work."
-                        if not interface_available(state, task) else
-                        "This representation is already adopted. Continue the proof and submit "
-                        "stage='complete', or yield_task if blocked. Do not resubmit unchanged "
-                        "statements; explicitly refine the node if its representation is incorrect."
-                    ),
-                }
-        for existing in state["formal_candidates"].values():
-            if (
-                existing.get("status") == "failed"
-                and existing.get("failure_kind") == "merge_conflict"
-                and candidate_is_current(state, existing)
-                and existing.get("task_id") == task_id
-                and existing.get("failure_main_sha")
-                and existing["failure_main_sha"] == state["formalization"]["main_sha"]
-                and existing.get("base_main_sha") == base_main_sha.casefold()
-                and existing.get("diff_sha256") == diff_sha256
-                and existing.get("stage", "complete") == stage
-                and existing.get("outputs", []) == bindings
-                and existing.get("obsolete_files", []) == cleanup
-            ):
-                return {
-                    "status": "unchanged_failed",
-                    "candidate": existing,
-                    "error": existing.get("error", ""),
-                    "next_action": "Synchronize accepted main and resolve the conflict before resubmitting.",
-                }
-        candidate_id = _id("formal")
-        candidate = {
-            "candidate_id": candidate_id,
-            "task_id": task_id,
-            "strategy_id": strategy_id,
-            "author": author,
-            "commit_sha": commit_sha,
-            "base_main_sha": base_main_sha.casefold(),
-            "diff_sha256": diff_sha256,
-            "solution_candidate": state["formalization"]["solution_candidate"],
-            "solution_sha256": state["formalization"]["solution_sha256"],
-            "formalization_revision": state["formalization"]["revision"],
-            "task_revision": task["revision"],
-            "stage": stage,
-            "outputs": bindings,
-            "changed_paths": paths,
-            "deleted_paths": deletions,
-            "obsolete_files": cleanup,
-            "source_components": list(task.get("source_components", [])),
-            "notes": _text(notes, "notes", 2000, required=False),
-            "supersedes": supersedes or None,
-            "status": "submitted",
-            "created_at": time.time(),
-        }
-        state["formal_candidates"][candidate_id] = candidate
-        _clear_manifest_repairs(state, task_id)
-        bump_files.record_candidate_reservations(state, candidate)
-        task["status"] = "candidate_pending"
-        for item in state["strategies"].values():
-            if item.get("phase") == "formalizing" and item.get("target") == task_id and item.get("status") in _ACTIVE_STRATEGIES:
-                item["paused_from"] = item["status"]
-                item["status"] = "paused"
-        _event(state, "formal_candidate_submitted", candidate_id=candidate_id,
-               task_id=task_id, author=author)
-    return {"status": "submitted", "candidate": candidate}
+    """Check and record the candidate for a Bump task."""
+    from . import bump_spec as bump_files
+    return _state_core.submit_formal_candidate(
+        _hooks, bump_files, 'bump',
+        forum_dir, strategy_id, author, task_id, commit_sha, base_main_sha, diff_sha256, notes=notes,
+        supersedes=supersedes, stage=stage, outputs=outputs,
+        representation_observation=representation_observation, failure_observation=failure_observation,
+        changed_paths=changed_paths, deleted_paths=deleted_paths, obsolete_files=obsolete_files,
+        inventory_observation=inventory_observation, submission_context=submission_context,
+    )
 
 
 def begin_formal_merge(forum_dir: Path, candidate_id: str) -> dict:
@@ -1230,140 +642,16 @@ def finish_formal_merge(
     blockers: list[dict] | None = None,
     failure_context: dict | None = None,
 ) -> dict:
-    with transaction(forum_dir) as state:
-        from .bump_migration import require_task_identities
-        require_task_identities(state)
-        candidate = state["formal_candidates"].get(candidate_id)
-        if (state["phase"] != "formalizing" or not candidate
-                or not candidate_is_current(state, candidate)):
-            return {"candidate": candidate, "stale": True}
-        if not candidate or candidate.get("status") != "merging":
-            raise ValueError("formal candidate is not being merged")
-        task = state["formal_tasks"][candidate["task_id"]]
-        candidate["build"] = build or {}
-        candidate["verification"] = verification or {}
-        candidate["updated_at"] = time.time()
-        if success:
-            if not _FULL_SHA_RE.fullmatch(main_sha.casefold()):
-                raise ValueError("successful merge requires a full main commit")
-            current_contract = state["formalization"].get("contract") or {}
-            proposed = proposed_contract or (verification or {}).get("proposed_contract")
-            contract = proposed or current_contract
-            if (not verification or verification.get("status") != "passed"
-                    or verification.get("contract_sha256") != contract.get("sha256") or not contract):
-                raise ValueError("successful merge requires verification against the current formal contract")
-            from .bump_contract import policy_hash
-            if verification.get("policy_sha256") != policy_hash():
-                raise ValueError("successful merge requires verification under the current policy")
-            incremental = current_contract.get("version") == 3
-            from .bump_migration import is_migration
-            provisional = is_migration(current_contract) and verification.get("mode") == "diagnostic_repair"
-            if provisional and (verification.get("native_pending") is not True
-                                or candidate.get("stage", "complete") != "complete"):
-                raise ValueError("declaration repair must explicitly retain pending native verification")
-            if incremental:
-                from .bump_contract import adopted_output_records
-                if adopted_output_records(contract) != adopted_output_records(
-                        current_contract, task_id=task["task_id"], outputs=candidate["outputs"]):
-                    raise ValueError("candidate contract changed controller-adopted output provenance")
-                if (contract.get("sha256") != _contract_digest(contract)
-                        or contract.get("solution_candidate") != current_contract["solution_candidate"]
-                        or contract.get("solution_sha256") != current_contract["solution_sha256"]
-                        or contract.get("spec_sha256") != current_contract["spec_sha256"]
-                        or contract.get("requirements") != current_contract["requirements"]
-                        or contract.get("environment") != current_contract["environment"]
-                        or contract.get("project_baseline") != current_contract.get("project_baseline")
-                        or contract.get("fingerprint_version", 1) != current_contract.get("fingerprint_version", 1)
-                        or contract.get("representation_review_policy") != current_contract.get("representation_review_policy")
-                        or contract.get("obligation_ids") != current_contract.get("obligation_ids")):
-                    raise ValueError("candidate contract extension changed the bound source plan or environment")
-                for name, target in current_contract.get("targets", {}).items():
-                    # Proof-only dependency receipts may refresh after a proof is
-                    # filled. The protected semantic fingerprint must not change.
-                    if contract.get("targets", {}).get(name, {}).get("fingerprint") != target.get("fingerprint"):
-                        raise ValueError("candidate contract extension changed an adopted target")
-                for key, bindings in current_contract.get("bindings", {}).items():
-                    if contract.get("bindings", {}).get(key) != bindings:
-                        raise ValueError("candidate contract extension changed an adopted binding")
-                bindings = normalize_outputs(contract.get("bindings", {}).get(task["task_id"], []))
-                if ((not bindings and task.get("migration", {}).get("kind") != "command")
-                        or bindings != candidate["outputs"]):
-                    raise ValueError("candidate outputs differ from the verified task binding")
-                if candidate.get("stage", "complete") == "complete" and not provisional:
-                    expected = {row["declaration"]: contract["targets"][row["declaration"]]["fingerprint"] for row in bindings}
-                    if any(verification.get("verified_targets", {}).get(key) != value for key, value in expected.items()):
-                        raise ValueError("complete candidate requires exact task-local kernel receipts")
-                state["formalization"]["contract"] = deepcopy(contract)
-            candidate["status"] = "merged"
-            candidate["main_sha"] = main_sha.casefold()
-            representation_only = candidate.get("stage", "complete") == "representation"
-            task["status"] = "pending" if representation_only else "complete"
-            task["accepted_candidate"] = None if representation_only else candidate_id
-            task["outputs"] = deepcopy(candidate.get("outputs", task.get("outputs", [])))
-            if task["outputs"]:
-                task["lean_decl"] = task["outputs"][0]["declaration"]
-                task["lean_file"] = task["outputs"][0]["file"]
-            task["representation"] = {"status": "adopted", "candidate_id": candidate_id}
-            task["verification"] = {"status": "provisional" if provisional else "pending" if representation_only else "verified",
-                                    "candidate_id": None if representation_only else candidate_id,
-                                    "verified_targets": deepcopy(verification.get("verified_targets", {}))}
-            if provisional:
-                task["verification"].update(mode="diagnostic_repair", native_pending=True)
-                task["migration_native_status"] = "pending"
-                task["migration"].pop("critic_reopen", None)
-            task["faithfulness"] = {"status": "unreviewed", "verdict_id": None}
-            state["formalization"]["main_sha"] = main_sha.casefold()
-            from .bump_representation import queue_representation_review
-            queue_representation_review(state, task["task_id"])
-            _invalidate_review(state)
-            for obstacle in state["obstacles"].values():
-                if task["status"] == "complete" and obstacle.get("status") == "open" and obstacle.get("target") == task["task_id"]:
-                    obstacle["status"] = "resolved"
-                    obstacle["resolved_by"] = candidate_id
-            for strategy in state["strategies"].values():
-                if strategy.get("phase") == "formalizing" and strategy.get("target") == task["task_id"] and strategy.get("status") in _ACTIVE_STRATEGIES:
-                    if task["status"] != "complete":
-                        strategy["status"] = strategy.pop("paused_from", "registered")
-                    else:
-                        strategy["status"] = "succeeded" if strategy["strategy_id"] == candidate["strategy_id"] else "cancelled"
-                        strategy.pop("paused_from", None)
-            _event(state, "formal_candidate_merged", candidate_id=candidate_id,
-                   task_id=task["task_id"], main_sha=main_sha.casefold(), stage=candidate.get("stage", "complete"))
-        else:
-            if failure_kind == "merge_conflict" or failure_main_sha:
-                if not _FULL_SHA_RE.fullmatch(failure_main_sha.casefold()):
-                    raise ValueError("merge failure context requires a full main commit")
-            candidate["status"] = "failed"
-            candidate["error"] = _text(error, "error", 4000, required=False)
-            candidate["blockers"] = deepcopy(blockers if blockers is not None else (verification or {}).get("blockers", []))
-            if candidate["blockers"]:
-                candidate["failure_context"] = failure_state_context(state)
-            if (failure_context and failure_context.get("cacheable") is True
-                    and candidate["blockers"] and all(row.get("deterministic") is True for row in candidate["blockers"])):
-                failure_key = candidate_failure_key(candidate, failure_context)
-                if failure_key:
-                    candidate["failure_context"] = {
-                        **{key: failure_context[key] for key in _FAILURE_OBSERVATION_FIELDS},
-                        "cacheable": True, "input_sha256": failure_key,
-                    }
-            if failure_kind:
-                candidate["failure_kind"] = _text(failure_kind, "failure_kind", 100)
-            if failure_main_sha:
-                candidate["failure_main_sha"] = failure_main_sha.casefold()
-            task["status"] = "pending"
-            _record_manifest_repair(state, task["task_id"], candidate["blockers"],
-                                    origin="candidate_check", evidence={"candidate_id": candidate_id})
-            for strategy in state["strategies"].values():
-                if strategy.get("phase") == "formalizing" and strategy.get("target") == task["task_id"] and strategy.get("status") == "paused":
-                    strategy["status"] = strategy.pop("paused_from", "registered")
-            _event(state, "formal_candidate_failed", candidate_id=candidate_id,
-                   task_id=task["task_id"], error=error[:1000])
-    return {"candidate": candidate, "task": task}
+    """Check the evidence and record the result of a merge."""
+    return _state_core.finish_formal_merge(
+        _hooks, forum_dir, candidate_id, project=True, bump=True, success=success,
+        main_sha=main_sha, error=error, build=build, verification=verification,
+        proposed_contract=proposed_contract, failure_kind=failure_kind, failure_main_sha=failure_main_sha,
+        blockers=blockers, failure_context=failure_context,
+    )
 
 
-def defer_formal_merge(forum_dir: Path, candidate_id: str, reason: str = "") -> dict:
-    """Controller rollback completed: retain exact submitted bytes during replan."""
-    return _state_core.defer_formal_merge(_hooks, forum_dir, candidate_id, reason)
+defer_formal_merge = _MethodType(_state_core.defer_formal_merge, _hooks)
 
 
 def all_formal_tasks_complete(state: dict) -> bool:
@@ -1373,128 +661,23 @@ def all_formal_tasks_complete(state: dict) -> bool:
         task.get("status") == "complete" for task in tasks.values())
 
 
-def record_round_end(forum_dir: Path, *, blocked_launches: dict,
-                     activity: dict | None = None) -> dict:
-    """Controller-only record after workers and candidate integration have drained."""
-    return _state_core.record_round_end(
-        _hooks, forum_dir, blocked_launches=blocked_launches, activity=activity,
-    )
+record_round_end = _MethodType(_state_core.record_round_end, _hooks)
+
+
+def _migration_snapshot_import():
+    """Get the functions that identify a migration and check its final evidence."""
+    from .bump_migration import is_migration, validate_native_snapshot
+    return is_migration, validate_native_snapshot
 
 
 def _validate_snapshot_binding(state: dict, report: dict, *, require_passed: bool) -> None:
+    """Check the review against the original project and the current declarations."""
     from .bump_contract import policy_hash
     from .bump_representation import snapshot as representation_snapshot
-    formal = state["formalization"]
-    contract = formal.get("contract")
-    from .bump_migration import is_migration, validate_native_snapshot
-    migration = is_migration(contract or {})
-    if not isinstance(contract, dict) or not formal.get("requirements"):
-        raise ValueError("formalization is missing its immutable contract or requirements; re-chunk it")
-    if require_passed or state.get("project_baseline") is not None:
-        from .bump_contract import _baseline_matches
-        if (not _baseline_matches(state, contract)
-                or report.get("project_baseline_sha256") != contract["project_baseline"]["sha256"]):
-            raise ValueError("review snapshot must bind the original existing-project baseline")
-        if contract["project_baseline"].get("policy") == "changes-v1":
-            coverage = report.get("project_verification")
-            if (not isinstance(coverage, dict) or coverage.get("mode") != "changes"
-                    or coverage.get("policy") != "changes-v1"
-                    or coverage.get("inspection_policy") != 2
-                    or coverage.get("baseline_sha256") != contract["project_baseline"]["sha256"]
-                    or coverage.get("normal_default_build") is not True
-                    or not isinstance(coverage.get("verification_modules"), dict)
-                    or not isinstance(coverage.get("byte_only_modules"), dict)
-                    or any(not isinstance(path, str) or not isinstance(module, str)
-                           for path, module in coverage["verification_modules"].items())
-                    or coverage.get("contexts") != sorted(set(coverage["verification_modules"].values()))):
-                raise ValueError("review snapshot must bind current change-focused module contexts")
-    if "requirements" in contract:
-        if _validate_requirements(contract["requirements"], state["formal_tasks"], source_refs(state)) != formal["requirements"]:
-            raise ValueError("requirements ledger differs from the frozen formalization contract")
-    if not isinstance(report, dict) or not isinstance(report.get("snapshot_id"), str) or not report["snapshot_id"].strip():
-        raise ValueError("review requires a controller-verified snapshot_id")
-    if type(report.get("passed")) is not bool:
-        raise ValueError("review snapshot requires a boolean passed result")
-    if require_passed and report["passed"] is not True:
-        raise ValueError("review snapshot did not pass the deterministic checks")
-    for field, pattern in (("main_sha", _FULL_SHA_RE), ("source_sha256", _ARTIFACT_SHA_RE),
-                           ("solution_sha256", _ARTIFACT_SHA_RE), ("contract_sha256", _ARTIFACT_SHA_RE)):
-        if not isinstance(report.get(field), str) or not pattern.fullmatch(report[field]):
-            raise ValueError(f"review snapshot requires a full {field}")
-    expected = {"main_sha": formal.get("main_sha"),
-                "policy_sha256": policy_hash(),
-                "solution_candidate": formal.get("solution_candidate"),
-                "solution_sha256": formal.get("solution_sha256"),
-                "formalization_revision": formal.get("revision"),
-                "contract_sha256": contract.get("sha256"),
-                "spec_sha256": digest(formal.get("spec")),
-                "repairs_sha256": repair_digest(state)}
-    if any(report.get(key) != value for key, value in expected.items()):
-        raise ValueError("review snapshot is stale for the current formalization")
-    if report.get("representation_reviews", {}) != representation_snapshot(state):
-        raise ValueError("review snapshot has stale representation evidence")
-    if (formal.get("spec") != contract.get("spec")
-            or contract.get("spec_sha256") != digest(formal.get("spec"))):
-        raise ValueError("source specification differs from its frozen contract")
-    for field in ("external_declarations", "prerequisite_declarations"):
-        expected_evidence = {name: {key: row.get(key) for key in ("fingerprint", "module", "signature", "axioms")}
-                             for name, row in contract.get(field, {}).items()}
-        if report.get(field, {}) != expected_evidence:
-            raise ValueError(f"{field} prerequisite evidence differs from the frozen contract")
-    if require_passed and (pending_replan(state) or open_source_issues(state)):
-        raise ValueError("review cannot approve pending replanning or unresolved source issues")
-    if require_passed and not migration and any(not interface_available(state, task) for task in state["formal_tasks"].values()):
-        raise ValueError("review cannot approve unreviewed or rejected representations")
-    solution_id = formal.get("solution_candidate")
-    source = formal_source(state)
-    if not source or source.get("candidate_id") != solution_id:
-        raise ValueError("review snapshot no longer targets the bound formalization source")
-    if source.get("sha256") != formal.get("solution_sha256"):
-        raise ValueError("review snapshot has stale bound source bytes")
-    if (contract.get("solution_candidate") != source["candidate_id"]
-            or contract.get("solution_sha256") != source["sha256"]):
-        raise ValueError("review contract does not match the bound supplied source")
-    tasks = state["formal_tasks"]
-    if report.get("task_statuses") != {key: task.get("status") for key, task in tasks.items()}:
-        raise ValueError("review snapshot has stale or missing formal task statuses")
-    accepted = {task_id: task.get("accepted_candidate") for task_id, task in tasks.items()}
-    if report.get("accepted_candidates") != accepted:
-        raise ValueError("review snapshot has stale accepted candidates")
-    expected_declarations = ({row["declaration"]: task_id for task_id, task in tasks.items()
-                              for row in task.get("outputs", [])} if contract.get("version") == 3 else
-                             {task["lean_decl"]: task_id for task_id, task in tasks.items()})
-    if report.get("declarations") != expected_declarations:
-        raise ValueError("review snapshot declarations do not match the formal tasks")
-    if not migration and set(contract.get("targets", {})) != set(expected_declarations):
-        raise ValueError("formalization contract does not match the formal tasks")
-    if require_passed and not all_formal_tasks_complete(state):
-        raise ValueError("review requires all formal tasks to be complete")
-    if migration:
-        # Provisional declaration merges are never final native evidence. The
-        # final review must independently cover every original obligation.
-        if require_passed:
-            validate_native_snapshot(state, report)
-        return
-    for task_id, candidate_id in accepted.items():
-        if candidate_id is None and not require_passed:
-            continue
-        candidate = state["formal_candidates"].get(candidate_id, {})
-        if (candidate.get("status") != "merged" or candidate.get("task_id") != task_id
-                or not candidate_is_current(state, candidate)):
-            raise ValueError("review snapshot requires current merged candidates for every task")
-        if contract.get("version") == 3:
-            expected = {row["declaration"]: contract["targets"][row["declaration"]]["fingerprint"]
-                        for row in tasks[task_id].get("outputs", [])}
-            receipt = candidate.get("verification", {})
-            if (not expected or receipt.get("status") != "passed"
-                    or candidate.get("stage", "complete") != "complete"
-                    or any(receipt.get("verified_targets", {}).get(key) != value for key, value in expected.items())):
-                raise ValueError("review requires exact task-local kernel verification receipts")
-        elif candidate.get("verification", {}).get("contract_sha256") != contract["sha256"]:
-            receipt = tasks[task_id].get("revalidation", {})
-            if (receipt.get("status") != "passed" or receipt.get("contract_sha256") != contract["sha256"]
-                    or task_id not in receipt.get("task_ids", [])):
-                raise ValueError("carried candidate requires fresh contract revalidation")
+    return _state_core._validate_snapshot(
+        _hooks, policy_hash, representation_snapshot, state, report,
+        require_passed=require_passed, project=True, bump=True,
+    )
 
 
 def record_review_snapshot(forum_dir: Path, report: dict) -> dict:
@@ -1502,17 +685,11 @@ def record_review_snapshot(forum_dir: Path, report: dict) -> dict:
     return _state_core.project_record_review_snapshot(_hooks, forum_dir, report)
 
 
-def reopen_after_machine_failure(forum_dir: Path, report: dict) -> dict:
-    """Atomically retain failed controller evidence and require all tasks to be repaired."""
-    return _state_core.reopen_after_machine_failure(_hooks, forum_dir, report)
+reopen_after_machine_failure = _MethodType(_state_core.reopen_after_machine_failure, _hooks)
 
 
-def _current_snapshot(state: dict, snapshot_id: str, *, require_passed: bool = True) -> dict:
-    return _state_core._current_snapshot(_hooks, state, snapshot_id, require_passed=require_passed)
-
-
-def begin_critic(forum_dir: Path, *, diagnostic: bool = False) -> dict:
-    return _state_core.begin_critic(_hooks, forum_dir, diagnostic=diagnostic)
+_current_snapshot = _MethodType(_state_core._current_snapshot, _hooks)
+begin_critic = _MethodType(_state_core.begin_critic, _hooks)
 
 
 def _migration_requirement_outputs(state: dict, requirement: dict) -> set[str] | None:
@@ -2035,6 +1212,4 @@ def _validate_semantic_review(state: dict, review: dict, *, approved: bool, auth
         raise ValueError("approval requires exact coverage of every adopted source repair")
 
 
-def complete_critic_review(forum_dir: Path, snapshot_id: str, verdict_id: str) -> dict:
-    """CAS approval after the controller rechecks source bytes under the merge lock."""
-    return _state_core.complete_critic_review(_hooks, forum_dir, snapshot_id, verdict_id)
+complete_critic_review = _MethodType(_state_core.complete_critic_review, _hooks)

@@ -703,7 +703,7 @@ def record_workflow_change(author: str, original: str, problem: str, evidence: s
 def request_project_checks(author: str, task_id: str, commands: list[list[str]], reason: str,
                            check_only: bool = False) -> dict:
     """Request controller-run final checks; optionally defer a check-only review assignment."""
-    from .. import bump_project_checks
+    from .. import bump_planner as bump_project_checks
     author, task_id = _author(author), _task_id(task_id)
     if PROFILE not in {"preparing", "repairing"}: raise ValueError("project checks require an assigned worker")
     if type(check_only) is not bool or not isinstance(reason, str) or not reason.strip() or len(reason) > 4000: raise ValueError("provide a reason and a boolean check_only")
@@ -733,7 +733,7 @@ def request_project_checks(author: str, task_id: str, commands: list[list[str]],
 
 def request_review_checks(author: str, snapshot_id: str, commands: list[list[str]], reason: str) -> dict:
     """Queue exact controller checks and a no-edit review obligation."""
-    from .. import bump_project_checks
+    from .. import bump_planner as bump_project_checks
     author = _author(author)
     if PROFILE != "critic" or not isinstance(reason, str) or not reason.strip() or len(reason) > 4000: raise ValueError("critic review and a reason are required")
     with tasks.transaction(FORUM_DIR) as state:

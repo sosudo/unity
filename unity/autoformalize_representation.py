@@ -1,20 +1,30 @@
-"""Review how each Autoformalize task represents the source in Lean. This review cannot approve a
-proof.
-"""
+"""Check Autoformalize representations, repair source problems and write the report."""
 
 from __future__ import annotations
 
 import asyncio
-import sys
-from copy import deepcopy
-from functools import lru_cache
+import fcntl
 import hashlib
 import json
-from pathlib import Path
+import os
+import sys
 import time
+from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
 
-from .autoformalize_review import RepresentationReview, SourceDiagnosis
+from . import artifacts, autoformalize_contract, autoformalize_state, worktree
+from .autoformalize_orchestrator import (
+    _preamble,
+    build_autoformalize_mcp,
+    load_prompt,
+    load_role_prompt,
+    stop_requested,
+)
+from .autoformalize_spawn import spawn
+from .autoformalize_spec import RepresentationReview, SemanticReview, SourceDiagnosis, require_source_matches
 from .core import representation as _representation_core
+from .core.representation import _merge_lock, repair_attempt_limit
 
 _hooks = sys.modules[__name__]
 
@@ -28,8 +38,8 @@ def _state():
 @lru_cache(maxsize=1)
 def _policy_hash() -> str:
     root = Path(__file__).parent
-    files = (root / "core/representation.py", root / "core/review.py",
-             Path(__file__), root / "autoformalize_review.py",
+    files = (root / "core/representation.py",
+             Path(__file__), root / "autoformalize_spec.py",
              root / "prompts/autoformalize/REPRESENTATION_REVIEW.md",
              root / "prompts/AUTOFORMALIZE_REPRESENTATION_REVIEW_TOOLS.md",
              root / "prompts/autoformalize/SOURCE_REPAIR.md")
@@ -108,12 +118,15 @@ def submit_source_diagnosis(forum_dir: Path, author: str, issue_id: str, review:
 async def representation_review_turn(agent, roster, paths, task_id: str,
                                      *, interrupt_event: asyncio.Event | None = None) -> dict:
     """One fresh review context using existing workers, worktrees and telemetry."""
-    from . import artifacts, worktree
-    from .autoformalize_orchestrator import _preamble, build_autoformalize_mcp, stop_requested
+    from . import artifacts as review_artifacts
+    from . import worktree as review_worktree
+    from .autoformalize_orchestrator import _preamble as review_preamble
+    from .autoformalize_orchestrator import build_autoformalize_mcp as review_build_autoformalize_mcp
+    from .autoformalize_orchestrator import stop_requested as review_stop_requested
     from .autoformalize_runtime import _agent_runtime_env, _formal_worktree
-    from .autoformalize_spawn import spawn
+    from .autoformalize_spawn import spawn as review_spawn
 
-    if stop_requested(paths.project_root):
+    if review_stop_requested(paths.project_root):
         return {"status": "stopped"}
     claim = claim_representation_review(paths.forum, task_id, agent.name)
     if claim["status"] != "claimed":
@@ -127,27 +140,27 @@ async def representation_review_turn(agent, roster, paths, task_id: str,
         if not current or current["input_sha256"] != record["input_sha256"]:
             return {"status": "stale"}
         tree = _formal_worktree(paths.project_root, agent.name)
-        worktree.link_runtime_state(tree, paths.project_root)
-        worktree.symlink_lake_cache(tree, paths.project_root)
+        review_worktree.link_runtime_state(tree, paths.project_root)
+        review_worktree.symlink_lake_cache(tree, paths.project_root)
         contract = state["formalization"]["contract"]
         material = {"input": record["input"], "main_sha": record["main_sha"],
                     "declarations": {name: contract["targets"][name] for name in record["input"]["targets"]},
                     "repairs": {key: state["source_repairs"][key] for key in record["input"]["repairs"]},
                     "source_diagnosis": record.get("source_diagnosis")}
-        artifact = artifacts.store_text(paths.project_root / ".unity" / "artifacts",
+        artifact = review_artifacts.store_text(paths.project_root / ".unity" / "artifacts",
             json.dumps(material, sort_keys=True), kind="autoformalize_representation_review",
             producer="Unity", source=record["input_sha256"])
         prompt_dir = Path(__file__).parent / "prompts"
-        system = (_preamble(agent, roster, icrl_enabled=False)
+        system = (review_preamble(agent, roster, icrl_enabled=False)
                   + "\n" + (prompt_dir / "autoformalize/REPRESENTATION_REVIEW.md").read_text()
                   + "\n" + (prompt_dir / "AUTOFORMALIZE_REPRESENTATION_REVIEW_TOOLS.md").read_text())
         env = _agent_runtime_env(paths, state, agent.name, task_id=task_id)
         env["UNITY_AUTOFORMALIZE_PROFILE"] = "representation_review"
-        result = await spawn(agent, system,
+        result = await review_spawn(agent, system,
             f"Review task {task_id}, input {record['input_sha256']}. Exact review artifact: {artifact['artifact_id']}. "
             "Read it with artifact_read. Your own worktree can contain unrelated private work; preserve it. "
             "Inspect the bound accepted revision, not your worktree's current files. Submit the structured review.",
-            tree, build_autoformalize_mcp(paths, "representation_review"),
+            tree, review_build_autoformalize_mcp(paths, "representation_review"),
             interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
             mcp_profile="autoformalize", log_context={"command": "autoformalize", "run_id": state.get("run_id"),
                 "phase": "formalizing", "role": "representation_review", "task_id": task_id,
@@ -165,3 +178,63 @@ async def representation_review_turn(agent, roster, paths, task_id: str,
             [row.name for row in roster.agents], error,
             interrupted=interrupted or bool(interrupt_event and interrupt_event.is_set()))
     return {"status": "attempted", "review": record, "error": error}
+
+
+def completion_report(state: dict, *, accepted: bool = True) -> dict:
+    """Describe exact recorded coverage; accepted reports require valid gate evidence."""
+    formal, snapshot, verdict, spec, coverage, repairs = _representation_core.report_data(
+        _hooks, autoformalize_state, state, accepted=accepted,
+    )
+    return deepcopy({
+        "schema_version": 1, "pipeline": "autoformalize", "run_id": state.get("run_id"),
+        "status": "accepted" if accepted else "incomplete", "phase": state.get("phase"),
+        "original_source": state.get("input_source"),
+        "scope_sha256": state.get("problem_sha256"),
+        "formalization_revision": formal.get("revision"), "main_sha": formal.get("main_sha"),
+        "contract_sha256": (formal.get("contract") or {}).get("sha256"),
+        "scope": spec.get("scope", {}), "source_anchors": spec.get("anchors", []),
+        "prerequisites": spec.get("prerequisites", []),
+        "source_issues": list(state.get("source_issues", {}).values()),
+        "source_repairs": repairs, "source_repairs_sha256": autoformalize_state.repair_digest(state),
+        "machine_review": snapshot, "critic_verdict": verdict,
+        "machine_review_scope": "accepted exact revision" if accepted else "historical recorded evidence only",
+        "coverage": coverage,
+        "qualification": (
+            "Machine checks validate the recorded Lean revision. Faithfulness and source-repair "
+            "justification are the recorded critic's semantic judgments, not mechanically proven "
+            "equivalence to natural language. The original documents are identified by the "
+            "immutable input snapshot; repairs are explicit proposals or argument amendments."
+        ),
+    })
+
+
+def persist_report(paths, *, accepted: bool = True) -> dict:
+    """Publish an idempotent immutable report without recompiling or changing acceptance.
+
+    Incomplete reports describe observed recorded state, not a currently verified
+    or accepted source revision. Accepted reports are rechecked against current
+    inputs under the same merge lock used by candidate integration.
+    """
+    return _representation_core.persist_report(
+        _hooks, autoformalize_contract, autoformalize_state, 'autoformalize', paths, accepted=accepted,
+    )
+
+
+async def source_repair_turn(
+    agent, roster, paths, issue_id: str, max_attempts: int | float,
+    *, interrupt_event: asyncio.Event | None = None,
+) -> dict:
+    """Atomically claim one issue and run exactly one outer repair attempt."""
+    from . import autoformalize_runtime
+
+    return await _representation_core.source_repair_turn(
+        _hooks, autoformalize_state, autoformalize_runtime, build_autoformalize_mcp, "autoformalize",
+        agent, roster, paths, issue_id, max_attempts, interrupt_event=interrupt_event,
+    )
+
+
+async def run_source_repairs(roster, paths, max_attempts, issue_ids=None) -> dict:
+    """Rotate the existing roster over requested open issues; never run model rounds."""
+    return await _representation_core.run_source_repairs(
+        _hooks, autoformalize_state, roster, paths, max_attempts, issue_ids,
+    )

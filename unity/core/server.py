@@ -252,7 +252,7 @@ def read_metrics(state_api, pipeline, forum_dir: Path, project_root: Path) -> di
             bucket["cost_usd"] += float(row.get("cost_usd") or 0)
             for token_key in ("input_tokens", "output_tokens", "total_tokens"):
                 bucket[token_key] += int(usage.get(token_key) or 0)
-    started = first_by_kind.get("supplied_source_bound", 0)
+    started = first_by_kind.get("solve_initialized" if pipeline == "solve" else "supplied_source_bound", 0)
     submitted = first_by_kind.get("formal_candidate_submitted", 0)
     accepted = first_by_kind.get("formal_candidate_merged", 0)
     completed = max((
@@ -572,11 +572,15 @@ def task_detail(hooks, state_api, review_api, file_api, task_id: str) -> str:
         "representation_review": review_api.current_representation_review(state, task_id),
         "manifest_repairs": [row for row in state_api.current_manifest_repairs(state)
                              if row.get("task_id") == task_id],
-        "critic_feedback": state_api.critic_feedback_for_task(state, task_id),
+        **({} if hooks.PIPELINE == "solve" else {
+            "critic_feedback": state_api.critic_feedback_for_task(state, task_id),
+        }),
         "file_reservations": {path: row for path, row in file_api.reservations(state).items()
                               if task_id in {row["owner_task"], *row["shared_with"]}},
         "source_refs": [
-            ref for ref in (state.get("input_source") or {}).get("source_refs", [])
+            ref for ref in (
+                state_api.formal_source(state) if hooks.PIPELINE == "solve" else state.get("input_source") or {}
+            ).get("source_refs", [])
             if ref["ref_id"] in source_ids
         ],
         **spec,
@@ -609,7 +613,7 @@ def brief(hooks, file_api, review_api, state_api, pipeline, author: str, task_id
     author = hooks._author(author)
     state = state_api.load_state(hooks.FORUM_DIR)
     formal = state["formalization"]
-    source = state.get("input_source") or {}
+    source = state_api.formal_source(state) if pipeline == "solve" else state.get("input_source") or {}
     focus, related = hooks._task_focus(state, author, task_id)
     review_phase = hooks.PROFILE == "critic" or state.get("phase") == "critic"
     if review_phase:
@@ -623,11 +627,22 @@ def brief(hooks, file_api, review_api, state_api, pipeline, author: str, task_id
         f"{pipeline.upper()} RUN {state.get('run_id') or 'uninitialized'}",
         f"Phase: {state.get('phase', 'chunking')}; state revision: {state.get('revision', 0)}",
         f"Problem SHA-256: {state.get('problem_sha256') or 'unavailable'}",
-        f"Supplied source snapshot: {source.get('candidate_id')}; SHA-256: {source.get('sha256')}",
+    ]
+    if pipeline == "solve":
+        lines.extend([
+            f"Accepted paper snapshot: {source.get('candidate_id')}; SHA-256: {source.get('sha256')}",
+            f"Solution gate: {state.get('solution', {}).get('status')} "
+            f"(revision {state.get('solution', {}).get('revision')}); original problem: .unity/UNITY.md",
+        ])
+    else:
+        lines.append(f"Supplied source snapshot: {source.get('candidate_id')}; SHA-256: {source.get('sha256')}")
+    lines.extend([
         f"Formalization gate: {formal.get('status')} (revision {formal.get('revision')})",
         f"Global source issues not resolved: {len(issues)}; "
         f"pending replan requests: {len(queued)}",
-    ]
+    ])
+    if pipeline == "bump":
+        hooks._append_migration_brief(formal, lines)
     focus_id = next(iter(focus)) if len(focus) == 1 else ""
     blockers = hooks.verification_blockers(state, focus_id)
     preflight = state_api.submission_blockers(state, focus_id) if focus_id else []
@@ -753,8 +768,13 @@ def brief(hooks, file_api, review_api, state_api, pipeline, author: str, task_id
                 repair = state.get("source_repairs", {}).get(repair_id, {})
                 lines.append(f"  proposal {repair_id} by {repair.get('author')}: "
                              f"{repair.get('explanation', '')[:180]}; artifact {repair.get('artifact_id')}")
-        lines.append("Reports require diagnosis: false alarm, encoding error, genuine source defect, or uncertain. "
-                     "A proposed repair alone does not queue a replan; original documents stay unchanged.")
+        if pipeline == "solve":
+            lines.append("Reports require diagnosis: false alarm, encoding error, genuine source defect, or uncertain. "
+                         "A proposed repair alone does not queue a replan or amend the accepted paper. "
+                         "Use propose_source_fix for independent solution review, or reopen_solving for missing mathematics.")
+        else:
+            lines.append("Reports require diagnosis: false alarm, encoding error, genuine source defect, or uncertain. "
+                         "A proposed repair alone does not queue a replan; original documents stay unchanged.")
     for item in queued[:3]:
         lines.append(f"Queued replan: {item.get('reason', '')[:200]}")
     verified_dependencies = hooks._verified_dependency_outputs(state, related - focus)
@@ -833,7 +853,7 @@ def brief(hooks, file_api, review_api, state_api, pipeline, author: str, task_id
         ref for item in selected_requirements for ref in item.get("source_components", [])
     }
     relevant_refs = [ref for ref in refs if not related or ref["ref_id"] in relevant_source_ids]
-    lines.extend(["", "SUPPLIED SOURCE REFERENCES"])
+    lines.extend(["", "ACCEPTED PAPER AND SOURCE REFERENCES" if pipeline == "solve" else "SUPPLIED SOURCE REFERENCES"])
     for ref in relevant_refs[:6]:
         lines.append(f"- {ref.get('ref_id')}: {str(ref.get('path', ''))[:140]} "
                      f"artifact {ref.get('artifact_id')} SHA-256 {ref.get('sha256')}")
@@ -1167,7 +1187,8 @@ def finalize_formalization(
         if task.get("status") != "pending":
             raise ValueError(f"formalization task is {task.get('status')}, not finalizable")
         if ((state['formalization'].get('contract') or {}).get('version') == 3
-                and not (outputs or task.get('outputs'))):
+                and not (outputs or task.get("outputs"))
+                and (pipeline != "bump" or task.get("migration", {}).get("kind") != "command")):
             raise ValueError("a first candidate requires its declaration/file outputs")
         strategy = state.get("strategies", {}).get(strategy_id)
         if (
@@ -1380,6 +1401,14 @@ def _saved_task_checkpoint(hooks, state_api, author: str, task_id: str, state: d
 
 def _checkpoint_task_worktree(hooks, state_api, pipeline, tree: Path, author: str, task_id: str, task_revision: int | None) -> dict:
     """Save all work in a stopped worktree before reassignment."""
+    return _save_checkpoint(hooks, state_api, pipeline, tree, author, task_id, task_revision, None)
+
+
+def _save_checkpoint(
+    hooks, state_api, pipeline, tree: Path, author: str, task_id: str, task_revision: int | None,
+    source: dict | None,
+) -> dict:
+    """Save the commit and private files. Keep the paper identity for Solve."""
     files = []
     ignored = hooks._git(tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z",
                    "--", ".", ":(exclude).unity", ":(exclude).lake").stdout
@@ -1397,17 +1426,22 @@ def _checkpoint_task_worktree(hooks, state_api, pipeline, tree: Path, author: st
             raise ValueError(f"Cannot checkpoint private special file {relative}; work preserved")
         files.append(entry)
     state = state_api.load_state(hooks.FORUM_DIR)
+    if pipeline == "solve":
+        source = hooks._worktree_source(state) if source is None else source
     archived = hooks.artifacts.store_text(
         hooks._artifacts_dir(), json.dumps({"files": files}), kind=f'{pipeline}_private_files',
         producer=author, metadata={"task_id": task_id, "task_revision": task_revision},
     ) if files else None
-    # Enumerate before staging: explicit ignored exclusion pathspecs make
-    # `git add` fail, and forcing them would accidentally track shared state.
-    names = hooks._git(tree, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-                 "--", ".", ":(exclude).unity", ":(exclude).lake").stdout.split("\0")
-    names = sorted({name for name in names if name})
-    for start in range(0, len(names), 256):
-        hooks._git(tree, "--literal-pathspecs", "add", "-A", "--", *names[start:start + 256])
+    if pipeline == "bump":
+        hooks._stage_checkpoint(tree)
+    else:
+        # Enumerate before staging: explicit ignored exclusion pathspecs make
+        # `git add` fail, and forcing them would accidentally track shared state.
+        names = hooks._git(tree, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
+                     "--", ".", ":(exclude).unity", ":(exclude).lake").stdout.split("\0")
+        names = sorted({name for name in names if name})
+        for start in range(0, len(names), 256):
+            hooks._git(tree, "--literal-pathspecs", "add", "-A", "--", *names[start:start + 256])
     staged = hooks._git(tree, "diff", "--cached", "--quiet", check=False)
     if staged.returncode not in {0, 1}:
         raise ValueError("Cannot inspect checkpoint index; work preserved")
@@ -1419,13 +1453,18 @@ def _checkpoint_task_worktree(hooks, state_api, pipeline, tree: Path, author: st
     run_id = state.get("run_id", "")
     checkpoint = {"author": author, "task_id": task_id, "task_revision": task_revision,
                   "run_id": run_id, "ref": reference, "commit_sha": head,
+                  **({"source_candidate": source.get("source_candidate"),
+                      "source_sha256": source.get("source_sha256")} if pipeline == "solve" else {}),
                   "ignored_artifact": archived["artifact_id"] if archived else None}
     manifest = hooks.artifacts.store_text(
         hooks._artifacts_dir(), json.dumps(checkpoint), kind=f'{pipeline}_task_checkpoint',
         producer=author, metadata={"task_id": task_id, "run_id": run_id},
     )
     checkpoint["manifest_artifact"] = manifest["artifact_id"]
-    path = hooks._checkpoint_manifest_path(author, task_id, run_id)
+    if pipeline == "solve":
+        path = hooks._checkpoint_manifest_path(author, task_id, run_id, source)
+    else:
+        path = hooks._checkpoint_manifest_path(author, task_id, run_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     # This small durable pointer recovers the checkpoint if the process exits
     # after reset but before its Forum transaction is committed.
@@ -1562,6 +1601,12 @@ def prepare_formal_worktree(
             return hooks._sync_blocked("missing_worktree", "The agent has no active worktree.")
         assignment_path = hooks._worktree_assignment_path(author, state)
         assignment = json.loads(assignment_path.read_text()) if assignment_path.is_file() else {}
+        if hooks.PIPELINE == "solve":
+            source = hooks._worktree_source(state)
+            if assignment and any(assignment.get(key) != value for key, value in source.items()):
+                return hooks._reset_for_new_paper(
+                    tree, author, assignment, state, identity, next_task, target_task,
+                )
         handoff = assignment.get("repair_handoff") or {}
         handoff_finished = bool(handoff and state.get("task_yields", {}).get(identity, {}).get(
             handoff["previous_task"], {}).get("repair_handoff_sha256") == state_api.digest(handoff))
@@ -1573,7 +1618,8 @@ def prepare_formal_worktree(
             checkpoint = hooks._saved_task_checkpoint(author, handoff["previous_task"], state)
             if (not repair_allowed or handoff.get("repair_id") != repair_id
                     or handoff.get("repair_input_sha256") != repair_input_sha256
-                    or handoff.get("source_identity_sha256") != state_api.digest(state.get("input_source") or {})
+                    or (hooks.PIPELINE != "solve"
+                        and handoff.get("source_identity_sha256") != state_api.digest(state.get("input_source") or {}))
                     or handoff.get("next_task") != next_task
                     or handoff.get("next_task_revision") != target_task.get("revision")
                     or handoff.get("previous_task_revision") != previous.get("revision")
@@ -1652,9 +1698,20 @@ def prepare_formal_worktree(
         if not main_sha:
             return hooks._sync_blocked("main_changed", "Main differs from the accepted formalization revision.")
         if previous.get("status") == "complete":
-            return hooks._reset_formal_assignment(
+            checkpoint = None
+            if hooks.PIPELINE == "bump" and previous.get("migration"):
+                # Another declaration's merge can clear this task's diagnostics
+                # while its stopped worker still has useful private edits.
+                checkpoint = hooks._checkpoint_task_worktree(
+                    tree, author, previous_task, previous_revision,
+                )
+                state.setdefault("worktree_checkpoints", {}).setdefault(identity, {})[previous_task] = checkpoint
+            result = hooks._reset_formal_assignment(
                 tree, author, next_task, target_task.get("revision"), state, main_sha,
             )
+            if checkpoint:
+                result["parked_checkpoint"] = checkpoint
+            return result
 
         private_status = hooks._git(tree, "status", "--porcelain", "--", ".",
                               ":(exclude).unity", ":(exclude).lake").stdout.strip()
@@ -1670,7 +1727,9 @@ def prepare_formal_worktree(
             handoff = {"previous_task": previous_task, "previous_task_revision": previous.get("revision"),
                        "next_task": next_task, "next_task_revision": target_task.get("revision"),
                        "repair_id": repair_id, "repair_input_sha256": repair_input_sha256,
-                       "source_identity_sha256": state_api.digest(state.get("input_source") or {}),
+                       **({} if hooks.PIPELINE == "solve" else {
+                           "source_identity_sha256": state_api.digest(state.get("input_source") or {}),
+                       }),
                        "checkpoint_manifest_artifact": checkpoint["manifest_artifact"]} if repair_reassignment else None
             result = hooks._reset_formal_assignment(
                 tree, author, next_task, target_task.get("revision"), state, main_sha,

@@ -31,7 +31,7 @@ from unittest.mock import patch
 from unity import optimize_metrics as metrics, optimize_tasks as tasks
 from unity import optimize_verification as verification, optimize_workflow as workflow
 from unity import optimize_agy_sandbox, optimize_spawn
-from unity.roster import Agent, Roster
+from unity.config import Agent, Roster
 
 
 _REPOSITORY = Path(__file__).resolve().parents[1]

@@ -2749,19 +2749,19 @@ def api_run_stop(payload: dict = Body(default={})):
         # worktrees get cleaned up. Force mode (second click) kills the process group.
         (ROOT_DIR / "stop-requested").write_text(str(time.time()))
         if st.get("command") == "formalize":
-            from ..formalize_jobs import terminate
+            from ..formalize_workspace import terminate
             terminate(_project_root())
         elif st.get("command") == "bump":
-            from ..bump_jobs import terminate
+            from ..bump_workspace import terminate
             unity = _bump_unity()
             (unity / "stop-requested").write_text(str(time.time()))
             terminate(unity.parent)
         return {"ok": True, "stopping": True}
     if st.get("command") == "formalize":
-        from ..formalize_jobs import terminate
+        from ..formalize_workspace import terminate
         terminate(_project_root())
     elif st.get("command") == "bump":
-        from ..bump_jobs import terminate
+        from ..bump_workspace import terminate
         terminate(_bump_unity().parent)
     pid = st["pid"]
     try:

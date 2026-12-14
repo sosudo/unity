@@ -8,10 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_jobs as jobs, optimize_metrics as metrics, optimize_tasks as tasks
+from unity import optimize_workspace as jobs, optimize_metrics as metrics, optimize_tasks as tasks
 from unity import optimize_verification as verification, optimize_workflow as workflow
 from unity.forum import optimize_server as forum
-from unity.roster import Agent, Roster
+from unity.config import Agent, Roster
 
 
 class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):

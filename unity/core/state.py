@@ -960,6 +960,118 @@ def _adopt_repairs(state, spec) -> None:
         issue.update(status="resolved", owner=None, adopted_repairs=sorted(adopted.intersection(issue["repair_ids"])))
 
 
+def prepare_informal_plan(
+    hooks, pipeline: str, state: dict, dag: dict, *, main_sha: str, contract: dict,
+    attempt_id: str | None = None, compiler_metadata: dict | None = None,
+) -> dict:
+    """Prepare a copy of the plan. Keep the source requirements and all valid results."""
+    state = deepcopy(state)
+    if state["phase"] != "chunking":
+        raise ValueError("informal plans can only be initialized during chunking")
+    source = hooks.formal_source(state)
+    if not hooks._FULL_SHA_RE.fullmatch(main_sha):
+        raise ValueError("formalization requires a full main commit")
+    requirements = hooks.normalize_requirements(dag["requirements"], dag["chunks"], hooks.source_refs(state))
+    spec = hooks.normalize_spec(
+        dag["spec"], source=source, requirements=requirements, tasks=dag["chunks"], allow_unresolved=True,
+    )
+    nodes = hooks.normalize_informal_nodes(dag["chunks"], requirements, spec, source)
+    if (contract.get("version") != 3 or contract.get("sha256") != hooks._contract_digest(contract)
+            or contract.get("solution_candidate") != source.get("candidate_id")
+            or contract.get("solution_sha256") != source.get("sha256")
+            or contract.get("spec_sha256") != hooks.digest(spec)
+            or contract.get("requirements") != requirements
+            or not isinstance(contract.get("environment"), dict)):
+        raise ValueError("informal plan requires a current controller-built source contract")
+    previous = state["formalization"]
+    if pipeline in ("formalize", "bump") and state.get("project_baseline") is not None:
+        _baseline_matches = hooks._baseline_matches_import()
+        if not _baseline_matches(state, contract):
+            raise ValueError("informal plan must preserve the original project baseline")
+        previous_baseline = (previous.get("contract") or {}).get("project_baseline")
+        if previous_baseline and contract.get("project_baseline") != previous_baseline:
+            raise ValueError("replanning cannot change existing-project target scope")
+    obligations = hooks._source_obligations(requirements, spec)
+    if previous.get("source_obligations") and previous["source_obligations"] != obligations:
+        raise ValueError("replanning cannot rewrite original source obligations")
+    old = state["formal_tasks"]
+    if old.keys() - nodes.keys():
+        raise ValueError("removing chunks requires explicit refine_chunks replacement history")
+    hooks._adopt_repairs(state, spec)
+    tasks, affected = {}, set()
+    for key, node in nodes.items():
+        prior = old.get(key)
+        tasks[key] = {**deepcopy(prior or {}), **node,
+            "description": node["informal_statement"],
+            "revision": (prior or {}).get("revision", 1),
+            "interpretation_sha256": hooks.informal_interpretation_hash(node)}
+        if prior and hooks.informal_interpretation_hash(prior) != hooks.informal_interpretation_hash(node):
+            tasks[key].setdefault("interpretation_history", []).append({
+                "timestamp": time.time(), "interpretation": {field: deepcopy(prior.get(field)) for field in node}})
+            affected.add(key)
+        if not prior:
+            tasks[key].update(status="pending", accepted_candidate=None, outputs=[], lean_decl="", lean_file="",
+                representation={"status": "missing", "candidate_id": None},
+                verification={"status": "pending", "candidate_id": None},
+                faithfulness={"status": "unreviewed", "verdict_id": None})
+    # Keep the adopted targets when only the plan metadata changes.
+    if (previous.get("contract") or {}).get("version") == 3:
+        if contract.get("environment") != previous["contract"].get("environment"):
+            raise ValueError("replanning cannot silently replace the protected Lean environment")
+        contract = deepcopy(contract)
+        # Existing protected fingerprints must retain their serialization policy.
+        contract["fingerprint_version"] = previous["contract"].get("fingerprint_version", 1)
+        if "representation_review_policy" in previous["contract"]:
+            contract["representation_review_policy"] = previous["contract"]["representation_review_policy"]
+        else:
+            contract.pop("representation_review_policy", None)
+        for field in ("targets", "bindings", "external_declarations", "prerequisite_declarations"):
+            if field in previous["contract"] or field != "prerequisite_declarations":
+                contract[field] = deepcopy(previous["contract"].get(field, {}))
+        if pipeline in ("formalize", "bump"):
+            adopted_output_records = hooks._adopted_output_records_import()
+            contract["adopted_outputs"] = adopted_output_records(previous["contract"])
+        for field, kind in (("external_declarations", "library"), ("prerequisite_declarations", "declaration")):
+            if field in contract:
+                names = {row["resolution"]["declaration"] for row in spec["prerequisites"]
+                         if row["resolution"]["kind"] == kind}
+                contract[field] = {name: record for name, record in contract[field].items() if name in names}
+    contract = deepcopy(contract)
+    contract["obligation_ids"] = sorted(tasks)
+    contract["sha256"] = hooks._contract_digest(contract)
+    state["formal_tasks"] = tasks
+    revision = previous.get("revision", 0) + 1
+    state["formalization"] = {"revision": revision, "status": "active",
+        "solution_candidate": source["candidate_id"], "solution_sha256": source["sha256"],
+        "main_sha": main_sha, "requirements": requirements, "spec": spec, "contract": contract,
+        "source_obligations": obligations, "review_snapshot": None, "pending_verdict_id": None}
+    if pipeline == "bump":
+        hooks._bind_plan_tasks(state, contract, old, compiler_metadata)
+    if affected:
+        if pipeline == "solve":
+            affected = hooks._invalidate_formal_tasks(state, affected, reason="informal interpretation changed")
+        else:
+            affected = hooks._invalidate_informal_tasks(state, affected, reason="informal interpretation changed")
+    carried = [key for key, task in tasks.items() if task["status"] == "complete"]
+    state["phase"] = "formalizing"
+    queue_representation_review = hooks._queue_representation_review_import()
+    for key in tasks:
+        queue_representation_review(state, key)
+    replan = state.get("replan") or {}
+    if replan:
+        replan.update(status="complete", affected_tasks=sorted(affected), carried_tasks=carried)
+        request = state["replan_requests"][replan["request_id"]]
+        request.update(status="complete", no_op=request.get("input_sha256") == hooks._replan_input(state))
+    hooks._event(
+        state, "formalization_initialized", formalization_revision=revision, tasks=list(tasks),
+        solution_candidate=source["candidate_id"], affected_tasks=sorted(affected), carried_tasks=carried,
+    )
+    if attempt_id is not None:
+        hooks._record_chunking_outcome(state, attempt_id, succeeded=True, chunk_count=len(tasks))
+        state["formalization"]["chunking_attempt_id"] = attempt_id
+    return state
+
+
 def initialize_informal_plan(hooks, forum_dir: Path, dag: dict, *, main_sha: str, contract: dict,
                              attempt_id: str | None = None,
                              expected_revision: int | None = None,
@@ -981,6 +1093,14 @@ def initialize_informal_plan(hooks, forum_dir: Path, dag: dict, *, main_sha: str
 
 def refine_chunks(hooks, forum_dir: Path, author: str, expected_revision: int, changes: dict) -> dict:
     """Apply informal graph edits atomically."""
+    return _refine_chunks(hooks, forum_dir, author, expected_revision, changes)
+
+
+def _refine_chunks(
+    hooks, forum_dir: Path, author: str, expected_revision: int, changes: dict, *,
+    solve: bool = False, bump: bool = False,
+) -> dict:
+    """Check and apply all changes to the informal graph in one transaction."""
     author = _text(author, "author", 100)
     if not isinstance(changes, dict) or set(changes) - {"upserts", "replacements", "reopen_representations", "prerequisite_resolutions"}:
         raise ValueError("refinement requires upserts, replacements or reopen_representations")
@@ -995,7 +1115,11 @@ def refine_chunks(hooks, forum_dir: Path, author: str, expected_revision: int, c
             return {"status": "conflict", "revision": state["revision"]}
         if state["phase"] != "formalizing" or (state["formalization"].get("contract") or {}).get("version") != 3:
             raise ValueError("refinement requires an active informal formalization plan")
+        if bump:
+            hooks._require_merge_identities(state)
         formal, tasks = state["formalization"], state["formal_tasks"]
+        if bump:
+            previous_tasks = deepcopy(tasks)
         if any(row.get("status") == "merging" for row in state["formal_candidates"].values()):
             raise ValueError("cannot refine while an exact candidate is integrating")
         node_fields = {"id", "task_id", "title", "predicted_kind", "informal_statement", "informal_proof",
@@ -1078,6 +1202,8 @@ def refine_chunks(hooks, forum_dir: Path, author: str, expected_revision: int, c
             row["requirement_ids"] = sorted(req["id"] for req in requirements if row["id"] in req["tasks"])
         requirements = hooks.normalize_requirements(requirements, rows, hooks.source_refs(state))
         spec = hooks.normalize_spec(spec, source=hooks.formal_source(state), requirements=requirements, tasks=rows, allow_unresolved=True)
+        if solve:
+            hooks._check_refinement_repairs(spec)
         nodes = hooks.normalize_informal_nodes(rows, requirements, spec, hooks.formal_source(state))
         if (not removed and not reopen_ids and requirements == formal["requirements"]
                 and spec == formal["spec"] and nodes.keys() == tasks.keys()
@@ -1094,7 +1220,10 @@ def refine_chunks(hooks, forum_dir: Path, author: str, expected_revision: int, c
         correspondence_affected.update(proof_edges_changed)
         affected = removed | reopen_ids | {key for key in nodes.keys() & tasks.keys()
                               if representation_meaning(nodes[key]) != representation_meaning(tasks[key])}
-        affected = hooks._invalidate_informal_tasks(state, affected, reason="informal graph refined") if affected else set()
+        if solve:
+            affected = hooks._invalidate_formal_tasks(state, affected, reason="informal graph refined") if affected else set()
+        else:
+            affected = hooks._invalidate_informal_tasks(state, affected, reason="informal graph refined") if affected else set()
         for key in removed:
             retired = tasks.pop(key)
             retired.update(status="superseded", replaced_by=replacement_map[key])
@@ -1114,6 +1243,8 @@ def refine_chunks(hooks, forum_dir: Path, author: str, expected_revision: int, c
         formal.update(requirements=requirements, spec=spec)
         formal["contract"].update(requirements=deepcopy(requirements), spec=deepcopy(spec),
                                   spec_sha256=hooks.digest(spec), obligation_ids=sorted(tasks))
+        if bump:
+            hooks._refine_migration_tasks(state, formal, changes, previous_tasks)
         for evidence_field, kind in (("external_declarations", "library"),
                                      ("prerequisite_declarations", "declaration")):
             names = {row["resolution"]["declaration"] for row in spec["prerequisites"]
@@ -1963,7 +2094,8 @@ def submit_formal_candidate(
             raise ValueError("formal task is unknown or already complete")
         bindings = normalized_outputs if normalized_outputs is not None else deepcopy(task.get("outputs", []))
         contract = state["formalization"].get("contract") or {}
-        if contract.get("version") == 3 and not bindings:
+        if (contract.get("version") == 3 and not bindings
+                and (pipeline != "bump" or hooks._requires_outputs(task))):
             raise ValueError("a first candidate requires its declaration/file outputs")
         strategy = state["strategies"].get(strategy_id)
         if (
@@ -2146,6 +2278,155 @@ def begin_formal_merge(hooks, forum_dir: Path, candidate_id: str) -> dict:
     return {"candidate": candidate}
 
 
+def finish_formal_merge(
+    hooks, forum_dir: Path,
+    candidate_id: str,
+    *,
+    project: bool = False,
+    bump: bool = False,
+    formal_obstacles_only: bool = False,
+    success: bool,
+    main_sha: str = "",
+    error: str = "",
+    build: dict | None = None,
+    verification: dict | None = None,
+    proposed_contract: dict | None = None,
+    failure_kind: str = "",
+    failure_main_sha: str = "",
+    blockers: list[dict] | None = None,
+    failure_context: dict | None = None,
+) -> dict:
+    """Record the merge result and check the evidence for a successful merge."""
+    with hooks.transaction(forum_dir) as state:
+        if bump:
+            hooks._require_merge_identities(state)
+        candidate = state["formal_candidates"].get(candidate_id)
+        if (state["phase"] != "formalizing" or not candidate
+                or not hooks.candidate_is_current(state, candidate)):
+            return {"candidate": candidate, "stale": True}
+        if not candidate or candidate.get("status") != "merging":
+            raise ValueError("formal candidate is not being merged")
+        task = state["formal_tasks"][candidate["task_id"]]
+        candidate["build"] = build or {}
+        candidate["verification"] = verification or {}
+        candidate["updated_at"] = time.time()
+        if success:
+            if not hooks._FULL_SHA_RE.fullmatch(main_sha.casefold()):
+                raise ValueError("successful merge requires a full main commit")
+            current_contract = state["formalization"].get("contract") or {}
+            proposed = proposed_contract or (verification or {}).get("proposed_contract")
+            contract = proposed or current_contract
+            if (not verification or verification.get("status") != "passed"
+                    or verification.get("contract_sha256") != contract.get("sha256") or not contract):
+                raise ValueError("successful merge requires verification against the current formal contract")
+            policy_hash = hooks._policy_hash_import()
+            if verification.get("policy_sha256") != policy_hash():
+                raise ValueError("successful merge requires verification under the current policy")
+            incremental = current_contract.get("version") == 3
+            provisional = bump and hooks._provisional_merge(current_contract, verification, candidate)
+            if incremental:
+                if project:
+                    adopted_output_records = hooks._adopted_output_records_import()
+                    if adopted_output_records(contract) != adopted_output_records(
+                            current_contract, task_id=task["task_id"], outputs=candidate["outputs"]):
+                        raise ValueError("candidate contract changed controller-adopted output provenance")
+                if (contract.get("sha256") != hooks._contract_digest(contract)
+                        or contract.get("solution_candidate") != current_contract["solution_candidate"]
+                        or contract.get("solution_sha256") != current_contract["solution_sha256"]
+                        or contract.get("spec_sha256") != current_contract["spec_sha256"]
+                        or contract.get("requirements") != current_contract["requirements"]
+                        or contract.get("environment") != current_contract["environment"]
+                        or (project and contract.get("project_baseline") != current_contract.get("project_baseline"))
+                        or contract.get("fingerprint_version", 1) != current_contract.get("fingerprint_version", 1)
+                        or contract.get("representation_review_policy") != current_contract.get("representation_review_policy")
+                        or contract.get("obligation_ids") != current_contract.get("obligation_ids")):
+                    raise ValueError("candidate contract extension changed the bound source plan or environment")
+                for name, target in current_contract.get("targets", {}).items():
+                    # Proof-only dependency receipts may refresh after a proof is
+                    # filled. The protected semantic fingerprint must not change.
+                    if contract.get("targets", {}).get(name, {}).get("fingerprint") != target.get("fingerprint"):
+                        raise ValueError("candidate contract extension changed an adopted target")
+                for key, bindings in current_contract.get("bindings", {}).items():
+                    if contract.get("bindings", {}).get(key) != bindings:
+                        raise ValueError("candidate contract extension changed an adopted binding")
+                bindings = hooks.normalize_outputs(contract.get("bindings", {}).get(task["task_id"], []))
+                if ((not bindings and (not bump or task.get("migration", {}).get("kind") != "command"))
+                        or bindings != candidate["outputs"]):
+                    raise ValueError("candidate outputs differ from the verified task binding")
+                if candidate.get("stage", "complete") == "complete" and not provisional:
+                    expected = {row["declaration"]: contract["targets"][row["declaration"]]["fingerprint"] for row in bindings}
+                    if any(verification.get("verified_targets", {}).get(key) != value for key, value in expected.items()):
+                        raise ValueError("complete candidate requires exact task-local kernel receipts")
+                state["formalization"]["contract"] = deepcopy(contract)
+            candidate["status"] = "merged"
+            candidate["main_sha"] = main_sha.casefold()
+            representation_only = candidate.get("stage", "complete") == "representation"
+            task["status"] = "pending" if representation_only else "complete"
+            task["accepted_candidate"] = None if representation_only else candidate_id
+            task["outputs"] = deepcopy(candidate.get("outputs", task.get("outputs", [])))
+            if task["outputs"]:
+                task["lean_decl"] = task["outputs"][0]["declaration"]
+                task["lean_file"] = task["outputs"][0]["file"]
+            task["representation"] = {"status": "adopted", "candidate_id": candidate_id}
+            task["verification"] = {"status": "provisional" if provisional else "pending" if representation_only else "verified",
+                                    "candidate_id": None if representation_only else candidate_id,
+                                    "verified_targets": deepcopy(verification.get("verified_targets", {}))}
+            if provisional:
+                task["verification"].update(mode="diagnostic_repair", native_pending=True)
+                task["migration_native_status"] = "pending"
+                task["migration"].pop("critic_reopen", None)
+            task["faithfulness"] = {"status": "unreviewed", "verdict_id": None}
+            state["formalization"]["main_sha"] = main_sha.casefold()
+            queue_representation_review = hooks._queue_representation_review_import()
+            queue_representation_review(state, task["task_id"])
+            hooks._invalidate_review(state)
+            for obstacle in state["obstacles"].values():
+                if (task["status"] == "complete"
+                        and (not formal_obstacles_only or obstacle.get("phase") == "formalizing")
+                        and obstacle.get("status") == "open" and obstacle.get("target") == task["task_id"]):
+                    obstacle["status"] = "resolved"
+                    obstacle["resolved_by"] = candidate_id
+            for strategy in state["strategies"].values():
+                if strategy.get("phase") == "formalizing" and strategy.get("target") == task["task_id"] and strategy.get("status") in hooks._ACTIVE_STRATEGIES:
+                    if task["status"] != "complete":
+                        strategy["status"] = strategy.pop("paused_from", "registered")
+                    else:
+                        strategy["status"] = "succeeded" if strategy["strategy_id"] == candidate["strategy_id"] else "cancelled"
+                        strategy.pop("paused_from", None)
+            hooks._event(state, "formal_candidate_merged", candidate_id=candidate_id,
+                   task_id=task["task_id"], main_sha=main_sha.casefold(), stage=candidate.get("stage", "complete"))
+        else:
+            if failure_kind == "merge_conflict" or failure_main_sha:
+                if not hooks._FULL_SHA_RE.fullmatch(failure_main_sha.casefold()):
+                    raise ValueError("merge failure context requires a full main commit")
+            candidate["status"] = "failed"
+            candidate["error"] = hooks._text(error, "error", 4000, required=False)
+            candidate["blockers"] = deepcopy(blockers if blockers is not None else (verification or {}).get("blockers", []))
+            if candidate["blockers"]:
+                candidate["failure_context"] = hooks.failure_state_context(state)
+            if (failure_context and failure_context.get("cacheable") is True
+                    and candidate["blockers"] and all(row.get("deterministic") is True for row in candidate["blockers"])):
+                failure_key = hooks.candidate_failure_key(candidate, failure_context)
+                if failure_key:
+                    candidate["failure_context"] = {
+                        **{key: failure_context[key] for key in hooks._FAILURE_OBSERVATION_FIELDS},
+                        "cacheable": True, "input_sha256": failure_key,
+                    }
+            if failure_kind:
+                candidate["failure_kind"] = hooks._text(failure_kind, "failure_kind", 100)
+            if failure_main_sha:
+                candidate["failure_main_sha"] = failure_main_sha.casefold()
+            task["status"] = "pending"
+            hooks._record_manifest_repair(state, task["task_id"], candidate["blockers"],
+                                    origin="candidate_check", evidence={"candidate_id": candidate_id})
+            for strategy in state["strategies"].values():
+                if strategy.get("phase") == "formalizing" and strategy.get("target") == task["task_id"] and strategy.get("status") == "paused":
+                    strategy["status"] = strategy.pop("paused_from", "registered")
+            hooks._event(state, "formal_candidate_failed", candidate_id=candidate_id,
+                   task_id=task["task_id"], error=error[:1000])
+    return {"candidate": candidate, "task": task}
+
+
 def defer_formal_merge(hooks, forum_dir: Path, candidate_id: str, reason: str = "") -> dict:
     """Set a merging candidate back to submitted with a reason."""
     with hooks.transaction(forum_dir) as state:
@@ -2222,10 +2503,43 @@ def _report_digest(report: dict | list) -> str:
 
 def _validate_snapshot_binding(hooks, policy_hash, representation_snapshot, state: dict, report: dict, *, require_passed: bool) -> None:
     """Check that a review report matches the current formalization exactly."""
+    return _validate_snapshot(
+        hooks, policy_hash, representation_snapshot, state, report, require_passed=require_passed,
+    )
+
+
+def _validate_snapshot(
+    hooks, policy_hash, representation_snapshot, state: dict, report: dict, *,
+    require_passed: bool, project: bool = False, bump: bool = False,
+) -> None:
+    """Check the review against the current source, contract and accepted declarations."""
     formal = state["formalization"]
     contract = formal.get("contract")
+    if bump:
+        is_migration, validate_native_snapshot = hooks._migration_snapshot_import()
+        migration = is_migration(contract or {})
+    else:
+        migration = False
     if not isinstance(contract, dict) or not formal.get("requirements"):
         raise ValueError("formalization is missing its immutable contract or requirements; re-chunk it")
+    if project and (require_passed or state.get("project_baseline") is not None):
+        _baseline_matches = hooks._baseline_matches_import()
+        if (not _baseline_matches(state, contract)
+                or report.get("project_baseline_sha256") != contract["project_baseline"]["sha256"]):
+            raise ValueError("review snapshot must bind the original existing-project baseline")
+        if contract["project_baseline"].get("policy") == "changes-v1":
+            coverage = report.get("project_verification")
+            if (not isinstance(coverage, dict) or coverage.get("mode") != "changes"
+                    or coverage.get("policy") != "changes-v1"
+                    or coverage.get("inspection_policy") != 2
+                    or coverage.get("baseline_sha256") != contract["project_baseline"]["sha256"]
+                    or coverage.get("normal_default_build") is not True
+                    or not isinstance(coverage.get("verification_modules"), dict)
+                    or not isinstance(coverage.get("byte_only_modules"), dict)
+                    or any(not isinstance(path, str) or not isinstance(module, str)
+                           for path, module in coverage["verification_modules"].items())
+                    or coverage.get("contexts") != sorted(set(coverage["verification_modules"].values()))):
+                raise ValueError("review snapshot must bind current change-focused module contexts")
     if "requirements" in contract:
         if hooks._validate_requirements(contract["requirements"], state["formal_tasks"], hooks.source_refs(state)) != formal["requirements"]:
             raise ValueError("requirements ledger differs from the frozen formalization contract")
@@ -2261,7 +2575,7 @@ def _validate_snapshot_binding(hooks, policy_hash, representation_snapshot, stat
             raise ValueError(f"{field} prerequisite evidence differs from the frozen contract")
     if require_passed and (pending_replan(state) or open_source_issues(state)):
         raise ValueError("review cannot approve pending replanning or unresolved source issues")
-    if require_passed and any(not hooks.interface_available(state, task) for task in state["formal_tasks"].values()):
+    if require_passed and not migration and any(not hooks.interface_available(state, task) for task in state["formal_tasks"].values()):
         raise ValueError("review cannot approve unreviewed or rejected representations")
     solution_id = formal.get("solution_candidate")
     source = hooks.formal_source(state)
@@ -2283,10 +2597,15 @@ def _validate_snapshot_binding(hooks, policy_hash, representation_snapshot, stat
                              {task["lean_decl"]: task_id for task_id, task in tasks.items()})
     if report.get("declarations") != expected_declarations:
         raise ValueError("review snapshot declarations do not match the formal tasks")
-    if set(contract.get("targets", {})) != set(expected_declarations):
+    if not migration and set(contract.get("targets", {})) != set(expected_declarations):
         raise ValueError("formalization contract does not match the formal tasks")
     if require_passed and not hooks.all_formal_tasks_complete(state):
         raise ValueError("review requires all formal tasks to be complete")
+    if migration:
+        # A provisional repair still needs an independent check of all original declarations.
+        if require_passed:
+            validate_native_snapshot(state, report)
+        return
     for task_id, candidate_id in accepted.items():
         if candidate_id is None and not require_passed:
             continue
@@ -2311,6 +2630,16 @@ def _validate_snapshot_binding(hooks, policy_hash, representation_snapshot, stat
 
 def source_record_review_snapshot(hooks, forum_dir: Path, report: dict) -> dict:
     """Record a controller review snapshot."""
+    return _record_review_snapshot(hooks, forum_dir, report, project=False)
+
+
+def project_record_review_snapshot(hooks, forum_dir: Path, report: dict) -> dict:
+    """Record a controller review snapshot for an existing project."""
+    return _record_review_snapshot(hooks, forum_dir, report, project=True)
+
+
+def _record_review_snapshot(hooks, forum_dir: Path, report: dict, *, project: bool) -> dict:
+    """Check the contract and save the review in the same transaction."""
     report = deepcopy(report)
     proposed = report.pop("proposed_contract", None)
     base_contract_sha256 = report.pop("base_contract_sha256", None)
@@ -2327,10 +2656,17 @@ def source_record_review_snapshot(hooks, forum_dir: Path, report: dict) -> dict:
                     or proposed.get("sha256") != hooks._contract_digest(proposed)
                     or report.get("contract_sha256") != proposed.get("sha256")):
                 raise ValueError("final contract evidence has a stale or invalid controller binding")
-            for field in ("solution_candidate", "solution_sha256", "environment", "requirements",
-                          "spec", "spec_sha256", "bindings", "obligation_ids"):
+            fields = ("solution_candidate", "solution_sha256", "environment", "requirements",
+                      "spec", "spec_sha256", "bindings", "obligation_ids")
+            if project:
+                fields += ("project_baseline",)
+            for field in fields:
                 if proposed.get(field) != current.get(field):
                     raise ValueError("final evidence cannot change source, environment or adopted bindings")
+            if project:
+                adopted_output_records = hooks._adopted_output_records_import()
+                if adopted_output_records(proposed) != adopted_output_records(current):
+                    raise ValueError("final evidence cannot change controller-adopted output provenance")
             if (set(proposed.get("targets", {})) != set(current.get("targets", {}))
                     or any(proposed["targets"][name].get("fingerprint") != row.get("fingerprint")
                            for name, row in current.get("targets", {}).items())):
@@ -2922,51 +3258,4 @@ def initialize_source(hooks, pipeline, forum_dir: Path, problem_sha256: str, mai
             raise ValueError(f'supplied source changed since this {pipeline} run began; start a fresh run')
         elif project_baseline is not None and state.get("project_baseline") != project_baseline:
             raise ValueError("continuation cannot replace the original project baseline")
-    return hooks.load_state(forum_dir)
-
-
-def project_record_review_snapshot(hooks, forum_dir: Path, report: dict) -> dict:
-    """Record a controller review snapshot for an existing project."""
-    report = deepcopy(report)
-    proposed = report.pop("proposed_contract", None)
-    base_contract_sha256 = report.pop("base_contract_sha256", None)
-    with hooks.transaction(forum_dir) as state:
-        if state["phase"] not in {"formalizing", "critic"}:
-            raise ValueError("review snapshots can only be recorded for an active formalization")
-        current = state["formalization"].get("contract") or {}
-        recorded_extension = (proposed is not None and current == proposed
-                              and state["review_snapshots"].get(report.get("snapshot_id")) == report)
-        if proposed is not None and not recorded_extension:
-            if (report.get("passed") is not True or current.get("version") != 3
-                    or not isinstance(proposed, dict) or proposed.get("version") != 3
-                    or base_contract_sha256 != current.get("sha256")
-                    or proposed.get("sha256") != hooks._contract_digest(proposed)
-                    or report.get("contract_sha256") != proposed.get("sha256")):
-                raise ValueError("final contract evidence has a stale or invalid controller binding")
-            for field in ("solution_candidate", "solution_sha256", "environment", "requirements",
-                          "spec", "spec_sha256", "bindings", "obligation_ids", "project_baseline"):
-                if proposed.get(field) != current.get(field):
-                    raise ValueError("final evidence cannot change source, environment or adopted bindings")
-            adopted_output_records = hooks._adopted_output_records_import()
-            if adopted_output_records(proposed) != adopted_output_records(current):
-                raise ValueError("final evidence cannot change controller-adopted output provenance")
-            if (set(proposed.get("targets", {})) != set(current.get("targets", {}))
-                    or any(proposed["targets"][name].get("fingerprint") != row.get("fingerprint")
-                           for name, row in current.get("targets", {}).items())):
-                raise ValueError("final evidence cannot change protected target meanings")
-            # Only the controller can call this function. Remaining snapshot
-            # checks bind its exact source/main and receipts inside this same CAS.
-            state["formalization"]["contract"] = deepcopy(proposed)
-        hooks._validate_snapshot_binding(state, report, require_passed=report.get("passed") is True)
-        existing = state["review_snapshots"].get(report["snapshot_id"])
-        if existing is not None and existing != report:
-            raise ValueError("snapshot_id already identifies a different immutable report")
-        previous = state["formalization"].get("review_snapshot")
-        if previous != report:
-            _invalidate_review(state)
-            if state["formalization"].get("status") == "approval_pending":
-                state["formalization"]["status"] = "review"
-        state["review_snapshots"][report["snapshot_id"]] = report
-        state["formalization"]["review_snapshot"] = report
-        _event(state, "review_snapshot_recorded", snapshot_id=report["snapshot_id"], passed=report["passed"])
     return hooks.load_state(forum_dir)

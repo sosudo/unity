@@ -1,13 +1,89 @@
-"""Record and check reviews of the Lean representation of each task."""
+"""Check representation reviews and source repairs. Save the final report."""
 
-from __future__ import annotations
-
+import asyncio
+import fcntl
+import hashlib
+import json
+import os
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
-def representation_review_input(hooks, state: dict, task_id: str) -> dict | None:
+class Review(BaseModel):
+    """Reject extra fields and values of the wrong type."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class RequirementReview(Review):
+    """Record the evidence for one requirement."""
+
+    requirement_id: str = Field(min_length=1)
+    status: Literal["pass", "fail", "not_checked"]
+    declarations: list[str]
+    checked_anchor_ids: list[str]
+    checked_prerequisite_ids: list[str] = Field(default_factory=list)
+    rationale: str = Field(min_length=1)
+    argument_rationale: str = Field(min_length=1)
+
+
+class RequirementWithRepairs(RequirementReview):
+    """Keep the repair steps optional for saved reviews."""
+
+    # submit_critic_verdict checks the steps on new submissions.
+    repair_steps: list[str] = Field(default_factory=list, description=(
+        "For a new failed requirement review, provide 1-8 concrete repair steps, each nonblank "
+        "and at most 1000 characters. Pass/not_checked reviews must leave this empty."
+    ))
+
+
+class RepairReview(Review):
+    """Record the result of a source repair check."""
+
+    repair_id: str = Field(min_length=1)
+    status: Literal["pass", "fail", "not_checked"]
+    rationale: str = Field(min_length=1)
+
+
+class SemanticReview(Review):
+    """Identify the snapshot and the scope of the review."""
+
+    snapshot_id: str = Field(min_length=1)
+    scope_rationale: str = Field(min_length=1)
+
+
+class RepresentationRepairRequest(Review):
+    """Identify the task and the reason for a repair."""
+
+    task_id: str = Field(min_length=1)
+    kind: Literal["output_manifest", "representation"]
+    reason: str = Field(min_length=1, max_length=4000)
+
+
+class RepresentationReview(Review):
+    """Record the result of a check of the representation."""
+
+    input_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    verdict: Literal["aligned", "encoding_error", "source_issue", "uncertain"]
+    checked_anchor_ids: list[str]
+    rationale: str = Field(min_length=1, max_length=4000)
+    evidence: str = Field(min_length=1, max_length=16000)
+
+
+class SourceDiagnosis(Review):
+    """Record the result of a check of the source."""
+
+    input_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    verdict: Literal["false_alarm", "encoding_error", "source_defect", "uncertain"]
+    evidence: str = Field(min_length=1, max_length=16000)
+
+
+def representation_review_input(hooks, state: 'dict', task_id: 'str') -> 'dict | None':
     """Build the review input for a task representation and its SHA-256."""
     formal = state.get("formalization", {})
     contract = formal.get("contract") or {}
@@ -39,7 +115,7 @@ def representation_review_input(hooks, state: dict, task_id: str) -> dict | None
     return {**deepcopy(payload), "input_sha256": hooks._state().digest(payload)}
 
 
-def current_representation_review(hooks, state: dict, task_id: str) -> dict | None:
+def current_representation_review(hooks, state: 'dict', task_id: 'str') -> 'dict | None':
     """Return a copy of the review record for the current task input."""
     payload = hooks.representation_review_input(state, task_id)
     if payload is None:
@@ -48,7 +124,7 @@ def current_representation_review(hooks, state: dict, task_id: str) -> dict | No
     return deepcopy(record) if record else None
 
 
-def snapshot(hooks, state: dict) -> dict:
+def snapshot(hooks, state: 'dict') -> 'dict':
     """Return the review input hash and status for each task."""
     if (state.get("formalization", {}).get("contract") or {}).get("representation_review_policy") != 1:
         return {}
@@ -61,7 +137,7 @@ def snapshot(hooks, state: dict) -> dict:
     return result
 
 
-def queue_representation_review(hooks, state: dict, task_id: str) -> dict | None:
+def queue_representation_review(hooks, state: 'dict', task_id: 'str') -> 'dict | None':
     """Create a pending review for the current task input when none exists."""
     payload = hooks.representation_review_input(state, task_id)
     if payload is None:
@@ -99,14 +175,14 @@ def queue_representation_review(hooks, state: dict, task_id: str) -> dict | None
     return deepcopy(records[key])
 
 
-def attempted_reviewers(hooks, record: dict) -> set[str]:
+def attempted_reviewers(hooks, record: 'dict') -> 'set[str]':
     """Return the authors who tried the review under its current feedback."""
     return {hooks._state().author_key(item["author"]) for item in record.get("attempts", [])
             if item["status"] != "interrupted"
             and item.get("feedback_sha256") == record.get("feedback_sha256")}
 
 
-def claim_representation_review(hooks, forum_dir: Path, task_id: str, author: str) -> dict:
+def claim_representation_review(hooks, forum_dir: 'Path', task_id: 'str', author: 'str') -> 'dict':
     """Claim a pending representation review for an author."""
     module = hooks._state()
     with module.transaction(forum_dir) as state:
@@ -124,8 +200,8 @@ def claim_representation_review(hooks, forum_dir: Path, task_id: str, author: st
         return {"status": "claimed", "review": deepcopy(row)}
 
 
-def _source_issue(hooks, state: dict, author: str, task_id: str, anchors: list[str], description: str,
-                  input_sha256: str) -> str:
+def _source_issue(hooks, state: 'dict', author: 'str', task_id: 'str', anchors: 'list[str]', description: 'str',
+                  input_sha256: 'str') -> 'str':
     """Return the ID of a matching source issue or create a new open issue for the task."""
     module = hooks._state()
     source = module.formal_source(state)
@@ -146,7 +222,7 @@ def _source_issue(hooks, state: dict, author: str, task_id: str, anchors: list[s
     return key
 
 
-def submit_representation_review(hooks, forum_dir: Path, author: str, task_id: str, review: dict) -> dict:
+def submit_representation_review(hooks, forum_dir: 'Path', author: 'str', task_id: 'str', review: 'dict') -> 'dict':
     """Record the reviewer verdict for a claimed representation review."""
     module = hooks._state()
     evidence = hooks.RepresentationReview.model_validate(review).model_dump()
@@ -186,8 +262,8 @@ def submit_representation_review(hooks, forum_dir: Path, author: str, task_id: s
         return deepcopy(record)
 
 
-def finish_representation_attempt(hooks, forum_dir: Path, input_sha256: str, author: str,
-                                  reviewers: list[str], error: str = "", *, interrupted: bool = False) -> dict:
+def finish_representation_attempt(hooks, forum_dir: 'Path', input_sha256: 'str', author: 'str',
+                                  reviewers: 'list[str]', error: 'str' = "", *, interrupted: 'bool' = False) -> 'dict':
     """Close the active review attempt as failed or interrupted."""
     module = hooks._state()
     with module.transaction(forum_dir) as state:
@@ -204,7 +280,7 @@ def finish_representation_attempt(hooks, forum_dir: Path, input_sha256: str, aut
         return deepcopy(row or {})
 
 
-def recover_representation_reviews(hooks, forum_dir: Path) -> None:
+def recover_representation_reviews(hooks, forum_dir: 'Path') -> 'None':
     """Reset interrupted reviews to pending after a controller restart."""
     module = hooks._state()
     with module.transaction(forum_dir) as state:
@@ -222,7 +298,7 @@ def recover_representation_reviews(hooks, forum_dir: Path) -> None:
             hooks.queue_representation_review(state, task_id)
 
 
-def source_diagnosis_input(hooks, state: dict, issue_id: str) -> dict:
+def source_diagnosis_input(hooks, state: 'dict', issue_id: 'str') -> 'dict':
     """Build the diagnosis input for a source issue and its SHA-256."""
     issue = state.get("source_issues", {}).get(issue_id)
     if not issue:
@@ -242,7 +318,7 @@ def source_diagnosis_input(hooks, state: dict, issue_id: str) -> dict:
     return {**payload, "input_sha256": hooks._state().digest(payload)}
 
 
-def submit_source_diagnosis(hooks, forum_dir: Path, author: str, issue_id: str, review: dict) -> dict:
+def submit_source_diagnosis(hooks, forum_dir: 'Path', author: 'str', issue_id: 'str', review: 'dict') -> 'dict':
     """Record a source diagnosis from the current repair owner."""
     module = hooks._state()
     evidence = hooks.SourceDiagnosis.model_validate(review).model_dump()
@@ -277,3 +353,264 @@ def submit_source_diagnosis(hooks, forum_dir: Path, author: str, issue_id: str, 
         module._invalidate_review(state)
         module._event(state, "source_issue_diagnosed", issue_id=issue_id, author=author, verdict=evidence["verdict"])
         return deepcopy(issue)
+
+
+@contextmanager
+def _merge_lock(paths):
+    """Hold the project merge lock until the operation is complete."""
+    path = paths.project_root / ".unity" / "forum" / "merge.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def persist_report(hooks, contract_api, state_api, pipeline, paths, *, accepted: 'bool' = True) -> 'dict':
+    """Save the report once. For an accepted report, check the current inputs while the merge lock
+    is set.
+    """
+    with hooks._merge_lock(paths), state_api.transaction(paths.forum) as state:
+        report = hooks.completion_report(state, accepted=accepted)
+        snapshot = state["formalization"].get("review_snapshot") or {}
+
+        def require_current():
+            if accepted:
+                hooks.require_source_matches(paths, state)
+                if not contract_api.snapshot_is_current(paths, state, snapshot):
+                    raise ValueError("cannot publish an accepted report for a stale source revision")
+
+        require_current()
+        payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
+        sha256 = hashlib.sha256(payload.encode()).hexdigest()
+        previous = state.get("final_report") or {}
+        if previous.get("sha256") == sha256:
+            try:
+                existing = hooks.artifacts.artifact_bytes(paths.artifacts, previous["artifact_id"])
+            except (OSError, ValueError, KeyError):
+                pass
+            else:
+                if hashlib.sha256(existing).hexdigest() == sha256:
+                    return dict(previous)
+        record = hooks.artifacts.store_text(
+            paths.artifacts, payload, kind=f'{pipeline}_completion_report', producer="Unity",
+            source=str(state.get("run_id") or ""),
+            metadata={"status": report["status"], "snapshot_id": snapshot.get("snapshot_id")},
+        )
+        stored = hooks.artifacts.artifact_bytes(paths.artifacts, record["artifact_id"])
+        if hashlib.sha256(stored).hexdigest() != sha256:
+            raise ValueError("completion report artifact does not contain its exact recorded bytes")
+        require_current()  # Do not publish if inputs changed while the artifact was written.
+        reference = {"artifact_id": record["artifact_id"], "sha256": record["sha256"],
+                     "status": report["status"], "run_id": state.get("run_id"),
+                     "snapshot_id": snapshot.get("snapshot_id"),
+                     "verdict_id": (report.get("critic_verdict") or {}).get("verdict_id"),
+                     "main_sha": report["main_sha"]}
+        state["final_report"] = reference
+        return dict(reference)
+
+
+def report_data(hooks, state_api, state, *, accepted, contract_api=None, pipeline_title=None):
+    """Check acceptance evidence and collect the results for each requirement."""
+    formal = state.get("formalization", {})
+    snapshot = formal.get("review_snapshot") or {}
+    verdict = None
+    if accepted:
+        if state.get("phase") != "complete" or formal.get("status") != "accepted":
+            raise ValueError("formalization has not been accepted")
+        if contract_api is not None and not contract_api._baseline_matches(state, formal.get("contract") or {}):
+            raise ValueError(f'accepted {pipeline_title} report requires the original project baseline')
+        state_api._validate_snapshot_binding(state, snapshot, require_passed=True)
+        verdict = next((item for item in state.get("critic_verdicts", [])
+                        if item.get("verdict_id") == formal.get("accepted_verdict_id")), None)
+        if (not verdict or verdict.get("verdict") != "approved"
+                or verdict.get("snapshot_id") != snapshot.get("snapshot_id")
+                or verdict.get("snapshot_sha256") != state_api._report_digest(snapshot)
+                or verdict.get("requirements_sha256")
+                != state_api._report_digest(formal.get("requirements", []))):
+            raise ValueError("accepted critic evidence does not match the recorded snapshot")
+        review = hooks.SemanticReview.model_validate(verdict["review"]).model_dump()
+        if review["snapshot_id"] != snapshot["snapshot_id"] or verdict.get("reopen_tasks"):
+            raise ValueError("accepted semantic evidence refers to another snapshot or reopens work")
+        state_api._validate_semantic_review(
+            state, review, approved=True, author=verdict["author"],
+        )
+    elif snapshot:
+        # Historical evidence may explain an incomplete run, but never grants acceptance.
+        verdict = next((item for item in reversed(state.get("critic_verdicts", []))
+                        if item.get("snapshot_id") == snapshot.get("snapshot_id")), None)
+
+    spec = formal.get("spec") or (formal.get("contract") or {}).get("spec") or {}
+    anchors = {item["id"]: item for item in spec.get("anchors", [])}
+    arguments = {item["requirement_id"]: item for item in spec.get("arguments", [])}
+    reviews = {item["requirement_id"]: item
+               for item in (verdict or {}).get("review", {}).get("requirements", [])}
+    tasks = state.get("formal_tasks", {})
+    candidates = state.get("formal_candidates", {})
+    coverage = []
+    for requirement in formal.get("requirements", []):
+        implementation = []
+        for task_id in requirement.get("tasks", []):
+            task = tasks.get(task_id, {})
+            candidate = candidates.get(task.get("accepted_candidate"), {})
+            implementation.append({
+                "task_id": task_id, "status": task.get("status", "missing"),
+                "lean_file": task.get("lean_file"), "lean_decl": task.get("lean_decl"),
+                "outputs": task.get("outputs", []),
+                "representation": task.get("representation"),
+                "implementation_verification": task.get("verification"),
+                "faithfulness": task.get("faithfulness"),
+                "candidate_id": task.get("accepted_candidate"),
+                "candidate_commit_sha": candidate.get("commit_sha"),
+                "candidate_diff_sha256": candidate.get("diff_sha256"),
+                "verification": candidate.get("verification"), "build": candidate.get("build"),
+            })
+        coverage.append({
+            **requirement,
+            "source_citations": [anchors[key] for key in requirement.get("anchor_ids", [])
+                                 if key in anchors],
+            "source_argument": arguments.get(requirement["id"]),
+            "implementation": implementation,
+            "critic_evidence": reviews.get(requirement["id"]),
+        })
+    adopted = {key for item in spec.get("arguments", []) for key in item.get("repair_ids", [])}
+    repairs = [{**item, "adopted_in_argument": key in adopted}
+               for key, item in state.get("source_repairs", {}).items()]
+    return formal, snapshot, verdict, spec, coverage, repairs
+
+
+def completion_report(hooks, contract_api, state_api, pipeline, pipeline_title, state: 'dict', *, accepted: 'bool' = True) -> 'dict':
+    """Report the recorded results. Check the acceptance evidence for a final report."""
+    formal, snapshot, verdict, spec, coverage, repairs = report_data(
+        hooks, state_api, state, accepted=accepted, contract_api=contract_api, pipeline_title=pipeline_title,
+    )
+    return deepcopy({
+        "schema_version": 1, "pipeline": pipeline, "run_id": state.get("run_id"),
+        "status": "accepted" if accepted else "incomplete", "phase": state.get("phase"),
+        "original_source": state.get("input_source"),
+        "scope_sha256": state.get("problem_sha256"),
+        "project_baseline_sha256": (state.get("project_baseline") or {}).get("sha256"),
+        "project_scope": (formal.get("contract") or {}).get("project_baseline", {}).get("scope"),
+        "project_verification": hooks._project_verification(state, snapshot, accepted=accepted),
+        "formalization_revision": formal.get("revision"), "main_sha": formal.get("main_sha"),
+        "contract_sha256": (formal.get("contract") or {}).get("sha256"),
+        "scope": spec.get("scope", {}), "source_anchors": spec.get("anchors", []),
+        "prerequisites": spec.get("prerequisites", []),
+        "source_issues": list(state.get("source_issues", {}).values()),
+        "source_repairs": repairs, "source_repairs_sha256": state_api.repair_digest(state),
+        "machine_review": snapshot, "critic_verdict": verdict,
+        "machine_review_scope": "accepted exact revision" if accepted else "historical recorded evidence only",
+        "coverage": coverage,
+        "qualification": (
+            "Machine checks validate the recorded Lean revision. Faithfulness and source-repair "
+            "justification are the recorded critic's semantic judgments, not mechanically proven "
+            "equivalence to natural language. The original documents are identified by the "
+            "immutable input snapshot; repairs are explicit proposals or argument amendments."
+        ),
+    })
+
+
+def repair_attempt_limit() -> 'int | float':
+    """Read the limit for repair attempts. If MAX_ATTEMPTS is empty, use no limit."""
+    value = os.getenv("MAX_ATTEMPTS", "").strip()
+    return int(value) if value else float("inf")
+
+
+async def run_source_repairs(hooks, state_api, roster, paths, max_attempts, issue_ids=None) -> 'dict':
+    """Assign open source problems to the agents in turn. Keep the current round count."""
+    allowed = set(issue_ids) if issue_ids is not None else None
+    agents = [roster.primary] + [a for a in roster.agents if a.name != roster.primary.name]
+    processed = set()
+    while not hooks.stop_requested(paths.project_root):
+        state = state_api.load_state(paths.forum)
+        issue = next((issue for issue in state_api.ready_source_issues(state)
+                      if issue["issue_id"] not in processed
+                      and (allowed is None or issue["issue_id"] in allowed)), None)
+        if issue is None:
+            break
+        issue_id = issue["issue_id"]
+        processed.add(issue_id)
+        exhausted = set()
+        for agent in agents:
+            while not hooks.stop_requested(paths.project_root):
+                result = await hooks.source_repair_turn(agent, roster, paths, issue_id, max_attempts)
+                status = result["status"]
+                if status == "exhausted":
+                    exhausted.add(agent.name)
+                    break
+                if status != "attempted" or result["issue"].get("status") != "open":
+                    break
+            state = state_api.load_state(paths.forum)
+            if not any(item["issue_id"] == issue_id for item in state_api.ready_source_issues(state)):
+                break
+        if len(exhausted) == len(agents):
+            state_api.mark_source_issue_unresolved(
+                paths.forum, issue_id, "Every configured agent exhausted its source-repair attempts",
+            )
+        if hooks.stop_requested(paths.project_root):
+            break
+    return state_api.load_state(paths.forum)
+
+
+async def source_repair_turn(
+    hooks, state_api, runtime, build_mcp, pipeline, agent, roster, paths, issue_id: 'str', max_attempts: 'int | float',
+    *, interrupt_event: 'asyncio.Event | None' = None, cleanup_error=(),
+) -> 'dict':
+    """Claim one source problem and make one repair attempt."""
+    _agent_runtime_env = runtime._agent_runtime_env
+    _formal_worktree = runtime._formal_worktree
+    forum_brief = runtime.forum_brief
+
+    if hooks.stop_requested(paths.project_root):
+        return {"status": "stopped"}
+    claim = state_api.claim_source_issue(paths.forum, issue_id, agent.name, max_attempts)
+    if claim["status"] != "claimed":
+        return claim
+    error = ""
+    try:
+        state = state_api.load_state(paths.forum)
+        diagnosis = hooks.source_diagnosis_input(state, issue_id)
+        tree = _formal_worktree(paths.project_root, agent.name)
+        hooks.worktree.link_runtime_state(tree, paths.project_root)
+        hooks.worktree.symlink_lake_cache(tree, paths.project_root)
+        env = _agent_runtime_env(paths, state, agent.name)
+        env[f"UNITY_{pipeline.upper()}_PROFILE"] = "source_repair"
+        system = (
+            hooks._preamble(agent, roster, icrl_enabled=False)
+            + "\n" + hooks.load_role_prompt("SOURCE_REPAIR")
+            + "\n" + hooks.load_prompt(f"{pipeline.upper()}_SOURCE_REPAIR_TOOLS")
+            + "\n" + forum_brief(paths, "source_repair", agent.name)
+        )
+        result = await hooks.spawn(
+            agent, system,
+            "Diagnose this exact reported issue before assuming the source is defective:\n"
+            + json.dumps(claim["issue"], sort_keys=True)
+            + "\nExact diagnosis input: " + json.dumps(diagnosis, sort_keys=True)
+            + "\nSubmit source diagnosis first: false alarm, encoding error, actual source defect, or uncertain. "
+              "Only a confirmed source defect calls for an evidence-backed source-repair proposal. "
+              "Never edit supplied source files or Lean project files during this repair turn. "
+              "Your worktree may contain an unfinished formalization; preserve it unchanged.",
+            tree, build_mcp(paths, "source_repair"),
+            interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
+            mcp_profile=pipeline,
+            log_context={"command": pipeline, "run_id": state.get("run_id"),
+                         "phase": state["phase"], "role": "source_repair", "issue_id": issue_id,
+                         "attempt_id": claim["attempt_id"]},
+        )
+        if isinstance(result, BaseException):
+            error = f"{type(result).__name__}: {result}"
+    except asyncio.CancelledError:
+        error = "source repair interrupted"
+        raise
+    except cleanup_error as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        issue = state_api.finish_source_repair_attempt(
+            paths.forum, issue_id, agent.name, claim["attempt_id"], error=error,
+        )
+    return {"status": "attempted", "issue": issue, "error": error}

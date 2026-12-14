@@ -619,3 +619,315 @@ class FormalWorkers:
                 or self.state_api.author_key(name) == self.state_api.author_key(candidate["author"])
             )
         ]
+
+    def retire_completed_task(self, task_id: str) -> None:
+        """Stop workers for the completed task. Keep their worktrees for reassignment."""
+        for name, running in list(self.tasks.items()):
+            current = self.state_api.load_state(self.paths.forum)
+            self.refresh_worker_targets(current)
+            if self.worker_targets.get(name) != task_id:
+                continue
+            if self.server.unresolved_formal_tasks(current, name):
+                continue
+            if self.roles.get(name) == "formalizing":
+                self.request_stop(name, f"formal task {task_id} completed")
+
+    def _stop_obsolete_workers(self, state: dict) -> None:
+        """Stop workers if the task, review input or phase has changed."""
+        for name in list(self.tasks):
+            if self.roles.get(name) == "representation_review":
+                target, input_sha256 = self.review_inputs[name]
+                latest = self.reviews.representation_review_input(state, target)
+                if not latest or latest["input_sha256"] != input_sha256:
+                    self.request_stop(name, f"representation review input for {target} changed")
+                continue
+            if self.roles.get(name) != "formalizing":
+                continue
+            target, revision = self.worker_revisions.get(name, ("", 0))
+            latest = state.get("formal_tasks", {}).get(target)
+            if target and (latest is None or latest.get("revision", 0) != revision):
+                self.request_stop(name, f"informal task {target} was refined; refresh its current interpretation")
+        replan = self.state_api.pending_replan(state)
+        if replan or state.get("phase") != "formalizing":
+            if self.integration_cancel is not None:
+                self.integration_cancel.set()
+            for name in list(self.tasks):
+                self.request_stop(name, "formalization replanning" if replan else "formalization phase changed")
+
+        # Check the stop results without a wait for other workers.
+        for name, stopper in list(self.stopping.items()):
+            if stopper.done():
+                stopper.result()
+                self.stopping.pop(name)
+                self.forget_blocked_launches(name)
+                if name in self.tasks and not self.tasks[name].done():
+                    raise ValueError(f"Worker {name} did not stop; source and pending candidates were preserved")
+
+    def finish_worker(self, name: str, result, ended_normally: bool) -> None:
+        """Record the worker result and release its assignment for the next check."""
+        self.tasks.pop(name, None)
+        # A worker can change files in its worktree before it stops.
+        # Check the launch conditions again after this change.
+        self.forget_blocked_launches(name)
+        self.interrupts.pop(name, None)
+        role = self.roles.pop(name, "")
+        self.review_inputs.pop(name, None)
+        attempt = self.worker_attempts.pop(name, None)
+        interrupted = name in self.interrupted_workers
+        self.interrupted_workers.discard(name)
+        repair = self.manifest_attempts.pop(name, None)
+        if repair:
+            self.state_api.finish_manifest_repair_attempt(
+                self.paths.forum, repair["repair_id"], name,
+                "interrupted" if interrupted else "yielded" if ended_normally else "failed",
+            )
+        if role == "formalizing" and ended_normally and not interrupted and attempt:
+            current = self.state_api.load_state(self.paths.forum)
+            submitted = any(
+                key not in attempt["candidate_ids"]
+                and candidate.get("task_id") == attempt["task_id"]
+                and self.state_api.author_key(candidate.get("author")) == self.state_api.author_key(name)
+                for key, candidate in current.get("formal_candidates", {}).items()
+            )
+            if not submitted and not self.server.has_pending_formal_candidate(current, name):
+                self.state_api.record_worker_yield(
+                    self.paths.forum, name, attempt["task_id"],
+                    "Worker ended without submitting a candidate or requesting further work.",
+                    snapshot=attempt,
+                )
+        if role == "source_repair":
+            issue_id = self.repair_issues.pop(name, "")
+            if isinstance(result, dict) and result.get("status") == "exhausted":
+                self.repair_exhausted.setdefault(issue_id, set()).add(name)
+                if self.repair_exhausted[issue_id] == set(self.agents):
+                    self.state_api.mark_source_issue_unresolved(
+                        self.paths.forum, issue_id,
+                        "Every configured agent exhausted its source-repair attempts",
+                    )
+
+    def _stop_candidate_workers(self) -> None:
+        """Stop workers for all current submissions while one candidate uses the main branch."""
+        state = self.state_api.load_state(self.paths.forum)
+        self.refresh_worker_targets(state)
+        for candidate in state.get("formal_candidates", {}).values():
+            if (candidate.get("status") in {"submitted", "merging"}
+                    and self.state_api.candidate_is_current(state, candidate)):
+                for name in self.candidate_workers(candidate):
+                    self.request_stop(
+                        name, f"formal candidate {candidate['candidate_id']} submitted for {candidate['task_id']}",
+                    )
+
+    def _finish_integration(self, retire_siblings) -> None:
+        """Read the result of the last integration. Stop work on completed tasks."""
+        if self.integration is not None and self.integration.done():
+            result = self.integration.result()
+            finished = self.integration_candidate
+            self.integration = None
+            self.integration_candidate = {}
+            self.integration_cancel = None
+            if result.get("ok"):
+                self.retire_completed_task(finished["task_id"])
+                if retire_siblings is not None:
+                    retire_siblings(finished)
+            elif not result.get("deferred"):
+                if self.pipeline == "solve":
+                    latest = self.state_api.load_state(self.paths.forum)
+                    if latest.get("phase") == "formalizing":
+                        self.hooks.require_source_matches(self.paths, latest)
+                else:
+                    self.hooks.require_source_matches(self.paths, self.state_api.load_state(self.paths.forum))
+                self.hooks._console.print(
+                    f"[red]candidate {finished['candidate_id']} failed: {result.get('error', '')}[/red]"
+                )
+
+    def _begin_replan(self, state: dict, replan: dict) -> dict:
+        """Save the affected worktrees before the controller changes the plan."""
+        assignments = {
+            name: {"task_id": task_id,
+                   "task_revision": state.get("formal_tasks", {}).get(task_id, {}).get("revision"),
+                   "worktree": str(self.worktrees[name])}
+            for name, task_id in self.worker_targets.items() if task_id
+        }
+        roots = replan.get("task_ids")
+        affected = self.hooks._affected_tasks(state, roots)
+        assignments = self.hooks.checkpoint_replan_worktrees(self.paths, assignments, affected)
+        with self.hooks._merge_lock(self.paths.project_root):
+            return self.state_api.begin_replan(
+                self.paths.forum, replan["request_id"], assignments=assignments,
+            )
+
+    def _start_integration(self, state: dict) -> None:
+        """Start the oldest available submission after its workers stop."""
+        candidates = sorted(
+            (item for item in state.get("formal_candidates", {}).values()
+             if item.get("status") == "submitted"
+             and self.state_api.candidate_is_current(state, item)),
+            key=lambda item: item.get("created_at", 0),
+        )
+        for candidate in candidates:
+            if self.candidate_workers(candidate):
+                continue
+            # Wait until the worker and its jobs have stopped.
+            if any(self.active_target(name) == candidate["task_id"]
+                   or self.state_api.author_key(name) == self.state_api.author_key(candidate["author"])
+                   for name in self.stopping):
+                continue
+            started = self.state_api.begin_formal_merge(self.paths.forum, candidate["candidate_id"])
+            if started.get("idempotent") or started.get("conflict"):
+                continue
+            self.integration_candidate = started["candidate"]
+            self.integration_cancel = Event()
+            self.hooks._console.print(
+                f"[cyan]mechanically reviewing {candidate['candidate_id']} for {candidate['task_id']}[/cyan]"
+            )
+            self.integration = asyncio.create_task(asyncio.to_thread(
+                self.hooks._integrate_and_record, self.paths, self.integration_candidate,
+                state["formal_tasks"][candidate["task_id"]], self.integration_cancel,
+            ), name=f"{self.pipeline}:integration:{candidate['candidate_id']}")
+            self.activity["integrations"] += 1
+            break
+
+    def _resume_workers(self) -> None:
+        """Ask workers to check private changes before they start new work."""
+        # Do not wait for the merge lock during these checks.
+        for name in self.agents:
+            if name in self.tasks or name in self.stopping:
+                continue
+            current = self.state_api.load_state(self.paths.forum)
+            task_id = self.worker_targets.get(name, "")
+            if (not self.state_api.task_available_to(current, name, task_id)
+                    or self.server.has_pending_formal_candidate(current, name)):
+                continue
+            dirty, source_digest = self.worktree_changes(name)
+            strategy = self.participating_strategy(current, name, task_id)
+            nudge_key = (name, task_id, source_digest)
+            if dirty and strategy and nudge_key not in self.submission_nudges:
+                self.submission_nudges.add(nudge_key)
+                self.launch(
+                    name, task_id,
+                    "Submission check only: inspect the existing worktree diff before new research. "
+                    "Finalize a completed target, or publish a precise blocker and continue the "
+                    "claimed strategy. Do not register a replacement or repeat unchanged searches.",
+                )
+        self.launch_idle()
+
+    async def _shutdown(self, jobs, cleanup_error_type) -> None:
+        """Stop the workers. Wait for rollback before you release any worktree."""
+        for name in list(self.tasks):
+            self.request_stop(name, "formalization runtime ending")
+        # The thread can still change the main branch if you cancel only the asyncio task.
+        # Send a stop signal to the subprocess and wait for the rollback.
+        interrupted_during_drain = False
+        if self.integration is not None:
+            if self.integration_cancel is not None:
+                self.integration_cancel.set()
+            while not self.integration.done():
+                try:
+                    await asyncio.shield(self.integration)
+                except asyncio.CancelledError:
+                    interrupted_during_drain = True
+                except Exception:
+                    break  # Report the error below and continue with worker cleanup.
+            try:
+                self.integration.result()
+            except Exception as exc:
+                self.hooks._console.print(f"[red]integration ended with an error; worktrees preserved: {exc!r}[/red]")
+        if cleanup_error_type is None:
+            cleanup_error = None
+            if self.stopping:
+                await asyncio.gather(*self.stopping.values(), return_exceptions=True)
+        else:
+            cleanup_results = []
+            if self.stopping:
+                cleanup_results = await asyncio.gather(*self.stopping.values(), return_exceptions=True)
+            cleanup_results.extend(running.exception() for running in self.tasks.values()
+                                   if running.done() and not running.cancelled())
+            cleanup_error = next((error for error in cleanup_results
+                                  if isinstance(error, cleanup_error_type)), None)
+        for name, repair in self.manifest_attempts.items():
+            self.state_api.finish_manifest_repair_attempt(self.paths.forum, repair["repair_id"], name, "interrupted")
+        await asyncio.to_thread(jobs.terminate, self.paths.project_root)
+        final_state = self.state_api.load_state(self.paths.forum)
+        for agent in self.roster.agents:
+            running = self.tasks.get(agent.name)
+            if running is not None and not running.done():
+                self.hooks._console.print(f"[red]worker {agent.name} has not stopped; preserving its worktree[/red]")
+                continue
+            if (cleanup_error is not None
+                    or not self.state_api.all_formal_tasks_complete(final_state)
+                    or final_state.get("phase") == "chunking"
+                    or self.state_api.pending_replan(final_state)
+                    or self.state_api.open_source_issues(final_state)):
+                continue
+            self.state_api.release_author_claims(
+                self.paths.forum, agent.name, "formalization runtime ended",
+            )
+            tree = self.worktrees.get(agent.name)
+            if tree is not None:
+                self.hooks.worktree.cleanup_worktree(agent.name, tree, self.paths.project_root)
+        if cleanup_error is not None:
+            raise cleanup_error
+        if interrupted_during_drain:
+            raise asyncio.CancelledError
+
+    async def run_round(self, collect_finished, jobs, *, retire_siblings=None, cleanup_error_type=None) -> dict:
+        """Check Forum events until the round ends or the controller requests a stop."""
+        try:
+            self.launch_idle()
+            while not self.hooks.stop_requested(self.paths.project_root):
+                await asyncio.sleep(0.1)
+                state = self.state_api.load_state(self.paths.forum)
+                self.refresh_worker_targets(state)
+                if self.pipeline != "solve":
+                    self.hooks.require_source_matches(self.paths, state)
+                if state.get("phase") == "formalizing":
+                    if self.pipeline == "solve":
+                        self.hooks.require_source_matches(self.paths, state)
+                    self.reconcile_manifest_workers(state)
+                self._stop_obsolete_workers(state)
+                collect_finished()
+                self._stop_candidate_workers()
+                self._finish_integration(retire_siblings)
+
+                state = self.state_api.load_state(self.paths.forum)
+                replan = self.state_api.pending_replan(state)
+                if replan:
+                    if self.integration is None and not self.tasks and not self.stopping:
+                        return self._begin_replan(state, replan)
+                    continue
+                if state.get("phase") != "formalizing":
+                    if self.integration is None and not self.tasks and not self.stopping:
+                        return state
+                    continue
+
+                if self.integration is None:
+                    self._start_integration(state)
+                if self.integration is None:
+                    self._resume_workers()
+
+                state = self.state_api.load_state(self.paths.forum)
+                if (self.integration is None and not self.tasks and not self.stopping
+                        and self.state_api.all_formal_tasks_complete(state)):
+                    if self.state_api.open_source_issues(state):
+                        if self.pipeline == "solve":
+                            raise ValueError(
+                                "Formal declarations are complete, but source issues remain unresolved; "
+                                "critic acceptance requires issue resolution or a reviewed paper correction"
+                            )
+                        else:
+                            raise ValueError(
+                                "Formal declarations are complete, but source issues remain unresolved; "
+                                "critic acceptance is blocked until a repair is adopted"
+                            )
+                    return self.state_api.record_round_end(
+                        self.paths.forum, blocked_launches=self.blocked_launches, activity=self.activity,
+                    )
+                if (self.integration is None and not self.tasks and not self.stopping
+                        and not self.server.has_pending_formal_candidate(state)):
+                    self.state_api.record_round_end(
+                        self.paths.forum, blocked_launches=self.blocked_launches, activity=self.activity,
+                    )
+                    return self.state_api.load_state(self.paths.forum)
+            return self.state_api.load_state(self.paths.forum)
+        finally:
+            await self._shutdown(jobs, cleanup_error_type)

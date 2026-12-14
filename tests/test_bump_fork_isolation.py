@@ -8,8 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_input, formalize_jobs, formalize_state
-from unity import bump_input, bump_jobs, bump_orchestrator, bump_spawn, bump_state
+from unity import formalize_spec as formalize_input, formalize_workspace as formalize_jobs, formalize_state
+from unity import (
+    bump_spec as bump_input, bump_workspace as bump_jobs, bump_orchestrator, bump_spawn, bump_state,
+)
 from unity.config import Paths
 from unity.forum import formalize_server, bump_server
 
@@ -21,7 +23,10 @@ class BumpForkIsolationTests(unittest.TestCase):
     def test_workflow_modules_do_not_import_other_structured_workflows(self):
         files = [*SOURCE.glob("bump_*.py"), SOURCE / "commands/bump.py",
                  SOURCE / "forum/bump_server.py"]
-        self.assertGreater(len(files), 20)
+        required = {"state", "contract", "workspace", "runtime", "spawn", "spec",
+                    "orchestrator", "representation", "project", "delta", "lake_guard"}
+        self.assertLessEqual({f"bump_{unit}.py" for unit in required}, {path.name for path in files})
+        self.assertTrue(all(path.is_file() for path in files))
         forbidden = ("formalize", "autoformalize", "solve", "prove")
         for path in files:
             with self.subTest(module=path.name):
@@ -38,8 +43,8 @@ class BumpForkIsolationTests(unittest.TestCase):
     def test_owned_functions_are_not_aliases_to_formalize(self):
         for suffix, function in (("state", "load_state"), ("runtime", "run_formalizing_runtime"),
                                  ("spawn", "spawn"), ("contract", "build_sources"),
-                                 ("jobs", "run"), ("representation", "current_representation_review"),
-                                 ("report", "completion_report")):
+                                 ("workspace", "run"), ("representation", "current_representation_review"),
+                                 ("representation", "completion_report")):
             with self.subTest(module=suffix):
                 owned = importlib.import_module("unity.bump_" + suffix)
                 original = importlib.import_module("unity.formalize_" + suffix)

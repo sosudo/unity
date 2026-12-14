@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from unity.orchestrator import build_mcp
 from unity.solve_formal_orchestrator import build_solve_formal_mcp
-from unity.roster import Agent
+from unity.config import Agent
 from unity.solve_formal_spawn import _write_codex_config, solve_mcp_with_runtime_env, spawn
 from unity.spawn import _write_codex_config as prove_write_codex_config, spawn as prove_spawn
 

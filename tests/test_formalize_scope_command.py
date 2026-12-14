@@ -4,9 +4,11 @@ import hashlib
 from pathlib import Path
 import unittest
 
-from unity import formalize_project, formalize_report, formalize_scope, formalize_state
+from unity import (
+    formalize_project, formalize_representation as formalize_report, formalize_project as formalize_scope, formalize_state,
+)
 from unity.commands import formalize as command
-from unity.formalize_input import snapshot_sources, scope_bytes
+from unity.formalize_spec import snapshot_sources, scope_bytes
 import test_formalize_command as existing
 
 
@@ -20,7 +22,7 @@ def library_baseline(base: dict) -> dict:
     }
     verified = {path: modules[path] for path in ('Existing.lean', 'Imported.lean')}
     editable = {'Existing.lean': 'Existing'}
-    policy = formalize_scope._seal({
+    policy = formalize_scope._seal_scope({
         'version': 1, 'mode': 'libraries', 'selected_libraries': ['Library'],
         'original_modules': modules, 'original_owners': owners,
         'verification_modules': verified, 'editable_modules': editable,

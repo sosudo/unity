@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from unity import solve_state
 from unity.forum import solve_server as server
-from unity.solve_review import RepresentationRepairRequest
+from unity.solve_spec import RepresentationRepairRequest
 
 
 class ManifestServerTests(unittest.TestCase):

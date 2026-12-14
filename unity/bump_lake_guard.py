@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import bump_jobs
-from .core import lake_guard as guard
-from .core.lake_guard import _command_index
+from . import bump_workspace as bump_jobs
+from .core import workspace as guard
+from .core.workspace import _command_index
 
 _CONTROLLER_ONLY = guard.controller_commands()
 
@@ -30,7 +30,7 @@ def run(
     args = guard.configured_args(args, env, "UNITY_BUMP_LAKE_ARGS")
     if args is None:
         return 2
-    return guard.run("bump", bump_jobs, args, env, cwd, _rejection(args), configured=True)
+    return guard.run_guarded("bump", bump_jobs, args, env, cwd, _rejection(args), configured=True)
 
 
 def main() -> int:

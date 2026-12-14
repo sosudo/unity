@@ -260,7 +260,7 @@ class InstalledLeanScopeWorkspaceTests(unittest.TestCase):
         # workspace discovery, header parsing and declaration inventory are real.
         with patch.dict(os.environ, self.environment), \
              patch.object(workspace, "_executable", return_value=self.executable), \
-             patch.object(workspace.formalize_jobs, "run", side_effect=bounded_native_job):
+             patch.object(workspace, "run", side_effect=bounded_native_job):
             with self.assertRaisesRegex(ValueError, "existing project must build"):
                 project.capture_baseline(self.root, "good", project_scope="all")
             commands.clear()

@@ -9,9 +9,9 @@ import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import autoformalize_jobs
-from .core import lake_guard as guard
-from .core.lake_guard import _command_index
+from . import autoformalize_workspace as autoformalize_jobs
+from .core import workspace as guard
+from .core.workspace import _command_index
 
 _CONTROLLER_ONLY = guard.controller_commands()
 
@@ -29,7 +29,7 @@ def run(
 ) -> int:
     """Run one permitted command and return its exit code."""
     env = os.environ if environ is None else environ
-    return guard.run("autoformalize", autoformalize_jobs, args, env, cwd, _rejection(args))
+    return guard.run_guarded("autoformalize", autoformalize_jobs, args, env, cwd, _rejection(args))
 
 
 def main() -> int:

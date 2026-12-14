@@ -10,7 +10,7 @@ from asyncclick.testing import CliRunner
 from unity import bump_setup, bump_tasks, bump_workflow
 from unity.commands import bump as command
 from unity.config import Paths
-from unity.bump_input import bump_paths
+from unity.bump_spec import bump_paths
 
 
 class BumpCommandTests(unittest.IsolatedAsyncioTestCase):

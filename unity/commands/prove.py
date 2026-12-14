@@ -4,12 +4,12 @@ import os
 import json
 import asyncclick as click
 
-from ..Architect import architect
+from ..lake import architect
 from ..blueprint import build_prove_dag
 from ..config import load_paths
 from .. import prove_mcp, prove_state
 from ..prove_runtime import _prove_codex_reasoning_effort, run_prove_runtime
-from ..roster import load_roster
+from ..config import load_roster
 from ..orchestrator import dispatch, build_mcp, load_prompt, toposort, mark_phase, stop_requested, resume_point, mark_done
 from ..core.command import (_retrospective_enabled)
 

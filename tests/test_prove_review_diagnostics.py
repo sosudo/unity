@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import candidate_review, prove_contract, prove_source_scan
+from unity import candidate_review, prove_contract, prove_contract as prove_source_scan
 
 
 class ProveReviewDiagnosticTests(unittest.TestCase):

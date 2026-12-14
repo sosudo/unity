@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from unity import autoformalize_state
 from unity.forum import autoformalize_server as server
-from unity.autoformalize_review import RepresentationRepairRequest
+from unity.autoformalize_spec import RepresentationRepairRequest
 from test_autoformalize_manifest_repair import ManifestStateFixture
 
 

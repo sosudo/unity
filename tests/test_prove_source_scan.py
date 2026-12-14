@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import candidate_review, prove_source_scan as scan
+from unity import candidate_review, prove_contract as scan
 
 
 class LeanLexicalTests(unittest.TestCase):

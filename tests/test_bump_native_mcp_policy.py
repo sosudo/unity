@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from openai_codex.types import ReasoningEffort
 from unity import bump_spawn
 from unity.forum import bump_server, bump_workflow_server
-from unity.roster import Agent
+from unity.config import Agent
 
 
 def servers_for(phase, *, workflow=False):

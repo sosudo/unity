@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from unity import autoformalize_jobs as jobs, autoformalize_native
+from unity import autoformalize_workspace as jobs, autoformalize_workspace as autoformalize_native
 
 
 class JobLakeResolutionTests(unittest.TestCase):
@@ -69,7 +69,7 @@ class JobLakeResolutionTests(unittest.TestCase):
         def run():
             with jobs.cancellation_scope(cancelled):
                 if native:
-                    return autoformalize_native._run(self.root, command, name="workspace")
+                    return autoformalize_native._run_native(self.root, command, name="workspace")
                 return jobs.run(self.root, command, serialize_build=True)
 
         original = list(command)

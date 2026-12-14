@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from unity import optimize_agy_sandbox, optimize_spawn, spawn
-from unity.roster import Agent
+from unity.config import Agent
 
 
 class OptimizeAgyAdapterTests(unittest.IsolatedAsyncioTestCase):

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import artifacts, optimize_jobs as jobs, optimize_metrics as metrics
+from . import artifacts, optimize_workspace as jobs, optimize_metrics as metrics
 
 PROTOCOL = "unity-optimize-score-v1"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024

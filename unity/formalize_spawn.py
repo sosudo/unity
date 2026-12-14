@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .roster import Agent
+from .config import Agent
 from .core import spawn as _spawn_core
 from .core.spawn import (
     _agent_env, _idle_guard, _max_retries, _process_group_wrapper, _retry_sleep, _sum_usage, _ts,
@@ -23,7 +23,7 @@ from .core.spawn import (
 
 def _claude_worktree_options_import():
     """Load the Claude worktree settings when the worker needs them."""
-    from .formalize_permissions import claude_worktree_options
+    from .formalize_orchestrator import claude_worktree_options
     return claude_worktree_options
 
 
@@ -274,66 +274,12 @@ async def _claude_continuation(agent, options, prompt, cwd,
 def _write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
                         writable_roots: tuple[Path, ...] = (), *,
                         formalize_phase: str | None = None) -> str | None:
-    """Seed CODEX_HOME/config.toml with a custom provider (if base_url), MCP servers,
-    and workspace-write sandbox tuning. Returns the provider id to pass as
-    model_provider, or None for the default openai provider."""
+    """Select the tools for this phase and write the Codex settings."""
     policy = (_formalize_codex_tool_policy(mcp_servers, formalize_phase)
               if formalize_phase is not None else {})
-    home.mkdir(parents=True, exist_ok=True)
-    # No api_key -> ride the user's Codex subscription: copy their login into this
-    # agent's isolated CODEX_HOME.
-    if not agent.api_key:
-        user_auth = Path.home() / ".codex" / "auth.json"
-        if user_auth.exists():
-            import shutil
-            shutil.copy2(user_auth, home / "auth.json")
-    lines: list[str] = []
-    # Keep network access for tools, without granting the main source checkout.
-    lines += ["[sandbox_workspace_write]", "network_access = true"]
-    if writable_roots:
-        lines.append("writable_roots = " + json.dumps([str(path) for path in writable_roots]))
-        lines += ["exclude_slash_tmp = true", "exclude_tmpdir_env_var = true"]
-    lines.append("")
-    provider = None
-    if agent.base_url:
-        provider = "unity"
-        lines += [
-            "[model_providers.unity]",
-            'name = "unity"',
-            f'base_url = "{agent.base_url}"',
-            'env_key = "CODEX_API_KEY"',
-            # codex-cli >= 0.132 dropped wire_api="chat"; providers must speak the
-            # OpenAI Responses API (vLLM and FreeInference both serve /v1/responses).
-            'wire_api = "responses"',
-            "",
-        ]
-    for name, cfg in (mcp_servers or {}).items():
-        lines.append(f"[mcp_servers.{name}]")
-        if cfg.get("command"):
-            lines.append("command = " + json.dumps(cfg["command"]))
-            if cfg.get("args"):
-                lines.append("args = " + json.dumps(cfg["args"]))
-        elif cfg.get("url"):
-            lines.append("url = " + json.dumps(cfg["url"]))
-            headers = cfg.get("http_headers") or cfg.get("headers")
-            if headers:
-                lines.append("http_headers = { " + ", ".join(
-                    f"{json.dumps(key)} = {json.dumps(value)}" for key, value in headers.items()
-                ) + " }")
-        if name in policy:
-            lines.append("enabled_tools = " + json.dumps(policy[name]))
-            lines.append('default_tools_approval_mode = "prompt"')
-        lines.append("")
-        if cfg.get("env"):
-            lines.append(f"[mcp_servers.{name}.env]")
-            for k, v in cfg["env"].items():
-                lines.append(f'{k} = {json.dumps(str(v), ensure_ascii=False)}')
-            lines.append("")
-        for tool in policy.get(name, ()):
-            lines.extend((f"[mcp_servers.{name}.tools.{tool}]",
-                          'approval_mode = "approve"', ""))
-    (home / "config.toml").write_text("\n".join(lines))
-    return provider
+    return _spawn_core._write_codex_config(
+        _hooks, home, agent, mcp_servers, writable_roots, project=True, policy=policy,
+    )
 
 
 # Some custom Responses providers do not expose native MCP. The documented
@@ -379,212 +325,13 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                         own_process_group: bool = False,
                         mcp_profile: str = "formalize",
                         on_normal_completion: CompletionCallback | None = None) -> str | None:
-    from openai_codex import AsyncCodex, CodexConfig, Sandbox
-
-    system_prompt = system_prompt + _codex_mcp_note(
-        mcp_profile, (env_overrides or {}).get("UNITY_FORMALIZE_PROFILE"),
+    """Run a Formalize agent with Codex."""
+    return await _spawn_core._run_codex(
+        _hooks, _hooks, "formalize", agent, system_prompt, prompt, cwd, mcp_servers,
+        project=True, permission=permission, idle_timeout=idle_timeout, subagents=subagents,
+        interrupt_event=interrupt_event, env_overrides=env_overrides, own_process_group=own_process_group,
+        mcp_profile=mcp_profile, on_normal_completion=on_normal_completion,
     )
-
-    home = Path(tempfile.mkdtemp(prefix="unity-codex-"))
-    roots = _worktree_write_roots(cwd)
-    if roots:
-        system_prompt += _worktree_prompt(cwd)
-    formalize_phase = None
-    policy = {}
-    if mcp_profile == "formalize":
-        formalize_phase = (env_overrides or {}).get("UNITY_FORMALIZE_PROFILE")
-        if formalize_phase is None:
-            forum_args = mcp_servers.get("unity-forum", {}).get("args", [])
-            if len(forum_args) == 8 and forum_args[6] == "--profile":
-                formalize_phase = forum_args[7]
-        if formalize_phase is None:
-            raise ValueError("formalize Codex worker requires an explicit phase")
-        policy = _formalize_codex_tool_policy(mcp_servers, formalize_phase)
-    provider = _write_codex_config(home, agent, mcp_servers,
-                                   writable_roots=roots, formalize_phase=formalize_phase)
-    _write_codex_agents(home, subagents)
-    # bypassPermissions ~ full_access; anything more restrictive still needs to edit files.
-    sandbox = (Sandbox.workspace_write if roots or permission != "bypassPermissions"
-               else Sandbox.full_access)
-
-    # Prefer the user's installed codex CLI (kept current by its own updater) over the
-    # SDK's pinned bundled binary — newest models often require a newer runtime.
-    import shutil as _sh
-    codex_bin = _sh.which("codex")
-    pid_file = None
-    if own_process_group and os.name == "posix":
-        if codex_bin is None:
-            try:
-                from codex_cli_bin import bundled_codex_path
-                codex_bin = str(bundled_codex_path())
-            except ImportError:
-                pass
-        if codex_bin:
-            wrapped, pid_file = _process_group_wrapper(Path(codex_bin), home, "codex")
-            codex_bin = str(wrapped)
-    attempt = 0
-    while True:
-        attempt += 1
-        agent_env = _agent_env(agent, home, env_overrides)
-        config_kwargs = {}
-        if roots:
-            # CLI overrides outrank project configuration; workers cannot inherit
-            # an extra writable checkout or a full-access project profile.
-            config_kwargs["config_overrides"] = (
-                'sandbox_mode="workspace-write"',
-                'approval_policy="never"',
-                "sandbox_workspace_write.writable_roots=" + json.dumps([str(path) for path in roots]),
-                "sandbox_workspace_write.network_access=true",
-                "sandbox_workspace_write.exclude_slash_tmp=true",
-                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            )
-        if mcp_profile == "formalize":
-            # Login startup and cached shell state can move elan ahead of formalize's
-            # Lake shim even when the app-server process receives the right PATH.
-            config_kwargs["config_overrides"] = (
-                config_kwargs.get("config_overrides", ())
-                + _formalize_codex_shell_overrides(agent_env)
-                + _formalize_codex_policy_overrides(policy, mcp_servers)
-            )
-        cfg = CodexConfig(
-            cwd=str(cwd), env=agent_env, codex_bin=codex_bin, **config_kwargs,
-        )
-        codex = AsyncCodex(config=cfg)
-        final = None
-        interrupt_task = None
-        turn_finished = asyncio.Event()
-        stream_started = asyncio.Event()
-        try:
-            # login_api_key is OpenAI-official auth only; custom providers (base_url set)
-            # authenticate via the provider's env_key (CODEX_API_KEY in _agent_env).
-            if agent.api_key and not agent.base_url:
-                await codex.login_api_key(agent.api_key)
-            thread_options = {}
-            if roots:
-                from openai_codex import ApprovalMode
-                thread_options["approval_mode"] = ApprovalMode.deny_all
-            thread = await codex.thread_start(
-                model=agent.model,
-                model_provider=provider,
-                sandbox=sandbox,
-                base_instructions=system_prompt,
-                cwd=str(cwd),
-                **thread_options,
-            )
-            next_prompt = prompt
-            thread_usage = None
-            while True:
-                if (_stop_requested(cwd)
-                        or (interrupt_event is not None and interrupt_event.is_set())):
-                    return final
-                turn_finished = asyncio.Event()
-                stream_started = asyncio.Event()
-                final = None
-                handle = await thread.turn(next_prompt)
-
-                async def interrupt_turn() -> None:
-                    """Stop a Codex turn without cancelling its thread-backed queue wait.
-
-                    openai-codex implements next_turn_notification with asyncio.to_thread
-                    around a blocking Queue.get(). Cancelling that await abandons the worker
-                    thread. Ask the app server to interrupt instead, then leave the stream
-                    registered until it completes or transport shutdown wakes the waiter.
-                    """
-                    assert interrupt_event is not None
-                    await interrupt_event.wait()
-                    await stream_started.wait()
-                    try:
-                        await asyncio.wait_for(
-                            handle.interrupt(), timeout=_CODEX_INTERRUPT_REQUEST_TIMEOUT
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        await asyncio.wait_for(codex.close(), timeout=_CODEX_CLOSE_TIMEOUT)
-                        return
-
-                    try:
-                        await asyncio.wait_for(
-                            turn_finished.wait(), timeout=_CODEX_INTERRUPT_DRAIN_TIMEOUT
-                        )
-                    except asyncio.TimeoutError:
-                        # Interrupt was acknowledged but no terminal event arrived. Close
-                        # while the stream queue is still registered so fail_all() wakes its
-                        # blocking notification waiter before the generator unregisters it.
-                        await asyncio.wait_for(codex.close(), timeout=_CODEX_CLOSE_TIMEOUT)
-
-                if interrupt_event is not None:
-                    interrupt_task = asyncio.create_task(
-                        interrupt_turn(), name=f"codex-interrupt:{agent.name}"
-                    )
-
-                # handle.run() and handle.stream() are competing consumers of one notification
-                # queue — using both (in any order) starves one and hangs. Consume ONLY the
-                # stream and assemble the final response from agentMessage items ourselves.
-                usage = None
-                successful = False
-                async for note in _codex_notifications(
-                    handle, codex, idle_timeout, stream_started
-                ):
-                    _log(agent.name, note, cwd)
-                    if _stop_requested(cwd):
-                        _console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                        break
-                    method = getattr(note, "method", "") or ""
-                    payload = getattr(note, "payload", None)
-                    if method == "turn/completed":
-                        turn_finished.set()
-                        status = getattr(getattr(payload, "turn", None), "status", None)
-                        successful = getattr(status, "value", status) == "completed"
-                    if method == "item/completed":
-                        root = getattr(getattr(payload, "item", None), "root", None)
-                        if getattr(root, "type", "") == "agentMessage":
-                            final = getattr(root, "text", None) or final
-                    elif method == "thread/tokenUsage/updated":
-                        total = getattr(getattr(payload, "token_usage", None), "total", None)
-                        if total is not None:
-                            usage = {k: getattr(total, k) for k in
-                                     ("input_tokens", "cached_input_tokens", "output_tokens",
-                                      "reasoning_output_tokens", "total_tokens") if hasattr(total, k)}
-                thread_usage = usage if usage is not None else thread_usage
-                _last_run_stats[agent.name] = {"cost_usd": None, "usage": thread_usage}
-                if interrupt_task is not None:
-                    interrupt_task.cancel()
-                    await asyncio.gather(interrupt_task, return_exceptions=True)
-                    interrupt_task = None
-                if (on_normal_completion is None or _stop_requested(cwd)
-                        or (interrupt_event is not None and interrupt_event.is_set())):
-                    return final
-                if not successful:
-                    raise _UnsuccessfulTurnError("Codex turn did not complete successfully")
-                next_prompt = await _completion_feedback(on_normal_completion, final, cwd)
-                if not next_prompt:
-                    return final
-        except asyncio.CancelledError:
-            raise
-        except _CompletionCallbackError as exc:
-            raise exc.error
-        except _UnsuccessfulTurnError:
-            raise
-        except Exception as e:
-            if interrupt_event is not None and interrupt_event.is_set():
-                return final
-            if _give_up(e, attempt):
-                raise
-            wait = _retry_sleep(e)
-            _log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-            await asyncio.sleep(wait)
-        finally:
-            turn_finished.set()
-            if interrupt_task is not None:
-                interrupt_task.cancel()
-                await asyncio.gather(interrupt_task, return_exceptions=True)
-            # close() can hang after an aborted turn; don't let cleanup wedge the agent.
-            try:
-                await asyncio.wait_for(codex.close(), timeout=_CODEX_CLOSE_TIMEOUT)
-            except (asyncio.TimeoutError, Exception):
-                pass
-            await _terminate_process_group(pid_file)
 
 
 async def antigravity_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path,

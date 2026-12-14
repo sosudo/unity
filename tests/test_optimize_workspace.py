@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_native as native, optimize_workspace as workspace
+from unity import optimize_workspace as workspace
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -77,13 +77,13 @@ class WorkspaceTests(unittest.TestCase):
             if "-o" in command:
                 Path(command[command.index("-o") + 1]).write_bytes(b"offline executable fixture")
             return subprocess.CompletedProcess(command, 0, "", "")
-        with patch.object(native, "_run", side_effect=fake):
-            first = native.executable(self.root, source, name="workspace", link_args=("-lLake",))
-            again = native.executable(self.root, source, name="workspace", link_args=("-lLake",))
+        with patch.object(workspace, "_run_native", side_effect=fake):
+            first = workspace.executable(self.root, source, name="workspace", link_args=("-lLake",))
+            again = workspace.executable(self.root, source, name="workspace", link_args=("-lLake",))
             self.assertEqual(first, again)
             self.assertEqual(sum("leanc" in command for command in calls), 1)
             source.write_text("-- changed offline helper fixture\n")
-            changed = native.executable(self.root, source, name="workspace", link_args=("-lLake",))
+            changed = workspace.executable(self.root, source, name="workspace", link_args=("-lLake",))
         self.assertIn("optimize-workspace", first.parts)
         self.assertNotEqual(first, changed)
         self.assertEqual(sum("leanc" in command for command in calls), 2)

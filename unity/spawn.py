@@ -13,7 +13,7 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .roster import Agent
+from .config import Agent
 from .execution_policy import ExecutionPolicy
 from .core import spawn as _spawn_core
 from .core.spawn import (

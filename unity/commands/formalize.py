@@ -12,22 +12,25 @@ import tempfile
 
 import asyncclick as click
 
-from .. import library, formalize_contract, formalize_jobs, formalize_state, formalize_project, formalize_scope
-from .. import formalize_worktree as worktree
+from .. import (
+    library, formalize_contract, formalize_workspace as formalize_jobs, formalize_state, formalize_project,
+    formalize_project as formalize_scope,
+)
+from .. import formalize_orchestrator as worktree
 from ..config import load_paths
-from ..formalize_input import formalize_paths, require_source_matches, snapshot_sources, scope_bytes
+from ..formalize_spec import formalize_paths, require_source_matches, snapshot_sources, scope_bytes
 from ..formalize_orchestrator import (
     build_formalize_mcp, dispatch, load_prompt, mark_done, mark_phase,
     resume_point, stop_requested,
 )
-from ..roster import load_roster
+from ..config import load_roster
 from ..formalize_runtime import (
     configure_forum, forum_brief, recover_interrupted_formal_merges,
     run_formalizing_runtime, write_formalization_plan, _merge_lock,
     refresh_replanned_worktrees,
 )
-from ..formalize_repairs import run_source_repairs
-from ..formalize_report import persist_report
+from ..formalize_representation import run_source_repairs
+from ..formalize_representation import persist_report
 from ..core import command as _command_core
 from ..core.command import (
     _attempt_limit, _retrospective_enabled, _save_retrospective_result, _validate_retrospective_result,
@@ -74,8 +77,8 @@ def _prepare_formalize_environment(
 async def _chunk_source(roster, paths, max_attempts: int | float) -> None:
     """Rotate failed executions; correct proposals inside their existing session."""
     from .. import artifacts
-    from ..formalize_chunking import chunking_workspace
-    from ..formalize_input import store_bytes
+    from ..formalize_orchestrator import chunking_workspace
+    from ..formalize_spec import store_bytes
     from ..formalize_runtime import (
         read_chunking_draft, prepare_chunking_draft, seed_chunking_draft, chunking_diagnostic,
     )

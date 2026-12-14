@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_files as files, formalize_runtime as runtime
+from unity import formalize_spec as files, formalize_runtime as runtime
 from test_formalize_manifest_repair import project_baseline
 
 

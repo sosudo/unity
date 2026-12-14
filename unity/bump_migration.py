@@ -28,7 +28,7 @@ def seal(value: dict) -> dict:
 
 
 def _safe_file(root: Path, name: str) -> Path:
-    from .bump_files import normalize_paths
+    from .bump_spec import normalize_paths
     normalize_paths([name])
     path = root / name
     if any(p.is_symlink() for p in (path, *path.parents) if p != root and p.is_relative_to(root)):
@@ -95,7 +95,7 @@ def baseline_errors(baseline: dict) -> list[str]:
                     "existing_targets": sorted(index["occurrences"])}
                 or set(index["modules"]) != set(selected)):
             return ["migration baseline does not cover the sealed original universe"]
-        from .bump_files import normalize_paths
+        from .bump_spec import normalize_paths
         normalize_paths(list(migration["original_files"]))
         normalize_paths(list(selected.values()))
         for module, path in selected.items():
@@ -573,7 +573,7 @@ def compare_reports(original: dict, current: dict, correspondences: dict[str, st
 
 
 def _git_text(root: Path, revision: str, name: str) -> str:
-    from . import bump_jobs
+    from . import bump_workspace as bump_jobs
     result = bump_jobs.run(root, ["git", "show", f"{revision}:{name}"], cwd=root,
                            owner="Unity", task_id="migration-source")
     if result.returncode:
@@ -695,7 +695,7 @@ def verify_candidate(root: Path, contract: dict, task: dict, candidate: dict, *,
                      formal_tasks: list[dict], build: dict, layout: dict) -> dict:
     """Authorize bounded compiler progress; native acceptance remains pending."""
     from . import bump_contract as checked
-    from .bump_diagnostics import diagnostics_from_output
+    from .bump_planner import diagnostics_from_output
     from .bump_spec import normalize_outputs
     baseline = contract["project_baseline"]
     migration = baseline["migration"]
@@ -782,7 +782,7 @@ def verify_candidate(root: Path, contract: dict, task: dict, candidate: dict, *,
 
 
 def _checked_native(root: Path, module: str, *, layout: dict | None = None) -> tuple[dict, dict]:
-    from . import bump_inventory, bump_cache
+    from . import bump_inventory, bump_workspace as bump_cache
     inventory = bump_inventory.read_native_module(root, module)
     compiled = bump_cache.compiled_identity(inventory["compiled_modules"])
     report = bump_inventory.read_native_module(root, module, local_meanings=True)
@@ -804,8 +804,8 @@ def _checked_native(root: Path, module: str, *, layout: dict | None = None) -> t
 
 def verify_final(paths, state: dict) -> dict:
     """Build every selected module and audit every original occurrence afresh."""
-    from . import artifacts, bump_cache, bump_contract as contract, bump_state as runtime
-    from .bump_input import require_source_matches
+    from . import artifacts, bump_workspace as bump_cache, bump_contract as contract, bump_state as runtime
+    from .bump_spec import require_source_matches
     from .bump_representation import snapshot as representation_snapshot
     from .bump_planner import empty_module_commands
     root = paths.project_root
@@ -980,8 +980,8 @@ def validate_native_snapshot(state: dict, report: dict) -> None:
 
 
 def snapshot_is_current(paths, state: dict, report: dict, *, require_complete: bool = True) -> bool:
-    from . import artifacts, bump_cache, bump_contract as contract, bump_state as runtime
-    from .bump_input import require_source_matches
+    from . import artifacts, bump_workspace as bump_cache, bump_contract as contract, bump_state as runtime
+    from .bump_spec import require_source_matches
     try:
         if not report:
             return False

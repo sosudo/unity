@@ -10,9 +10,9 @@ import shutil
 import time
 import uuid
 
-from . import artifacts, bump_contract, bump_diagnostics, bump_inventory, bump_planner
-from . import bump_preparation, bump_project, bump_state, bump_worktree
-from .bump_input import bump_paths, require_source_matches, scope_bytes, snapshot_sources
+from . import artifacts, bump_contract, bump_planner as bump_diagnostics, bump_inventory, bump_planner
+from . import bump_preparation, bump_project, bump_state, bump_orchestrator as bump_worktree
+from .bump_spec import bump_paths, require_source_matches, scope_bytes, snapshot_sources
 from .config import Paths
 
 parse_dependency_pins = bump_preparation.parse_dependency_pins

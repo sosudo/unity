@@ -14,8 +14,8 @@ from pathlib import Path
 import sys
 import tempfile
 
-from .core import tasks as _tasks_core
-from .core.tasks import _COMMAND, _IDENT, mask_source, now, relative_path
+from .core import workflow as _tasks_core
+from .core.workflow import _COMMAND, _IDENT, mask_source, now, relative_path
 
 _hooks = sys.modules[__name__]
 _DECL = set(_tasks_core.DECLARATIONS)

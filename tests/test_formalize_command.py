@@ -13,7 +13,7 @@ from asyncclick.testing import CliRunner
 from unity import formalize_project, formalize_state
 from unity.commands import formalize as command
 from unity.config import Paths
-from unity.formalize_input import formalize_paths, scope_bytes, snapshot_sources
+from unity.formalize_spec import formalize_paths, scope_bytes, snapshot_sources
 
 
 def changes_baseline(base):
@@ -75,7 +75,7 @@ class FormalizeCommandTests(unittest.IsolatedAsyncioTestCase):
             (command.formalize_contract, "build_sources", {"return_value": {"returncode": 0, "output": "ok"}}),
         ):
             self.add_patch(module, name, **options)
-        for target in ("unity.Architect.architect", "unity.lake.cache_get", "unity.lake.new_project",
+        for target in ("unity.lake.architect", "unity.lake.cache_get", "unity.lake.new_project",
                        "unity.lake.ensure_initial_commit", "subprocess.run", "subprocess.Popen"):
             patcher = patch(target, side_effect=AssertionError("unexpected external/bootstrap call: " + target))
             self.mocks[target] = patcher.start()

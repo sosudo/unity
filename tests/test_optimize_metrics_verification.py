@@ -28,7 +28,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
         self.metric = m.load_metric(self.root, "length")
         self.method = {"description": "Fixture explicitly counted tactic invocations", "direction": "lower"}
         self.calls = []
-        self.mock = patch("unity.optimize_jobs.run", side_effect=self.fake_build)
+        self.mock = patch('unity.optimize_workspace.run', side_effect=self.fake_build)
         self.mock.start()
         self.addCleanup(self.mock.stop)
         discover = patch("unity.optimize_workspace.discover", return_value={"modules": {"Example.lean": "Example"}, "unmatched": [], "issues": []})
@@ -204,7 +204,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
         before = self.measurement(3, identity=identity, kind="measured")
         after = self.measurement(1, identity=identity)
         saved = deepcopy((before, after, self.metric, identity))
-        with patch.object(v, "_git", side_effect=AssertionError("no Git")), patch("unity.optimize_jobs.run", side_effect=AssertionError("no tools")):
+        with patch.object(v, "_git", side_effect=AssertionError("no Git")), patch('unity.optimize_workspace.run', side_effect=AssertionError("no tools")):
             self.assertEqual(m.measurement_errors(before, self.metric, identity, subject="first"), [])
             self.assertEqual(m.measurement_errors(after, self.metric, identity, subject="first"), [])
             self.assertEqual(m.comparison_errors(before, after, subject="first"), [])
@@ -314,7 +314,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
             if "+Example" in command:
                 return subprocess.CompletedProcess(command, 1, "Example.lean:1:0: error: failed selected module\n", "")
             return subprocess.CompletedProcess(command, 0, "default passed\n", "")
-        with patch("unity.optimize_jobs.run", side_effect=fake):
+        with patch('unity.optimize_workspace.run', side_effect=fake):
             build = v.build_scope(self.root, scope=self.scope)
         self.assertFalse(build["passed"])
         self.assertEqual([row["passed"] for row in build["builds"]], [True, False])
@@ -355,7 +355,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
         def fake(root, command, **kwargs):
             self.write("generated/lib/Example.olean", "offline generated output")
             return subprocess.CompletedProcess(command, 0, "build passed\n", "")
-        with patch("unity.optimize_workspace.discover", return_value=layout), patch("unity.optimize_jobs.run", side_effect=fake):
+        with patch("unity.optimize_workspace.discover", return_value=layout), patch('unity.optimize_workspace.run', side_effect=fake):
             build = v.build_scope(self.root, scope=scope, selected_files=["Example.lean"])
         self.assertTrue(build["passed"])
         self.assertEqual(v.file_identity(self.root, scope), before)
@@ -374,13 +374,13 @@ class MetricsAndVerificationTests(unittest.TestCase):
     def test_completion_allows_broken_baseline(self):
         self.install_metric("completion")
         metric = m.load_metric(self.root, "completion")
-        with patch("unity.optimize_jobs.run", return_value=subprocess.CompletedProcess([], 1, "Example.lean:1:0: error: unknown name\n", "")):
+        with patch('unity.optimize_workspace.run', return_value=subprocess.CompletedProcess([], 1, "Example.lean:1:0: error: unknown name\n", "")):
             baseline = self.baseline(1, metric=metric)
         self.assertFalse(baseline["build"]["passed"])
         self.assertEqual(len(baseline["build"]["errors"]), 1)
 
     def test_length_does_not_call_broken_baseline_success(self):
-        with patch("unity.optimize_jobs.run", return_value=subprocess.CompletedProcess([], 1, "error: bad build\n", "")):
+        with patch('unity.optimize_workspace.run', return_value=subprocess.CompletedProcess([], 1, "error: bad build\n", "")):
             with self.assertRaisesRegex(ValueError, "baseline build failed"):
                 self.baseline()
 
@@ -455,7 +455,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
 
     def test_successful_report_is_pure_and_primary_bound(self):
         state = self.completed()
-        with patch.object(v, "_git", side_effect=AssertionError("must not run Git")), patch("unity.optimize_jobs.run", side_effect=AssertionError("must not run tools")):
+        with patch.object(v, "_git", side_effect=AssertionError("must not run Git")), patch('unity.optimize_workspace.run', side_effect=AssertionError("must not run tools")):
             result = v.completion_report(state)
         self.assertEqual(result["status"], "accepted")
         state["review"]["verdict"]["author"] = "Other"

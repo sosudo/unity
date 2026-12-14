@@ -20,7 +20,7 @@ import sys
 from threading import Event
 import uuid
 
-from . import artifacts, optimize_jobs as jobs, optimize_tasks as tasks
+from . import artifacts, optimize_workspace as jobs, optimize_tasks as tasks
 from . import optimize_metrics as metrics, optimize_verification as verification
 from . import optimize_scoring as scoring
 from . import optimize_worktree as worktree
@@ -824,7 +824,7 @@ class Controller:
 async def run(paths, roster, *, metric, targets="Universe", continue_=False,
               max_attempts=math.inf, retrospective=True):
     """Exactly one invocation in the existing project. No provider probes."""
-    from .optimize_processes import assert_closed
+    from .optimize_spawn import assert_closed
     paths = paths_for(paths.project_root)
     with run_lock(paths):
         names = [agent.name for agent in roster.agents]

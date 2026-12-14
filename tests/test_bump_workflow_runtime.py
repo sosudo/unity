@@ -528,7 +528,7 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
             launch.assert_not_called()
 
     async def test_existing_checkpoint_enables_initial_dispatch_barrier(self):
-        from unity import bump_processes
+        from unity import bump_spawn as bump_processes
         directory = self.paths.unity / "bump"
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "migration.json").write_text(json.dumps({"run_id": "test", "target_version": "v4.34.1"}))

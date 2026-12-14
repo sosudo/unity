@@ -378,7 +378,7 @@ class DeclarationRepairProgressTests(unittest.TestCase):
             self.addCleanup(mocked.stop)
 
     def verify(self, current=None, returncode=1):
-        with patch("unity.bump_diagnostics.diagnostics_from_output", return_value=current or self.current):
+        with patch('unity.bump_planner.diagnostics_from_output', return_value=current or self.current):
             return migration.verify_candidate(self.root, self.contract, self.task, self.candidate,
                 formal_tasks=[self.task], build={"returncode": returncode, "output": "fixture diagnostics"},
                 layout={"modules": {"Fixture.lean": "Fixture"}})

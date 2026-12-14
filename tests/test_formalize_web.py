@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from unity import formalize_jobs, formalize_state
+from unity import formalize_workspace as formalize_jobs, formalize_state
 from unity.forum import autoformalize_server, formalize_server, web
 
 

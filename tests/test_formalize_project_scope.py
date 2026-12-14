@@ -8,8 +8,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import formalize_contract as contract, formalize_files, formalize_project as project
-from unity import formalize_scope as scope, formalize_workspace
+from unity import (
+    formalize_contract as contract, formalize_spec as formalize_files, formalize_project as project,
+)
+from unity import formalize_project as scope, formalize_workspace
 from test_formalize_project import git, inventory, record
 
 
@@ -170,7 +172,7 @@ class LibraryScopeTests(unittest.TestCase):
         broken = copy.deepcopy(policy)
         broken["editable_modules"]["scripts/Broken.lean"] = "Broken"
         self.assertTrue(scope.errors(broken))
-        self.assertTrue(scope.errors(scope._seal(broken)))
+        self.assertTrue(scope.errors(scope._seal_scope(broken)))
         missing = copy.deepcopy(self.layout)
         del missing["module_owners"]
         with self.assertRaisesRegex(ValueError, "native Lake ownership"):

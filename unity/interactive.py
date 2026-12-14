@@ -8,7 +8,7 @@ from pathlib import Path
 
 import asyncclick as click
 
-from .roster import Agent
+from .config import Agent
 from .spawn import _agent_env, _log, _write_codex_config, _write_codex_agents
 
 

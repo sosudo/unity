@@ -29,9 +29,7 @@ class SharedCoreTests(unittest.TestCase):
     def check_retry(self, pipeline, root, *, unavailable):
         """Simulate two native inspections. Check the command and the second receipt."""
         contract = import_module(f"unity.{pipeline}_contract")
-        cache = import_module(f"unity.{pipeline}_cache")
-        native = import_module(f"unity.{pipeline}_native")
-        jobs = import_module(f"unity.{pipeline}_jobs")
+        workspace = import_module(f"unity.{pipeline}_workspace")
         (root / ".git").mkdir()
         helper = root / "inspector"
         helper.touch()
@@ -43,17 +41,17 @@ class SharedCoreTests(unittest.TestCase):
             "project_axioms": [], "project_sorries": [], "project_used_axioms": [],
         }
         result = CompletedProcess([], 0, json.dumps(data), "")
-        first = cache.CacheUnavailable(compiled) if unavailable else None
+        first = workspace.CacheUnavailable(compiled) if unavailable else None
         options = {"module_context": ["A"]} if pipeline in PROJECTS else {}
         timings = {}
         with (
-            patch.object(native, "executable", return_value=helper),
-            patch.object(jobs, "run", return_value=result) as run,
+            patch.object(workspace, "executable", return_value=helper),
+            patch.object(workspace, "run", return_value=result) as run,
             patch.object(contract, "source_identity", return_value=source),
-            patch.object(cache, "lookup", return_value=(None, None)),
-            patch.object(cache, "publish", side_effect=[first, compiled]) as publish,
-            patch.object(cache, "compiled_identity", return_value=compiled),
-            patch.object(cache, "compiled_receipt", side_effect=lambda root, value: value),
+            patch.object(workspace, "lookup", return_value=(None, None)),
+            patch.object(workspace, "publish", side_effect=[first, compiled]) as publish,
+            patch.object(workspace, "compiled_identity", return_value=compiled),
+            patch.object(workspace, "compiled_receipt", side_effect=lambda root, value: value),
         ):
             output = contract.inspect_environment(
                 root, [{"lean_decl": "proof"}], layout=layout, timings=timings, **options,
@@ -66,14 +64,14 @@ class SharedCoreTests(unittest.TestCase):
 
     def test_policy_hashes_cover_shared_checks(self):
         """Change one file in memory. Check that its verification hash changes."""
-        common = "contract spec runtime workers state workspace native jobs cache".split()
-        project = "project scope delta files input".split()
+        common = "contract spec runtime workers state workspace".split()
+        project = "project delta".split()
         for pipeline in PIPELINES:
             contract = import_module(f"unity.{pipeline}_contract")
             review = import_module(f"unity.{pipeline}_representation")
             modules = common + project if pipeline in PROJECTS else common
             self.check_hash(pipeline, contract.policy_hash, modules)
-            self.check_hash(pipeline, review._policy_hash, ["representation", "review"])
+            self.check_hash(pipeline, review._policy_hash, ["representation"])
 
     def check_hash(self, pipeline, policy, modules):
         """Test each input separately. Clear cached results after each test."""

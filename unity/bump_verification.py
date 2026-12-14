@@ -16,8 +16,8 @@ import tempfile
 import time
 import uuid
 
-from . import artifacts, bump_jobs
-from .core import verification as _verification_core
+from . import artifacts, bump_workspace as bump_jobs
+from .core import workflow as _verification_core
 
 _RUNTIME = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
 _CONFIG = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
@@ -549,7 +549,7 @@ def _patch_replay(root: Path, base_sha: str, current_files: dict, artifacts_dir:
 
 def verify_final(root: Path, *, base_sha: str, scope: dict, lake_args=(), artifacts_dir=None,
                  config_revision=0, required_checks=None, check_revision=0) -> dict:
-    from . import bump_project_checks
+    from . import bump_planner as bump_project_checks
     required_checks = bump_project_checks.normalize(required_checks or [])
     if required_checks and lake_args:
         raise ValueError("exact required project checks cannot be combined with configured Lake options")
@@ -773,7 +773,7 @@ def candidate_progress(before_diagnostics, after_build: dict, task: dict, invent
 
 def require_project_check_receipts(state: dict, snapshot: dict) -> None:
     """Reject stale, incomplete, changed-command or unbound check evidence."""
-    from . import bump_project_checks
+    from . import bump_planner as bump_project_checks
     required = bump_project_checks.normalize(state.get("required_project_checks", []))
     if required and (state.get("config", {}).get("lake_args") or snapshot.get("lake_args")):
         raise ValueError("exact required project checks cannot be combined with configured Lake options")

@@ -10,22 +10,22 @@ import tempfile
 
 import asyncclick as click
 
-from .. import library, bump_contract, bump_jobs, bump_state, bump_project, bump_scope
-from .. import bump_worktree as worktree
+from .. import library, bump_contract, bump_workspace as bump_jobs, bump_state, bump_project, bump_project as bump_scope
+from .. import bump_orchestrator as worktree
 from ..config import load_paths
-from ..bump_input import bump_paths, require_source_matches, snapshot_sources, scope_bytes
+from ..bump_spec import bump_paths, require_source_matches, snapshot_sources, scope_bytes
 from ..bump_orchestrator import (
     build_bump_mcp, dispatch, load_prompt, mark_done, mark_phase,
     resume_point, stop_requested,
 )
-from ..roster import load_roster
+from ..config import load_roster
 from ..bump_runtime import (
     configure_forum, forum_brief, recover_interrupted_formal_merges,
     run_formalizing_runtime, write_formalization_plan, _merge_lock,
     refresh_replanned_worktrees,
 )
-from ..bump_repairs import run_source_repairs
-from ..bump_report import persist_report
+from ..bump_representation import run_source_repairs
+from ..bump_representation import persist_report
 from ..core import command as _command_core
 from ..core.command import (
     _attempt_limit, _retrospective_enabled, _save_retrospective_result, _validate_retrospective_result,
@@ -72,8 +72,8 @@ def _prepare_bump_environment(
 async def _chunk_source(roster, paths, max_attempts: int | float) -> None:
     """Rotate failed executions; correct proposals inside their existing session."""
     from .. import artifacts
-    from ..bump_chunking import chunking_workspace
-    from ..bump_input import store_bytes
+    from ..bump_orchestrator import chunking_workspace
+    from ..bump_spec import store_bytes
     from ..bump_runtime import (
         read_chunking_draft, prepare_chunking_draft, seed_chunking_draft, chunking_diagnostic,
     )
@@ -131,7 +131,7 @@ async def bump(version=None, dependency_values=(), continue_=False, project_scop
         except BlockingIOError as exc:
             raise click.ClickException("another Bump controller is already running in this project") from exc
         try:
-            from .. import bump_project_checks
+            from .. import bump_planner as bump_project_checks
             checks = bump_project_checks.normalize([json.loads(value) for value in required_checks])
             pins = bump_dependencies.parse_dependency_pins(dependency_values)
             lake_args = bump_dependencies.checked_lake_args(lake_options)
@@ -146,7 +146,7 @@ async def bump(version=None, dependency_values=(), continue_=False, project_scop
 
 
 def _assert_resume_jobs_closed(root: Path) -> None:
-    from ..bump_processes import assert_closed
+    from ..bump_spawn import assert_closed
     assert_closed(root)
 
 

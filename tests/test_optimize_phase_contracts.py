@@ -380,7 +380,7 @@ class OptimizePhaseContractTests(unittest.IsolatedAsyncioTestCase):
             state.update(phase="chunking", exploration_done=True)
         previous = tasks.begin_phase_dispatch(self.paths.forum, "chunking", ["A"])
         with self.fake_runtime(), \
-                patch("unity.optimize_processes.assert_closed", side_effect=ValueError("Prior worker still live")):
+                patch('unity.optimize_spawn.assert_closed', side_effect=ValueError("Prior worker still live")):
             with self.assertRaisesRegex(ValueError, "Prior worker still live"):
                 await workflow.run(self.paths, self.roster, metric="length", continue_=True,
                                    max_attempts=2, retrospective=False)

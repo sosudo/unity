@@ -5,9 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from unity import bump_report, bump_state as state
+from unity import bump_representation as bump_report, bump_state as state
 from unity import bump_project
-from unity.bump_review import SemanticReview
+from unity.bump_spec import SemanticReview
 from unity.bump_spec import digest
 import test_bump_manifest_repair as manifest_fixture
 from test_bump_manifest_repair import informal_dag, machine_snapshot, semantic_evidence

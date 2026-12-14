@@ -1,4 +1,4 @@
-"""Start Bump agents with separate process environments. Give each agent only its own credentials."""
+"""Start and stop Bump workers and record their process identities."""
 
 import asyncio
 import hashlib
@@ -12,15 +12,169 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .roster import Agent
 from .core import spawn as _spawn_core
 from .core.spawn import (
-    _agent_env, _drain_spawn_cleanup, _idle_guard, _max_retries,
-    _record_process_group_closed, _retry_sleep, _sum_usage, _ts, _worktree_prompt,
+    _agent_env,
+    _drain_spawn_cleanup,
+    _idle_guard,
+    _max_retries,
+    _record_process_group_closed,
+    _retry_sleep,
+    _sum_usage,
+    _ts,
+    _worktree_prompt,
     _write_codex_agents,
 )
+from .config import Agent
 
 _hooks = sys.modules[__name__]
+
+
+def _closed_host_worker_session(receipts: 'Path', token: 'str', namespace: 'int', boot: 'str') -> 'bool':
+    """Bind a worker token to every exact host birth and its closure."""
+    matches = []
+    for path in receipts.glob("*.json"):
+        if path.name.endswith(".closed.json"):
+            continue
+        if path.is_symlink():
+            return False
+        try:
+            data = path.read_bytes()
+            row = json.loads(data)
+        except (OSError, ValueError):
+            return False
+        if row.get("worker_session") != token:
+            continue
+        closure_path = path.with_suffix(".closed.json")
+        if closure_path.is_symlink():
+            return False
+        try:
+            closure = json.loads(closure_path.read_text())
+        except (OSError, ValueError):
+            return False
+        pgid = row.get("pgid")
+        matches.append(row.get("pid_namespace") == namespace and row.get("boot_id") == boot
+                       and type(pgid) is int and pgid > 1 and row.get("pid") == pgid == row.get("sid")
+                       and bool(row.get("start_ticks") or row.get("birth"))
+                       and closure.get("receipt_sha256") == hashlib.sha256(data).hexdigest()
+                       and closure.get("pgid") == pgid and closure.get("group_empty") is True)
+    return bool(matches) and all(matches)
+
+
+def _no_nested_pid_namespaces(proc: 'Path' = Path("/proc")) -> 'bool':
+    """Conservative proof: full proc view contains no descendant PID namespace.
+
+    An extant descendant namespace has a visible init; init death kills its
+    namespace members. Any nested process or visibility uncertainty blocks.
+    """
+    try:
+        if os.readlink(proc / "self") != str(os.getpid()):
+            return False
+        mount = []
+        for line in (proc / "self/mountinfo").read_text().splitlines():
+            left, right = line.split(" - ", 1)
+            fields, fs = left.split(), right.split()
+            if len(fields) >= 6 and len(fs) >= 3 and fields[4] == "/proc":
+                mount.append((fields, fs))
+        if len(mount) != 1:
+            return False
+        fields, fs = mount[0]
+        options = set(fields[5].split(",")) | set(fs[2].split(","))
+        if fields[3] != "/" or fs[0] != "proc" or "subset=pid" in options or any(
+                option.startswith("hidepid=") and option != "hidepid=0" for option in options):
+            return False
+        self_pid = str(os.getpid())
+        for entry in proc.iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                status = (entry / "status").read_text()
+            except FileNotFoundError:
+                if entry.exists():
+                    return False  # A visible PID without status is indeterminate.
+                continue  # An exited task cannot create another namespace.
+            lines = [line for line in status.splitlines() if line.startswith("NSpid:")]
+            if len(lines) != 1:
+                return False
+            chain = lines[0].split()[1:]
+            if len(chain) != 1 or chain[0] != entry.name:
+                return False
+            if entry.name == self_pid and chain != [self_pid]:
+                return False
+        return (proc / self_pid / "status").is_file()
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def assert_closed(root: 'Path') -> 'None':
+    """Read-only conservative registry check; never kill a saved PID on resume.
+
+    Legacy and foreign-namespace registrations lack sufficient host closure
+    evidence and remain blockers for explicit audit; no saved PID is signalled.
+    Matching local identities and surviving groups are also blockers.
+    """
+    directory = Path(root) / ".unity" / "jobs" / "bump"
+    receipts = Path(root) / ".unity" / "forum" / "bump" / "processes"
+    records = [(path, False) for path in directory.glob("*.json")]
+    records.extend((path, True) for path in receipts.glob("*.json") if not path.name.endswith(".closed.json"))
+    for path, worker_receipt in records:
+        if path.is_symlink(): raise ValueError("Bump job registry contains a redirected record")
+        try:
+            content = path.read_bytes()
+            record = json.loads(content)
+            pid = int(record["pid"])
+            pgid = int(record.get("pgid") or 0)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError("cannot verify saved Bump job closure: " + path.name) from exc
+        if pid <= 0 or pgid < 0: raise ValueError("invalid Bump process registration")
+        if worker_receipt:
+            if record.get("sid") != pgid or pgid != pid or not (record.get("start_ticks") or record.get("birth")):
+                raise ValueError("worker receipt lacks complete process birth/session identity")
+            closure_path = path.with_suffix(".closed.json")
+            if closure_path.exists():
+                if closure_path.is_symlink(): raise ValueError("worker closure receipt is redirected")
+                closure = json.loads(closure_path.read_text())
+                if (closure.get("receipt_sha256") != hashlib.sha256(content).hexdigest()
+                        or closure.get("pgid") != pgid or closure.get("group_empty") is not True):
+                    raise ValueError("worker closure receipt does not bind its exact birth receipt")
+                continue
+        else:
+            from . import bump_workspace as bump_jobs
+            if (type(record.get("pid_namespace")) is not int or record["pid_namespace"] <= 0
+                    or type(record.get("start_ticks")) is not int or record["start_ticks"] <= 0
+                    or not isinstance(record.get("boot_id"), str) or not record["boot_id"] or pgid <= 0):
+                raise ValueError("legacy Bump job lacks namespace and birth identity; audit required")
+            try:
+                local_namespace = os.stat("/proc/self/ns/pid").st_ino
+                local_boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            except OSError as exc:
+                raise ValueError("cannot verify Bump PID namespace") from exc
+            if record["pid_namespace"] != local_namespace or record["boot_id"] != local_boot:
+                token = record.get("worker_session")
+                if (record["boot_id"] == local_boot and record["pid_namespace"] != local_namespace
+                        and isinstance(token, str) and token
+                        and _closed_host_worker_session(receipts, token, local_namespace, local_boot)
+                        and _no_nested_pid_namespaces()):
+                    continue
+                raise ValueError("foreign Bump job needs verified namespace closure; audit required")
+            identity = bump_jobs.process_identity(pid)
+            if identity is None and Path(f"/proc/{pid}").exists():
+                raise ValueError("cannot verify saved Bump process birth")
+            if identity and all(record.get(key) == value for key, value in identity.items()):
+                raise ValueError("a registered Bump process still exists; verify closure before resuming")
+            # PID absent or reused: it is never a signal target. A surviving
+            # process group is still a blocker regardless of its provenance.
+            pid = 0
+        for target, group in ((pid, False), (pgid, True)):
+            if not target or (group and os.name != "posix"): continue
+            try:
+                (os.killpg if group else os.kill)(target, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                raise ValueError("cannot verify saved Bump process closure; no signal sent") from exc
+            raise ValueError("a registered Bump process or process group still exists; verify closure before resuming")
+
 
 _console = Console()
 
@@ -392,7 +546,7 @@ async def claude_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Pat
         isolation = {}
         roots = _worktree_write_roots(cwd)
         if roots:
-            from .bump_permissions import claude_worktree_options
+            from .bump_orchestrator import claude_worktree_options
             scratch = _claude_sandbox_tmpdir()
             isolation = claude_worktree_options(cwd, (*roots, scratch))
             system_prompt += _worktree_prompt(cwd)
@@ -529,66 +683,12 @@ async def _claude_continuation(agent, options, prompt, cwd,
 def _write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
                         writable_roots: tuple[Path, ...] = (), *,
                         bump_phase: str | None = None) -> str | None:
-    """Seed CODEX_HOME/config.toml with a custom provider (if base_url), MCP servers,
-    and workspace-write sandbox tuning. Returns the provider id to pass as
-    model_provider, or None for the default openai provider."""
+    """Select the tools for this phase and write the Codex settings."""
     policy = (_bump_codex_tool_policy(mcp_servers, bump_phase)
               if bump_phase is not None else {})
-    home.mkdir(parents=True, exist_ok=True)
-    # No api_key -> ride the user's Codex subscription: copy their login into this
-    # agent's isolated CODEX_HOME.
-    if not agent.api_key:
-        user_auth = Path.home() / ".codex" / "auth.json"
-        if user_auth.exists():
-            import shutil
-            shutil.copy2(user_auth, home / "auth.json")
-    lines: list[str] = []
-    # Keep network access for tools, without granting the main source checkout.
-    lines += ["[sandbox_workspace_write]", "network_access = true"]
-    if writable_roots:
-        lines.append("writable_roots = " + json.dumps([str(path) for path in writable_roots]))
-        lines += ["exclude_slash_tmp = true", "exclude_tmpdir_env_var = true"]
-    lines.append("")
-    provider = None
-    if agent.base_url:
-        provider = "unity"
-        lines += [
-            "[model_providers.unity]",
-            'name = "unity"',
-            f'base_url = "{agent.base_url}"',
-            'env_key = "CODEX_API_KEY"',
-            # codex-cli >= 0.132 dropped wire_api="chat"; providers must speak the
-            # OpenAI Responses API (vLLM and FreeInference both serve /v1/responses).
-            'wire_api = "responses"',
-            "",
-        ]
-    for name, cfg in (mcp_servers or {}).items():
-        lines.append(f"[mcp_servers.{name}]")
-        if cfg.get("command"):
-            lines.append("command = " + json.dumps(cfg["command"]))
-            if cfg.get("args"):
-                lines.append("args = " + json.dumps(cfg["args"]))
-        elif cfg.get("url"):
-            lines.append("url = " + json.dumps(cfg["url"]))
-            headers = cfg.get("http_headers") or cfg.get("headers")
-            if headers:
-                lines.append("http_headers = { " + ", ".join(
-                    f"{json.dumps(key)} = {json.dumps(value)}" for key, value in headers.items()
-                ) + " }")
-        if name in policy:
-            lines.append("enabled_tools = " + json.dumps(policy[name]))
-            lines.append('default_tools_approval_mode = "prompt"')
-        lines.append("")
-        if cfg.get("env"):
-            lines.append(f"[mcp_servers.{name}.env]")
-            for k, v in cfg["env"].items():
-                lines.append(f'{k} = {json.dumps(str(v), ensure_ascii=False)}')
-            lines.append("")
-        for tool in policy.get(name, ()):
-            lines.extend((f"[mcp_servers.{name}.tools.{tool}]",
-                          'approval_mode = "approve"', ""))
-    (home / "config.toml").write_text("\n".join(lines))
-    return provider
+    return _spawn_core._write_codex_config(
+        _hooks, home, agent, mcp_servers, writable_roots, project=True, policy=policy,
+    )
 
 
 # Some custom Responses providers do not expose native MCP. The documented
@@ -663,7 +763,7 @@ _codex_notifications = _spawn_core.managed_codex_notifications(_hooks)
 
 def _bump_codex_reasoning_effort(agent_name: str, value: str | None) -> str | None:
     """Get the Codex reasoning effort for one Bump agent."""
-    from .core.effort import codex_reasoning_effort
+    from .core.orchestrator import codex_reasoning_effort
 
     return codex_reasoning_effort("UNITY_BUMP_CODEX_REASONING_EFFORT", agent_name, value)
 
@@ -676,233 +776,13 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                         own_process_group: bool = False,
                         mcp_profile: str = "bump",
                         on_normal_completion: CompletionCallback | None = None) -> str | None:
-    from openai_codex import AsyncCodex, CodexConfig, Sandbox
-
-    effort = None
-    if mcp_profile == "bump":
-        value = (env_overrides or {}).get(
-            "UNITY_BUMP_CODEX_REASONING_EFFORT", os.environ.get("UNITY_BUMP_CODEX_REASONING_EFFORT")
-        )
-        effort = _bump_codex_reasoning_effort(agent.name, value)
-
-    system_prompt = system_prompt + _codex_mcp_note(
-        mcp_profile, (env_overrides or {}).get("UNITY_BUMP_PROFILE"),
+    """Run a Bump agent with Codex."""
+    return await _spawn_core._run_codex(
+        _hooks, _hooks, "bump", agent, system_prompt, prompt, cwd, mcp_servers,
+        project=True, permission=permission, idle_timeout=idle_timeout, subagents=subagents,
+        interrupt_event=interrupt_event, env_overrides=env_overrides, own_process_group=own_process_group,
+        mcp_profile=mcp_profile, on_normal_completion=on_normal_completion,
     )
-
-    home = Path(tempfile.mkdtemp(prefix="unity-codex-"))
-    roots = _worktree_write_roots(cwd)
-    if roots:
-        system_prompt += _worktree_prompt(cwd)
-    bump_phase = None
-    policy = {}
-    if mcp_profile == "bump":
-        bump_phase = (env_overrides or {}).get("UNITY_BUMP_PROFILE")
-        if bump_phase is None:
-            forum_args = mcp_servers.get("unity-forum", {}).get("args", [])
-            if len(forum_args) == 8 and forum_args[6] == "--profile":
-                bump_phase = forum_args[7]
-        if bump_phase is None:
-            raise ValueError("bump Codex worker requires an explicit phase")
-        policy = _bump_codex_tool_policy(mcp_servers, bump_phase)
-    provider = _write_codex_config(home, agent, mcp_servers,
-                                   writable_roots=roots, bump_phase=bump_phase)
-    _write_codex_agents(home, subagents)
-    # bypassPermissions ~ full_access; anything more restrictive still needs to edit files.
-    sandbox = (Sandbox.workspace_write if roots or permission != "bypassPermissions"
-               else Sandbox.full_access)
-
-    # Prefer the user's installed codex CLI (kept current by its own updater) over the
-    # SDK's pinned bundled binary — newest models often require a newer runtime.
-    import shutil as _sh
-    codex_bin = _sh.which("codex")
-    pid_file = None
-    if own_process_group and os.name == "posix":
-        if codex_bin is None:
-            try:
-                from codex_cli_bin import bundled_codex_path
-                codex_bin = str(bundled_codex_path())
-            except ImportError:
-                pass
-        if codex_bin:
-            wrapped, pid_file = _process_group_wrapper(Path(codex_bin), home, "codex")
-            codex_bin = str(wrapped)
-    attempt = 0
-    while True:
-        attempt += 1
-        agent_env = _agent_env(agent, home, env_overrides)
-        config_kwargs = {}
-        if roots:
-            # CLI overrides outrank project configuration; workers cannot inherit
-            # an extra writable checkout or a full-access project profile.
-            config_kwargs["config_overrides"] = (
-                'sandbox_mode="workspace-write"',
-                'approval_policy="never"',
-                "sandbox_workspace_write.writable_roots=" + json.dumps([str(path) for path in roots]),
-                "sandbox_workspace_write.network_access=true",
-                "sandbox_workspace_write.exclude_slash_tmp=true",
-                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            )
-        if mcp_profile == "bump":
-            # Login startup and cached shell state can move elan ahead of bump's
-            # Lake shim even when the app-server process receives the right PATH.
-            config_kwargs["config_overrides"] = (
-                config_kwargs.get("config_overrides", ())
-                + _bump_codex_shell_overrides(agent_env)
-                + _bump_codex_policy_overrides(policy, mcp_servers)
-                + (("model_reasoning_effort=" + json.dumps(effort),) if effort is not None else ())
-            )
-        cfg = CodexConfig(
-            cwd=str(cwd), env=agent_env, codex_bin=codex_bin, **config_kwargs,
-        )
-        codex = AsyncCodex(config=cfg)
-        final = None
-        interrupt_task = None
-        turn_finished = asyncio.Event()
-        stream_started = asyncio.Event()
-        try:
-            # login_api_key is OpenAI-official auth only; custom providers (base_url set)
-            # authenticate via the provider's env_key (CODEX_API_KEY in _agent_env).
-            if agent.api_key and not agent.base_url:
-                await codex.login_api_key(agent.api_key)
-            thread_options = {}
-            if roots:
-                from openai_codex import ApprovalMode
-                thread_options["approval_mode"] = ApprovalMode.deny_all
-            thread = await codex.thread_start(
-                model=agent.model,
-                model_provider=provider,
-                sandbox=sandbox,
-                base_instructions=system_prompt,
-                cwd=str(cwd),
-                **thread_options,
-            )
-            next_prompt = prompt
-            thread_usage = None
-            while True:
-                if (_stop_requested(cwd)
-                        or (interrupt_event is not None and interrupt_event.is_set())):
-                    return final
-                turn_finished = asyncio.Event()
-                stream_started = asyncio.Event()
-                final = None
-                handle = await thread.turn(next_prompt)
-
-                async def interrupt_turn() -> None:
-                    """Stop a Codex turn without cancelling its thread-backed queue wait.
-
-                    openai-codex implements next_turn_notification with asyncio.to_thread
-                    around a blocking Queue.get(). Cancelling that await abandons the worker
-                    thread. Ask the app server to interrupt instead, then leave the stream
-                    registered until it completes or transport shutdown wakes the waiter.
-                    """
-                    assert interrupt_event is not None
-                    await interrupt_event.wait()
-                    await stream_started.wait()
-                    try:
-                        await asyncio.wait_for(
-                            handle.interrupt(), timeout=_CODEX_INTERRUPT_REQUEST_TIMEOUT
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        await asyncio.wait_for(codex.close(), timeout=_CODEX_CLOSE_TIMEOUT)
-                        return
-
-                    try:
-                        await asyncio.wait_for(
-                            turn_finished.wait(), timeout=_CODEX_INTERRUPT_DRAIN_TIMEOUT
-                        )
-                    except asyncio.TimeoutError:
-                        # Interrupt was acknowledged but no terminal event arrived. Close
-                        # while the stream queue is still registered so fail_all() wakes its
-                        # blocking notification waiter before the generator unregisters it.
-                        await asyncio.wait_for(codex.close(), timeout=_CODEX_CLOSE_TIMEOUT)
-
-                if interrupt_event is not None:
-                    interrupt_task = asyncio.create_task(
-                        interrupt_turn(), name=f"codex-interrupt:{agent.name}"
-                    )
-
-                # handle.run() and handle.stream() are competing consumers of one notification
-                # queue — using both (in any order) starves one and hangs. Consume ONLY the
-                # stream and assemble the final response from agentMessage items ourselves.
-                usage = None
-                successful = False
-                failure_detail = ""
-                async for note in _codex_notifications(
-                    handle, codex, idle_timeout, stream_started, pid_file
-                ):
-                    _log(agent.name, note, cwd)
-                    if _stop_requested(cwd):
-                        _console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                        break
-                    method = getattr(note, "method", "") or ""
-                    payload = getattr(note, "payload", None)
-                    if method in {"error", "turn/failed"}:
-                        error = getattr(payload, "error", None)
-                        failure_detail = str(getattr(error, "message", None)
-                                             or getattr(payload, "message", None) or failure_detail)[:1000]
-                    if method == "turn/completed":
-                        turn_finished.set()
-                        turn = getattr(payload, "turn", None)
-                        status = getattr(turn, "status", None)
-                        successful = getattr(status, "value", status) == "completed"
-                        error = getattr(turn, "error", None)
-                        failure_detail = str(getattr(error, "message", None) or failure_detail)[:1000]
-                    if method == "item/completed":
-                        root = getattr(getattr(payload, "item", None), "root", None)
-                        if getattr(root, "type", "") == "agentMessage":
-                            final = getattr(root, "text", None) or final
-                    elif method == "thread/tokenUsage/updated":
-                        total = getattr(getattr(payload, "token_usage", None), "total", None)
-                        if total is not None:
-                            usage = {k: getattr(total, k) for k in
-                                     ("input_tokens", "cached_input_tokens", "output_tokens",
-                                      "reasoning_output_tokens", "total_tokens") if hasattr(total, k)}
-                thread_usage = usage if usage is not None else thread_usage
-                _last_run_stats[agent.name] = {"cost_usd": None, "usage": thread_usage}
-                if interrupt_task is not None:
-                    interrupt_task.cancel()
-                    await asyncio.gather(interrupt_task, return_exceptions=True)
-                    interrupt_task = None
-                if (_stop_requested(cwd)
-                        or (interrupt_event is not None and interrupt_event.is_set())):
-                    return final
-                if not successful:
-                    if (mcp_profile == "bump"
-                            and "selected model is at capacity" in failure_detail.lower()):
-                        raise BumpProviderCapacityError(failure_detail)
-                    # Codex can report provider errors as a terminal notification
-                    # rather than raising from the stream. Route those through
-                    # the same inherited transport retry cap and backoff.
-                    raise RuntimeError("Codex turn did not complete successfully"
-                                       + (": " + failure_detail if failure_detail else ""))
-                if on_normal_completion is None:
-                    return final
-                next_prompt = await _completion_feedback(on_normal_completion, final, cwd)
-                if not next_prompt:
-                    return final
-        except asyncio.CancelledError:
-            raise
-        except _CompletionCallbackError as exc:
-            raise exc.error
-        except SpawnCleanupError:
-            raise
-        except BumpProviderCapacityError:
-            raise
-        except _UnsuccessfulTurnError:
-            raise
-        except Exception as e:
-            if interrupt_event is not None and interrupt_event.is_set():
-                return final
-            if _give_up(e, attempt):
-                raise
-            wait = _retry_sleep(e)
-            _log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-            await asyncio.sleep(wait)
-        finally:
-            turn_finished.set()
-            await _cleanup_codex_attempt(codex, interrupt_task, pid_file)
 
 
 async def antigravity_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path,

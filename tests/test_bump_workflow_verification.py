@@ -1027,7 +1027,7 @@ class VerificationTests(unittest.TestCase):
             v.require_project_check_receipts({"required_project_checks": [["lake", "test"]]}, snapshot)
 
     def test_required_check_argv_validation_is_bounded_and_idempotent(self):
-        from unity import bump_project_checks as checks
+        from unity import bump_planner as checks
         state = {}
         commands = [["lake", "build", "Example"], ["lake", "test"]]
         # Exercise idempotence with a real initialized event list.
@@ -1044,7 +1044,7 @@ class VerificationTests(unittest.TestCase):
 
 
     def test_exact_project_checks_reject_ambiguous_lake_options(self):
-        from unity import bump_project_checks as checks
+        from unity import bump_planner as checks
         with self.assertRaisesRegex(ValueError, "configured Lake options"):
             v.verify_final(self.root, base_sha=self.base, scope=self.scope,
                            lake_args=["-Kenv=dev"], required_checks=[["lake", "test"]])

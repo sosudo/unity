@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import bump_files as files, bump_runtime as runtime
+from unity import bump_spec as files, bump_runtime as runtime
 from test_bump_manifest_repair import project_baseline
 
 

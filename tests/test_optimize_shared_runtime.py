@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from unity import optimize_spawn, optimize_worktree, spawn, worktree
 from unity.execution_policy import ExecutionPolicy
 from unity.forum import optimize_server
-from unity.roster import Agent
+from unity.config import Agent
 
 
 def agent(backend="claude_code"):
@@ -120,7 +120,7 @@ class SharedExecutionAdapterTests(unittest.IsolatedAsyncioTestCase):
             scratch.mkdir()
             with patch.object(optimize_spawn, "_worktree_write_roots", return_value=(root,)), \
                     patch.object(optimize_spawn, "_claude_sandbox_tmpdir", return_value=scratch), \
-                    patch("unity.optimize_permissions.claude_worktree_options", side_effect=ValueError("fixture")):
+                    patch('unity.optimize_worktree.claude_worktree_options', side_effect=ValueError("fixture")):
                 with self.assertRaisesRegex(ValueError, "fixture"):
                     optimize_spawn._claude_options(root, "system", {}, "bypassPermissions", {})
             self.assertFalse(scratch.exists())

@@ -1,18 +1,23 @@
-"""Assign Solve formalization workers and configure their MCP tools for the current phase."""
+"""Prepare worker sessions, access rules and draft plans for Solve."""
 
 import asyncio
+import json
 import os
 import sys
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.console import Console
 
 from . import library
-from .solve_formal_spawn import solve_mcp_with_runtime_env, spawn
-from .orchestrator import load_prompt, mark_done, mark_phase, resume_point, stop_requested, toposort
 from .core import orchestrator as _orchestrator_core
+from .core.orchestrator import draft
+from .orchestrator import load_prompt, mark_done, mark_phase, resume_point, stop_requested, toposort
+from .solve_formal_spawn import solve_mcp_with_runtime_env, spawn
 
 _hooks = sys.modules[__name__]
+
 
 _console = Console()
 
@@ -124,3 +129,28 @@ async def dispatch(
         if isinstance(result, Exception):
             _console.print(f"[red]agent {agent.name} failed: {result!r}[/red]")
     return results
+
+
+def claude_worktree_options(cwd: Path, writable_roots: tuple[Path, ...]) -> dict:
+    """Return SDK options without changing user settings or launching a model."""
+    return _orchestrator_core.claude_worktree_options(
+        'Solve formalization shell commands must stay inside the native sandbox.', cwd, writable_roots,
+    )
+
+
+@dataclass
+class ChunkingWorkspace:
+    cwd: 'Path'
+    draft_path: 'Path'
+    env: 'dict[str, str]' = field(repr=False)
+    mcp: 'dict' = field(repr=False)
+    preserve: 'bool' = False
+
+
+@asynccontextmanager
+async def chunking_workspace(paths, author: 'str', attempt: 'dict'):
+    """Keep a draft until acceptance/archival without starting a separate service."""
+    from .solve_formal_orchestrator import build_solve_formal_mcp
+
+    async with draft(paths, ChunkingWorkspace, build_solve_formal_mcp, "SOLVE") as workspace:
+        yield workspace
