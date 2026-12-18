@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import candidate_review, prove_contract as scan
+from unity import candidate_review
+from unity.prove import prove_contract as scan
 
 
 class LeanLexicalTests(unittest.TestCase):
@@ -137,7 +138,7 @@ class IndexedGitTests(unittest.TestCase):
             declaration = {'decl': 'T', 'file': 'Main.lean', 'type_contract': {}, 'kernel_type_repr': 'True'}
             kernel = {'T': {'kind': 'theorem', 'sorried': False, 'deps': [], 'type_repr': 'True'}}
             with patch.object(candidate_review, '_source_declaration', return_value={'kind': 'theorem'}), \
-                 patch.object(candidate_review.prove_contract, 'inspect', return_value=(kernel, {'passed': True})):
+                 patch.object(scan, 'inspect', return_value=(kernel, {'passed': True})):
                 path.write_text('theorem T : True := by sorry\n'); git('add', 'Main.lean')
                 result = candidate_review.review_candidate(root, {}, declaration, base_main_sha=base, candidate_diff='')
                 self.assertEqual(result['status'], 'failed')

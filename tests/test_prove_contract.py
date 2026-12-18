@@ -8,7 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from unity import blueprint, candidate_review, prove_contract, prove_state
+from unity import blueprint, candidate_review
+from unity.prove import prove_contract, prove_state
 
 
 class ProveDiscoveryTests(unittest.TestCase):

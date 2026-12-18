@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_runtime as runtime
+from unity.formalize import formalize_runtime as runtime
 
 
 def repair_record():
@@ -171,7 +171,7 @@ class ManifestRuntimeSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 mock(ss, "source_issues_blocking_task", return_value=[])
             mock(ss, "ready_source_issues", return_value=source_issues or [])
             if source_worker is not None:
-                from unity import formalize_representation as formalize_repairs
+                from unity.formalize import formalize_representation as formalize_repairs
                 mock(formalize_repairs, "source_repair_turn", side_effect=source_worker)
             mock(ss, "open_source_issues", return_value=[])
             mock(ss, "pending_replan", return_value=None)
@@ -434,10 +434,12 @@ class ManifestRuntimePersistedIntegrationTests(unittest.IsolatedAsyncioTestCase)
     """
 
     def setUp(self):
-        from unity.formalize_spec import formalize_paths, snapshot_sources
+        from unity.formalize import formalize_spec
+        formalize_paths = formalize_spec.formalize_paths
+        snapshot_sources = formalize_spec.snapshot_sources
         from unity.config import Paths
         from test_formalize_manifest_repair import informal_dag, project_baseline
-        from unity import formalize_project
+        from unity.formalize import formalize_project
 
         temporary = tempfile.TemporaryDirectory(prefix="formalize-runtime-state-")
         self.addCleanup(temporary.cleanup)
@@ -531,7 +533,7 @@ class ManifestRuntimePersistedIntegrationTests(unittest.IsolatedAsyncioTestCase)
         })
 
     async def run_persisted(self, provider, *, compiler_result=None):
-        from unity import formalize_spawn
+        from unity.formalize import formalize_spawn
         with ExitStack() as stack:
             # Providers and optional library prompt context are external inputs;
             # all eligibility, source checks, Git preparation and state remain real.

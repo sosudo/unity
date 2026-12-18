@@ -28,9 +28,11 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_metrics as metrics, optimize_tasks as tasks
-from unity import optimize_verification as verification, optimize_workflow as workflow
-from unity import optimize_agy_sandbox, optimize_spawn
+from unity.optimize import (
+    optimize_metrics as metrics, optimize_tasks as tasks, optimize_verification as verification,
+    optimize_workflow as workflow, optimize_spawn,
+)
+from unity import optimize_agy_sandbox
 from unity.config import Agent, Roster
 
 

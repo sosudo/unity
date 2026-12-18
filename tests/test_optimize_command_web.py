@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock, patch
 
 from asyncclick.testing import CliRunner
 from fastapi.testclient import TestClient
-from unity.commands import optimize as command
-from unity import optimize_tasks as tasks, optimize_workflow as workflow
+from unity import optimize as command
+from unity.optimize import optimize_tasks as tasks, optimize_workflow as workflow
 from unity.config import Paths
 from unity.forum import web
 

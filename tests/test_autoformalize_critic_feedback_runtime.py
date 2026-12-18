@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import artifacts, autoformalize_runtime as runtime
+from unity import artifacts
+from unity.autoformalize import autoformalize_runtime as runtime
 from unity.forum import autoformalize_server as server
 
 

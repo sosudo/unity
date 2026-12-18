@@ -13,7 +13,8 @@ import time
 
 from fastmcp import FastMCP
 
-from .. import artifacts, bump_tasks as tasks
+from .. import artifacts
+from ..bump import bump_tasks as tasks
 from . import server as discussion
 
 FORUM_DIR = Path("forum")
@@ -561,7 +562,8 @@ def request_configuration_change(author: str, task_id: str, files: list[str], re
             raise ValueError("module renames require leased source paths")
         requested["module_renames"] = dict(module_renames)
     if lake_args is not None:
-        from ..bump_dependencies import checked_lake_args
+        from ..bump import bump_dependencies
+        checked_lake_args = bump_dependencies.checked_lake_args
         requested["lake_args"] = checked_lake_args(lake_args)
     if project_scope is not None:
         if project_scope not in {"build", "all"}: raise ValueError("unknown project scope")
@@ -703,7 +705,7 @@ def record_workflow_change(author: str, original: str, problem: str, evidence: s
 def request_project_checks(author: str, task_id: str, commands: list[list[str]], reason: str,
                            check_only: bool = False) -> dict:
     """Request controller-run final checks; optionally defer a check-only review assignment."""
-    from .. import bump_planner as bump_project_checks
+    from ..bump import bump_planner as bump_project_checks
     author, task_id = _author(author), _task_id(task_id)
     if PROFILE not in {"preparing", "repairing"}: raise ValueError("project checks require an assigned worker")
     if type(check_only) is not bool or not isinstance(reason, str) or not reason.strip() or len(reason) > 4000: raise ValueError("provide a reason and a boolean check_only")
@@ -733,7 +735,7 @@ def request_project_checks(author: str, task_id: str, commands: list[list[str]],
 
 def request_review_checks(author: str, snapshot_id: str, commands: list[list[str]], reason: str) -> dict:
     """Queue exact controller checks and a no-edit review obligation."""
-    from .. import bump_planner as bump_project_checks
+    from ..bump import bump_planner as bump_project_checks
     author = _author(author)
     if PROFILE != "critic" or not isinstance(reason, str) or not reason.strip() or len(reason) > 4000: raise ValueError("critic review and a reason are required")
     with tasks.transaction(FORUM_DIR) as state:
@@ -746,7 +748,7 @@ def request_review_checks(author: str, snapshot_id: str, commands: list[list[str
             raise ValueError("critic snapshot or reviewer is stale")
         requested = bump_project_checks.add_to_state(state, commands, author, snapshot_id=snapshot_id)
         if (snapshot.get("passed") and all(command in snapshot.get("required_project_checks", []) for command in requested)):
-            from .. import bump_verification
+            from ..bump import bump_verification
             bump_verification.require_project_check_receipts(state, snapshot)
             return {"task_ids": [], "commands": requested, "status": "already_satisfied"}
         tid = "review-check-" + tasks.digest([snapshot_id, requested])[:16]
@@ -828,7 +830,7 @@ def submit_migration_verdict(author: str, snapshot_id: str, approved: bool, reas
         if queued and (approved or not queued <= set(reopen)):
             raise ValueError("unresolved review repair tasks must all be included in a rejection verdict")
         if approved:
-            from .. import bump_verification
+            from ..bump import bump_verification
             bump_verification.require_project_check_receipts(state, snapshot)
             snapshot_hash = hashlib.sha256(json.dumps({k: v for k, v in snapshot.items() if k != "sha256"},
                 sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()

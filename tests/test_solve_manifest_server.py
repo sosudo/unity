@@ -12,9 +12,11 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from unity import solve_state
+from unity.solve import solve_state
 from unity.forum import solve_server as server
-from unity.solve_spec import RepresentationRepairRequest
+from unity.solve import solve_spec
+
+RepresentationRepairRequest = solve_spec.RepresentationRepairRequest
 
 
 class ManifestServerTests(unittest.TestCase):

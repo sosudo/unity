@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import bump_workspace as bump_jobs, bump_spawn as bump_processes
+from unity.bump import bump_workspace as bump_jobs, bump_spawn as bump_processes
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux procfs")

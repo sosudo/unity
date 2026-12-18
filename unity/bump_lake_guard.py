@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import bump_workspace as bump_jobs
+from .bump import bump_workspace as bump_jobs
 from .core import workspace as guard
 from .core.workspace import _command_index
 

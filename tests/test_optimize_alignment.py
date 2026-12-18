@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_metrics as metrics, optimize_tasks as tasks, optimize_workflow as workflow
+from unity.optimize import (
+    optimize_metrics as metrics, optimize_tasks as tasks, optimize_workflow as workflow,
+)
 from tests import test_optimize_workflow_lifecycle as lifecycle
 
 

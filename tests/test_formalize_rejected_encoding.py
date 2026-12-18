@@ -5,7 +5,9 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_contract as contract, formalize_representation as review, formalize_state as state
+from unity.formalize import (
+    formalize_contract as contract, formalize_representation as review, formalize_state as state,
+)
 from test_formalize_manifest_repair import ManifestStateFixture, output
 
 

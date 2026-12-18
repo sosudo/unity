@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import formalize_workspace as formalize_jobs
+from .formalize import formalize_workspace as formalize_jobs
 from .core import workspace as guard
 from .core.workspace import _command_index
 

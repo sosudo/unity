@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from unity.config import Paths
-from unity import bump_orchestrator, bump_runtime, bump_spawn
+from unity.bump import bump_orchestrator, bump_runtime, bump_spawn
 from unity.config import Agent, Roster
 
 
@@ -26,7 +26,7 @@ class BumpUvRuntimeTests(unittest.TestCase):
         self.paths = Paths.from_unity_dir(Path(temporary.name).resolve() / ".unity")
 
     def runtime(self, run="run-1", agent="Luna1"):
-        with patch("unity.bump_runtime.shutil.which", return_value=None):
+        with patch("unity.bump.bump_runtime.shutil.which", return_value=None):
             return bump_runtime._agent_runtime_env(
                 self.paths, {"run_id": run, "phase": "formalizing"}, agent,
                 task_id="target-1",

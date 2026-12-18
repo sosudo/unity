@@ -25,12 +25,16 @@ from typing import Annotated, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from .. import artifacts, solve_contract, solve_state, worktree
-from ..solve_spec import SemanticReview, RepresentationRepairRequest, RepresentationReview, SourceDiagnosis
-from .. import solve_representation, solve_spec as solve_files
-from ..solve_spec import normalize_outputs
+from .. import artifacts, worktree
+from ..solve import solve_contract, solve_state, solve_spec as solve_files, solve_representation
 from . import server as discussion
 from ..core import server as _server_core
+
+SemanticReview = solve_files.SemanticReview
+RepresentationRepairRequest = solve_files.RepresentationRepairRequest
+RepresentationReview = solve_files.RepresentationReview
+SourceDiagnosis = solve_files.SourceDiagnosis
+normalize_outputs = solve_files.normalize_outputs
 
 _hooks = sys.modules[__name__]
 
@@ -112,7 +116,7 @@ def _submit_formal_commit(
     obsolete_files: list[dict] | None = None,
     submission_context: dict | None = None,
 ) -> dict:
-    from .. import solve_workspace as solve_cache, solve_spec as solve_files
+    from ..solve import solve_workspace as solve_cache, solve_spec as solve_files
     return _server_core._submit_formal_commit(
         _hooks, solve_cache, solve_files, solve_contract, solve_state, strategy_id, author, task_id,
         commit_sha, notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
@@ -274,7 +278,7 @@ def claim_strategy(strategy_id: str, author: str) -> dict:
 def reserve_files(author: str, task_id: str, paths: list[str],
                   share_with: list[str] | None = None) -> dict:
     """Reserve task files; only the owning task can explicitly grant other tasks sharing."""
-    from .. import solve_spec as solve_files
+    from ..solve import solve_spec as solve_files
     return _server_core.reserve_files(_hooks, solve_files, author, task_id, paths, share_with)
 
 
@@ -1271,7 +1275,8 @@ def validate_chunks() -> dict:
     draft_path = os.getenv("UNITY_SOLVE_DRAFT_PATH", "")
     if not draft_path:
         raise ValueError("validate_chunks requires an assigned chunking draft path")
-    from ..solve_formal_runtime import validate_chunking_draft
+    from ..solve import solve_formal_runtime
+    validate_chunking_draft = solve_formal_runtime.validate_chunking_draft
     from ..config import Paths
 
     paths = Paths.from_unity_dir(_root() / ".unity")

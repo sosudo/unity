@@ -5,12 +5,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from unity import bump_representation as bump_report, bump_state as state
-from unity import bump_project
-from unity.bump_spec import SemanticReview
-from unity.bump_spec import digest
+from unity.bump import bump_representation as bump_report, bump_state as state, bump_project, bump_spec
 import test_bump_manifest_repair as manifest_fixture
 from test_bump_manifest_repair import informal_dag, machine_snapshot, semantic_evidence
+
+SemanticReview = bump_spec.SemanticReview
+digest = bump_spec.digest
 
 
 class FeedbackFixture(manifest_fixture.ManifestStateFixture):

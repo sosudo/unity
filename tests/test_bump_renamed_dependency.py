@@ -5,7 +5,7 @@ from copy import deepcopy
 from unittest.mock import AsyncMock, patch
 import unittest
 
-from unity import bump_tasks, bump_verification
+from unity.bump import bump_tasks, bump_verification
 from unity.forum import bump_workflow_server as forum
 import test_bump_workflow_runtime as runtime
 
@@ -175,7 +175,7 @@ class RenamedDependencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(old, self.controller.state()['tasks'][current]['dependencies'])
 
     async def test_state_change_after_rename_proof_fails_closed(self):
-        from unity import bump_workflow
+        from unity.bump import bump_workflow
         old, current, _, _ = await self.blocked_fixture()
         original = bump_workflow.accepted_rename_paths
         def changing(root, state, task):

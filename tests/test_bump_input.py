@@ -7,7 +7,13 @@ import unittest
 
 from unity import artifacts
 from unity.config import Paths
-from unity.bump_spec import bump_paths, require_source_matches, scope_bytes, snapshot_sources, source_matches
+from unity.bump import bump_spec
+
+bump_paths = bump_spec.bump_paths
+require_source_matches = bump_spec.require_source_matches
+scope_bytes = bump_spec.scope_bytes
+snapshot_sources = bump_spec.snapshot_sources
+source_matches = bump_spec.source_matches
 
 
 class BumpInputTests(unittest.TestCase):

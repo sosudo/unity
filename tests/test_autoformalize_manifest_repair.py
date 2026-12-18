@@ -9,9 +9,12 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from unity import autoformalize_contract as contract, autoformalize_state as state
-from unity import autoformalize_contract, autoformalize_representation, autoformalize_state
-from unity.autoformalize_spec import digest
+from unity.autoformalize import (
+    autoformalize_contract as contract, autoformalize_state as state, autoformalize_contract,
+    autoformalize_representation, autoformalize_state, autoformalize_spec,
+)
+
+digest = autoformalize_spec.digest
 
 
 def formal_fixture(candidate, chunks, *, requirements=None, contract=None):

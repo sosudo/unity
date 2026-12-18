@@ -13,10 +13,12 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from unity import bump_state
+from unity.bump import bump_state
 from unity.forum import bump_server as server
-from unity.bump_spec import RepresentationRepairRequest
+from unity.bump import bump_spec
 from test_bump_manifest_repair import ManifestStateFixture
+
+RepresentationRepairRequest = bump_spec.RepresentationRepairRequest
 
 
 class ManifestServerTests(unittest.TestCase):

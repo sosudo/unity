@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import bump_inventory as inventory, bump_migration as migration
-from unity import bump_runtime as runtime
+from unity.bump import bump_inventory as inventory, bump_migration as migration, bump_runtime as runtime
 from test_bump_migration_checks import declaration, lean_name, report
 
 

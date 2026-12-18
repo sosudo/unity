@@ -7,11 +7,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import bump_bootstrap, bump_migration, bump_representation as bump_report, bump_project as bump_scope
-from unity.bump_spec import bump_paths
+from unity.bump import (
+    bump_bootstrap, bump_migration, bump_representation as bump_report, bump_project as bump_scope,
+    bump_spec,
+)
 from unity.config import Paths
 import test_bump_command as existing
 from test_bump_migration_checks import baseline as migration_baseline
+
+bump_paths = bump_spec.bump_paths
 
 
 class ProjectScopeCommandTests(unittest.IsolatedAsyncioTestCase):

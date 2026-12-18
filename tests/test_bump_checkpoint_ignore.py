@@ -6,7 +6,8 @@ import json
 import unittest
 
 import test_bump_worktree_preservation as preservation
-from unity import artifacts, bump_representation, bump_state
+from unity import artifacts
+from unity.bump import bump_representation, bump_state
 from unity.forum import bump_server
 
 

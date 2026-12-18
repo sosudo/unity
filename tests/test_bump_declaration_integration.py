@@ -15,12 +15,10 @@ import unittest
 from unittest.mock import patch
 
 from unity import artifacts
-from unity import bump_bootstrap as bootstrap
-from unity import bump_contract as contract
-from unity import bump_representation as report
-from unity import bump_runtime as runtime
-from unity import bump_state as state
-from unity.commands.bump import _accept_current_critic, _prepare_critic_snapshot
+from unity.bump import (
+    bump_bootstrap as bootstrap, bump_contract as contract, bump_representation as report,
+    bump_runtime as runtime, bump_state as state, _accept_current_critic, _prepare_critic_snapshot,
+)
 from unity.forum import bump_server as server
 import test_bump_declaration_native as native_fixture
 

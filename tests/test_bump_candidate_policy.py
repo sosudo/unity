@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import bump_spec as files, bump_runtime as runtime
+from unity.bump import bump_spec as files, bump_runtime as runtime
 from test_bump_manifest_repair import project_baseline
 
 
@@ -45,7 +45,7 @@ class CandidateProjectPolicyTests(unittest.TestCase):
              patch.object(runtime, "require_source_matches"), \
              patch.object(runtime, "_candidate_preflight", return_value=[]), \
              patch.object(runtime.bump_state, "candidate_is_current", return_value=True), \
-             patch("unity.bump_project.require_pinned_inputs"), \
+             patch("unity.bump.bump_project.require_pinned_inputs"), \
              patch.object(runtime.worktree, "verify_candidate_commit", return_value="c" * 40), \
              patch.object(runtime, "_git", return_value=SimpleNamespace(returncode=0, stdout="fixture patch")) as git, \
              patch.object(files, "immutable_git_paths", return_value={"changed_paths": ["lakefile.lean"], "deleted_paths": []}), \

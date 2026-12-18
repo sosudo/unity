@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from unity import bump_setup, bump_tasks, bump_verification, bump_workflow
+from unity.bump import bump_setup, bump_tasks, bump_verification, bump_workflow
 
 
 class WorkflowRecoveryTests(unittest.IsolatedAsyncioTestCase):

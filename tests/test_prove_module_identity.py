@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import blueprint, candidate_review, prove_contract, prove_state
+from unity import blueprint, candidate_review
+from unity.prove import prove_contract, prove_state
 
 
 def lean_name(name):

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import bump_contract as contract
+from unity.bump import bump_contract as contract
 
 
 class DependencyNameTests(unittest.TestCase):

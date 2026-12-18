@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, patch
 import asyncclick as click
 from asyncclick.testing import CliRunner
 
-from unity import bump_state as state, bump_bootstrap
-from unity.commands import bump as command
+from unity.bump import bump_state as state, bump_bootstrap
+from unity import bump as command
 from unity.config import Paths
 from test_bump_manifest_repair import ManifestStateFixture, machine_snapshot, semantic_evidence
 

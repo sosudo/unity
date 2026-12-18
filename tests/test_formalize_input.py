@@ -7,9 +7,13 @@ import unittest
 
 from unity import artifacts
 from unity.config import Paths
-from unity.formalize_spec import (
-    formalize_paths, require_source_matches, scope_bytes, snapshot_sources, source_matches,
-)
+from unity.formalize import formalize_spec
+
+formalize_paths = formalize_spec.formalize_paths
+require_source_matches = formalize_spec.require_source_matches
+scope_bytes = formalize_spec.scope_bytes
+snapshot_sources = formalize_spec.snapshot_sources
+source_matches = formalize_spec.source_matches
 
 
 class FormalizeInputTests(unittest.TestCase):

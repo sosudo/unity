@@ -11,7 +11,8 @@ import re
 from fastmcp import FastMCP
 from pydantic import StrictFloat, StrictInt, StrictStr
 
-from .. import artifacts, optimize_tasks as tasks
+from .. import artifacts
+from ..optimize import optimize_tasks as tasks
 from . import server as discussion
 
 FORUM_DIR = Path("forum")
@@ -452,7 +453,7 @@ def record_measurement(author: str, chunk_id: str, raw_value: ScoreValue,
                        baseline: bool = False, assignment_id: str = "", units: str | None = None,
                        comparison_judgment: dict | None = None) -> dict:
     """Retain optional worker advice. Verification owns authoritative scoring."""
-    from .. import optimize_metrics
+    from ..optimize import optimize_metrics
     author = _author(author)
     _judgment(comparison_judgment)
     state = tasks.load(FORUM_DIR)
@@ -496,7 +497,7 @@ def record_current_measurement(author: str, chunk_id: str, raw_value: ScoreValue
                                evidence_kind: str = "agent_judged", units: str | None = None,
                                comparison_judgment: dict | None = None) -> dict:
     """Retain current-source advice without publishing an authoritative score."""
-    from .. import optimize_metrics, optimize_verification
+    from ..optimize import optimize_metrics, optimize_verification
     _profile("optimizing")
     author = _author(author)
     _judgment(comparison_judgment)

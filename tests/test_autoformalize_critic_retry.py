@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, patch
 import asyncclick as click
 from asyncclick.testing import CliRunner
 
-from unity import autoformalize_state as state
-from unity.commands import autoformalize as command
+from unity.autoformalize import autoformalize_state as state
+from unity import autoformalize as command
 from unity.config import Paths
 from test_autoformalize_manifest_repair import ManifestStateFixture, machine_snapshot, semantic_evidence
 

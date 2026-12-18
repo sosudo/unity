@@ -10,7 +10,9 @@ from threading import Event
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from unity import bump_advisory_cache as cache, bump_tasks, bump_workflow, bump_orchestrator as bump_worktree
+from unity.bump import (
+    bump_advisory_cache as cache, bump_tasks, bump_workflow, bump_orchestrator as bump_worktree,
+)
 import test_bump_workflow_runtime as runtime
 
 
@@ -274,7 +276,7 @@ class AdvisoryRoleTests(unittest.IsolatedAsyncioTestCase):
 class AdvisoryColdIntegrationTests(unittest.TestCase):
     def test_stale_worker_success_is_rejected_by_cold_controller(self):
         from types import SimpleNamespace
-        from unity import bump_verification
+        from unity.bump import bump_verification
         from unity.forum import bump_workflow_server as forum
         lake = Path(os.environ['UNITY_BUMP_TEST_LAKE']).resolve()
         with tempfile.TemporaryDirectory(prefix='advisory-real-lean-') as directory:

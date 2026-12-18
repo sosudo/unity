@@ -9,10 +9,12 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from unity import formalize_contract as contract, formalize_state as state
-from unity import formalize_contract, formalize_representation, formalize_state
-from unity import formalize_project
-from unity.formalize_spec import digest
+from unity.formalize import (
+    formalize_contract as contract, formalize_state as state, formalize_contract,
+    formalize_representation, formalize_state, formalize_project, formalize_spec,
+)
+
+digest = formalize_spec.digest
 
 
 def project_baseline():

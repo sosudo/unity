@@ -13,8 +13,10 @@ from unittest.mock import AsyncMock, patch
 from fastmcp.exceptions import ToolError
 
 from unity import optimize_mcp_bridge as bridge
-from unity import optimize_metrics as metrics, optimize_tasks as tasks
-from unity import optimize_verification as verification, optimize_worktree
+from unity.optimize import (
+    optimize_metrics as metrics, optimize_tasks as tasks, optimize_verification as verification,
+    optimize_worktree,
+)
 from unity.forum import optimize_server
 
 
@@ -69,7 +71,7 @@ class OptimizeMcpScorePolicyTests(unittest.IsolatedAsyncioTestCase):
         }
         self.external = AsyncMock(return_value=(SimpleNamespace(content=[]), ""))
         self.enterContext(patch.object(bridge, "_external_call", self.external))
-        self.enterContext(patch("unity.optimize_workflow.mcp_servers", side_effect=self.servers))
+        self.enterContext(patch("unity.optimize.optimize_workflow.mcp_servers", side_effect=self.servers))
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.root, text=True,

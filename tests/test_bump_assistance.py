@@ -5,7 +5,7 @@ import time
 from unittest.mock import AsyncMock, patch
 import unittest
 
-from unity import bump_tasks, bump_workflow
+from unity.bump import bump_tasks, bump_workflow
 from unity.forum import bump_workflow_server as forum
 import test_bump_workflow_runtime as runtime
 

@@ -8,8 +8,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import bump_contract as contract, bump_spec as bump_files, bump_project as project
-from unity import bump_project as scope, bump_workspace
+from unity.bump import (
+    bump_contract as contract, bump_spec as bump_files, bump_project as project, bump_project as scope,
+    bump_workspace,
+)
 from test_bump_project import git, inventory, record
 
 
@@ -193,7 +195,7 @@ class LibraryScopeTests(unittest.TestCase):
                 self.assertTrue(any(row["code"] == "project_scope_violation" for row in issues))
 
     def test_file_reservations_cannot_claim_frozen_auxiliary(self):
-        from unity import bump_state
+        from unity.bump import bump_state
         baseline = self.capture()
 
         @contextmanager

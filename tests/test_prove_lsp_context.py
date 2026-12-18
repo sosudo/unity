@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from asyncclick.testing import CliRunner
 
-from unity import prove_mcp, prove_runtime, prove_state
+from unity.prove import prove_mcp, prove_runtime, prove_state
 from unity.commands import mcp as mcp_command
-from unity.commands import prove as prove_command
+from unity import prove as prove_command
 
 
 def server_specs():
@@ -157,9 +157,9 @@ class ShellBridgeBindingTests(unittest.IsolatedAsyncioTestCase):
             for module, name in [
                 ('unity.orchestrator', 'build_mcp'),
                 ('unity.orchestrator', 'build_solve_mcp'),
-                ('unity.bump_orchestrator', 'build_bump_mcp'),
-                ('unity.formalize_orchestrator', 'build_formalize_mcp'),
-                ('unity.autoformalize_orchestrator', 'build_autoformalize_mcp'),
+                ('unity.bump.bump_orchestrator', 'build_bump_mcp'),
+                ('unity.formalize.formalize_orchestrator', 'build_formalize_mcp'),
+                ('unity.autoformalize.autoformalize_orchestrator', 'build_autoformalize_mcp'),
             ]:
                 stack.enter_context(patch(module + '.' + name, return_value=self.specs))
             stack.enter_context(patch('fastmcp.Client', factory))

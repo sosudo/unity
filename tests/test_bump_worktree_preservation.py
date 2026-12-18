@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import artifacts, bump_representation, bump_state
-from unity import bump_orchestrator as worktree
+from unity import artifacts
+from unity.bump import bump_representation, bump_state, bump_orchestrator as worktree
 from unity.forum import bump_server
 
 

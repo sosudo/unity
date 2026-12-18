@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import formalize_contract as contract, formalize_project as project
+from unity.formalize import formalize_contract as contract, formalize_project as project
 
 
 def git(root, *args):

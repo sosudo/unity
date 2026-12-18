@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import re
+from copy import deepcopy
 from pathlib import Path
 
 # Shared regular expressions. Each pipeline module keeps its own name for each one.
@@ -587,3 +588,74 @@ def validate(delta, root: Path, baseline: dict, inspection: dict | None, *, fina
     except (OSError, ValueError, delta.subprocess.CalledProcessError) as exc:
         issues.append("cannot verify existing-project changes: " + str(exc))
     return issues
+
+
+class Delta:
+    """Compare the proposed source with the original source."""
+
+    _DECL = DECL
+    _COMMAND = COMMAND
+    _ENV_MUTATION = ENV_MUTATION
+
+    def is_changes(self, baseline: dict | None) -> bool:
+        """Tell if the baseline uses the change-focused policy (version 2)."""
+        return isinstance(baseline, dict) and baseline.get("version") == 2 and baseline.get("policy") == self.POLICY
+
+    def apply(self, root: Path, layout: dict, baseline: dict, tasks=None) -> dict:
+        """Give a copy of the layout with the change-focused verification modules."""
+        return {**copy.deepcopy(layout), "project_scope": "changes",
+                "verification_modules": self.verification_modules(root, baseline, layout, tasks),
+                "editable_modules": copy.deepcopy(layout["modules"]),
+                "scope_sha256": baseline["sha256"]}
+
+    def _masked(self, text: str) -> str:
+        """Replace comments and strings with spaces. Keep the offsets. Reject syntax that has no end."""
+        return masked(text)
+
+    def _import_insertion(self, original: str, offset: int, addition: str) -> bool:
+        """Tell if new header imports come before the old commands. Native contexts examine them again."""
+        return import_insertion(self, original, offset, addition)
+
+    def _original_bytes(self, root: Path, baseline: dict, name: str) -> bytes:
+        """Read one original input from the baseline Git commit and make sure that its hash is correct."""
+        project = self.project
+        return original_bytes(self, root, baseline, name, project=project)
+
+    def _receipt_identity(self, baseline: dict, module: str) -> dict:
+        """Give the identity fields that an original-context receipt must contain."""
+        project = self.project
+        contract = self.contract
+        return {"version": 1, "policy": self.POLICY, "head": baseline["head"], "module": module,
+                "files_sha256": project._digest(baseline["files"]), "environment": baseline["environment"],
+                "inspector_policy_sha256": contract.policy_hash()}
+
+    def _receipt_valid(self, receipt: dict, baseline: dict, module: str) -> bool:
+        """Tell if a sealed original-context receipt agrees with the baseline and the module."""
+        project = self.project
+        return receipt_valid(self, receipt, baseline, module, project=project)
+
+    def bind_scope(self, root: Path | None, baseline: dict, dag: dict) -> dict:
+        """Bind the baseline scope to the exact existing targets of a plan."""
+        project = self.project
+        return bind_scope(self, root, baseline, dag, project=project)
+
+    def require_source_edits(self, root: Path, baseline: dict, *, allowed_new_paths=()) -> None:
+        """Protect each old command. Permit new declarations at the end, or new bodies for selected targets.
+
+    Unsupported source syntax causes a failure. It does not give rights to edit the full file.
+    The native comparison of signatures and bodies stays the authority after this check.
+    """
+        return require_source_edits(self, root, baseline, allowed_new_paths=allowed_new_paths)
+
+    def validate(self, root: Path, baseline: dict, inspection: dict | None = None, *, final=False,
+                 allowed_new_paths=(), allowed_incomplete_declarations=(), claimed_declarations=None,
+                 allowed_incomplete_files=None) -> list[str]:
+        """Give the list of preservation problems for the current change-focused project."""
+        contract = self.contract
+        project = self.project
+        return validate(self, root, baseline, inspection, final=final,
+                              allowed_new_paths=allowed_new_paths,
+                              allowed_incomplete_declarations=allowed_incomplete_declarations,
+                              claimed_declarations=claimed_declarations,
+                              allowed_incomplete_files=allowed_incomplete_files,
+                              contract=contract, project=project)

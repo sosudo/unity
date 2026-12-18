@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import bump_preparation as prep
+from unity.bump import bump_preparation as prep
 
 
 class PreparationTests(unittest.TestCase):

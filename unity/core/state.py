@@ -3259,3 +3259,136 @@ def initialize_source(hooks, pipeline, forum_dir: Path, problem_sha256: str, mai
         elif project_baseline is not None and state.get("project_baseline") != project_baseline:
             raise ValueError("continuation cannot replace the original project baseline")
     return hooks.load_state(forum_dir)
+
+
+class State:
+    """Store task progress and record decisions for the active pipeline."""
+
+    _attempted = staticmethod(_attempted)
+    _clear_manifest_repairs = staticmethod(_clear_manifest_repairs)
+    _dependent_closure = staticmethod(_dependent_closure)
+    _event = staticmethod(_event)
+    _id = staticmethod(_id)
+    _invalidate_review = staticmethod(_invalidate_review)
+    _key = staticmethod(_key)
+    _live_repair_ids = staticmethod(_live_repair_ids)
+    _reference_list = staticmethod(_reference_list)
+    _report_digest = staticmethod(_report_digest)
+    _source_obligations = staticmethod(_source_obligations)
+    _strategy_keys = staticmethod(_strategy_keys)
+    _task_dependencies = staticmethod(_task_dependencies)
+    _text = staticmethod(_text)
+    _yield_record = staticmethod(_yield_record)
+    author_key = staticmethod(author_key)
+    chunking_attempt_count = staticmethod(chunking_attempt_count)
+    events_after = staticmethod(events_after)
+    failure_state_context = staticmethod(failure_state_context)
+    has_yielded = staticmethod(has_yielded)
+    open_source_issues = staticmethod(open_source_issues)
+    participates = staticmethod(participates)
+    pending_replan = staticmethod(pending_replan)
+    source_issues_blocking_task = staticmethod(source_issues_blocking_task)
+    candidate_is_current = candidate_is_current
+    _FAILURE_OBSERVATION_FIELDS = (
+        "main_sha", "contract_sha256", "environment_sha256", "source_sha256", "policy_sha256",
+    )
+    matching_failed_candidate = matching_failed_candidate
+    claim_source_issue = claim_source_issue
+    mark_source_issue_unresolved = mark_source_issue_unresolved
+    recover_source_repairs = recover_source_repairs
+    repair_digest = repair_digest
+    release_author_claims = release_author_claims
+    publish_finding = publish_finding
+    report_obstacle = report_obstacle
+    ask_question = ask_question
+    answer_question = answer_question
+    begin_chunking_attempt = begin_chunking_attempt
+    _record_chunking_outcome = _record_chunking_outcome
+    record_chunking_feedback = record_chunking_feedback
+    record_chunking_exhausted = record_chunking_exhausted
+    save_chunking_draft = save_chunking_draft
+    _replan_input = _replan_input
+    _queue_replan = _queue_replan
+    request_rechunk = request_rechunk
+    begin_replan = begin_replan
+    initialize_informal_plan = initialize_informal_plan
+    current_manifest_repairs = current_manifest_repairs
+    _record_manifest_repair = _record_manifest_repair
+    _record_encoding_repair = _record_encoding_repair
+    _reconcile_rejected_representation = _reconcile_rejected_representation
+    begin_manifest_repair_attempt = begin_manifest_repair_attempt
+    finish_manifest_repair_attempt = finish_manifest_repair_attempt
+    mark_manifest_repair_exhausted = mark_manifest_repair_exhausted
+    preflight_formal_submission = preflight_formal_submission
+    interface_available = interface_available
+    repair_available_to = repair_available_to
+    _rejection_identity = _rejection_identity
+    _failure_progress = _failure_progress
+    snapshot_attempt = snapshot_attempt
+    task_available_to = task_available_to
+    _record_yield = _record_yield
+    yield_task = yield_task
+    record_worker_yield = record_worker_yield
+    _representation_submission_context = _representation_submission_context
+    defer_formal_merge = defer_formal_merge
+    record_round_end = record_round_end
+    reopen_after_machine_failure = reopen_after_machine_failure
+    _current_snapshot = _current_snapshot
+    begin_critic = begin_critic
+    complete_critic_review = complete_critic_review
+
+    def _write_unlocked(self, forum_dir: Path, state: dict) -> None:
+        return _write_unlocked(self, self.PIPELINE, forum_dir, state)
+
+    def transaction(self, forum_dir: Path) -> Iterator[dict]:
+        return transaction(self, self.PIPELINE, forum_dir)
+
+    def source_reference_ids(self, state: dict) -> set[str]:
+        """Named accessor for source-reference identifiers used by worker routing."""
+        return self.source_refs(state)
+
+    candidate_failure_key = candidate_failure_key
+
+    def _known_anchors(self, state: dict) -> set[str]:
+        return self.source_refs(state) | {item["id"] for item in
+            (state["formalization"].get("spec") or {}).get("anchors", [])}
+
+    def set_phase(self, forum_dir: Path, phase: str, *, reason: str = "") -> dict:
+        return set_phase(self, self.PIPELINE, forum_dir, phase, reason=reason)
+
+    def finish_chunking_attempt(self,
+        forum_dir: Path,
+        attempt_id: str,
+        *,
+        succeeded: bool,
+        reason: str = "",
+        chunk_count: int = 0,
+    ) -> dict:
+        """Record an execution failure; success belongs to atomic plan publication."""
+        if succeeded:
+            raise ValueError("chunking success is recorded only by plan publication")
+        with self.transaction(forum_dir) as state:
+            return self._record_chunking_outcome(state, attempt_id, succeeded=False,
+                                            reason=reason, chunk_count=chunk_count)
+
+    def _contract_digest(self, contract: dict) -> str:
+        return self.digest({key: value for key, value in contract.items() if key not in {"sha256", "artifact_id"}})
+
+    def _validate_requirements(self, requirements, tasks: dict, source_refs: set[str]) -> list[dict]:
+        return self.normalize_requirements(requirements, tasks, source_refs)
+
+    def ready_formal_tasks(self, state: dict) -> list[dict]:
+        tasks = state.get("formal_tasks", {})
+        return [task for task in tasks.values() if self.task_ready(state, task)]
+
+    def source_refs(self, state: dict) -> set[str]:
+        """The exact supplied documents a formalization must cover."""
+        return {item["ref_id"] for item in self.formal_source(state).get("source_refs", [])}
+
+    def prepare_informal_plan(self, state: dict, dag: dict, *, main_sha: str, contract: dict,
+                              attempt_id: str | None = None) -> dict:
+        """Prepare the new plan without a change to the saved state."""
+        return prepare_informal_plan(
+            self, self.PIPELINE, state, dag, main_sha=main_sha, contract=contract,
+            attempt_id=attempt_id,
+        )

@@ -2,7 +2,7 @@
 from copy import deepcopy
 import unittest
 
-from unity import bump_inventory, bump_planner, bump_spec
+from unity.bump import bump_inventory, bump_planner, bump_spec
 from test_bump_inventory import fixture_index, fixture_source, name_ast
 
 

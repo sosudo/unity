@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from unity import bump_workspace as bump_jobs, bump_state
+from unity.bump import bump_workspace as bump_jobs, bump_state
 from unity.forum import autoformalize_server, bump_server, web
 
 

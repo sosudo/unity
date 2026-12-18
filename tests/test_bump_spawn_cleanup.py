@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
-from unity import bump_spawn
+from unity.bump import bump_spawn
 
 
 _SERVER_SCRIPT = r'''import os, pathlib, subprocess, sys, time

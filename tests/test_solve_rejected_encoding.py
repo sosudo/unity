@@ -5,7 +5,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from unity import solve_contract as contract, solve_representation as review, solve_state as state
+from unity.solve import solve_contract as contract, solve_representation as review, solve_state as state
 from test_solve_manifest_repair import ManifestStateFixture, output
 
 

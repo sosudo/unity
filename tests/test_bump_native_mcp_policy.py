@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from openai_codex.types import ReasoningEffort
-from unity import bump_spawn
+from unity.bump import bump_spawn
 from unity.forum import bump_server, bump_workflow_server
 from unity.config import Agent
 

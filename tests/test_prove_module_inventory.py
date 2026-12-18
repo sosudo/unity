@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import blueprint, candidate_review, prove_contract
+from unity import blueprint, candidate_review
+from unity.prove import prove_contract
 
 
 class ProveModuleInventoryTests(unittest.TestCase):

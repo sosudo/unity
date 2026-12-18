@@ -112,7 +112,7 @@ class McpDiagnosticTests(unittest.IsolatedAsyncioTestCase):
         }))
         with fake.patched(), \
              patch("unity.config.load_paths", return_value=self.paths), \
-             patch("unity.solve_formal_orchestrator.build_solve_formal_mcp", return_value={"axle": self.spec}):
+             patch("unity.solve.solve_formal_orchestrator.build_solve_formal_mcp", return_value={"axle": self.spec}):
             return await CliRunner().invoke(
                 mcp_module.command, ["axle", "check", *(args or ["{}"])],
             )
@@ -255,7 +255,7 @@ class McpDiagnosticTests(unittest.IsolatedAsyncioTestCase):
                 client.call_tool.return_value = SimpleNamespace(content=[SimpleNamespace(text="existing path")])
                 with patch("unity.config.load_paths", return_value=self.paths), \
                      patch("unity.orchestrator.build_mcp", return_value={"axle": spec}), \
-                     patch("unity.solve_formal_orchestrator.build_solve_formal_mcp", return_value={"axle": spec}), \
+                     patch("unity.solve.solve_formal_orchestrator.build_solve_formal_mcp", return_value={"axle": spec}), \
                      patch.object(mcp_module, "_call_solve_stdio", new_callable=AsyncMock) as helper, \
                      patch("fastmcp.Client", return_value=client) as factory:
                     result = await CliRunner().invoke(mcp_module.command, ["axle", "check", "{}"])

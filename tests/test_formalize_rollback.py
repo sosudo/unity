@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_runtime as runtime
+from unity.formalize import formalize_runtime as runtime
 
 
 def git(root, *args):

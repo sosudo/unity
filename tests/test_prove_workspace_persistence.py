@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from unity import prove_runtime, prove_state
-from unity.commands import prove as command
+from unity.prove import prove_runtime, prove_state
+from unity import prove as command
 
 
 class ProveWorkspaceTests(unittest.IsolatedAsyncioTestCase):

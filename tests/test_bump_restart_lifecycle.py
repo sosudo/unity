@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from unity import bump_contract, bump_migration, bump_spawn, bump_state
+from unity.bump import bump_contract, bump_migration, bump_spawn, bump_state
 from test_bump_manifest_repair import informal_dag, machine_snapshot
 from test_bump_manifest_runtime import ManifestRuntimeSchedulingTests
 
@@ -358,7 +358,7 @@ class MigrationPlanStateTests(unittest.TestCase):
                         verification={"status": "provisional", "native_pending": True})
         snapshot = machine_snapshot(state)
         with patch.object(bump_contract, "_baseline_matches", return_value=True), \
-             patch("unity.bump_migration.validate_native_snapshot", side_effect=ValueError("native review incomplete")) as native:
+             patch("unity.bump.bump_migration.validate_native_snapshot", side_effect=ValueError("native review incomplete")) as native:
             with self.assertRaisesRegex(ValueError, "native review incomplete"):
                 bump_state._validate_snapshot_binding(state, snapshot, require_passed=True)
         native.assert_called_once_with(state, snapshot)
@@ -444,7 +444,7 @@ class OriginalUniverseCriticTests(unittest.TestCase):
     def test_original_approval_coverage_is_not_limited_to_repair_tasks(self):
         # Canned controller bindings isolate semantic coverage, not native proof.
         with patch.object(bump_contract, "_baseline_matches", return_value=True), \
-             patch("unity.bump_migration.validate_native_snapshot"):
+             patch("unity.bump.bump_migration.validate_native_snapshot"):
             result = bump_state.submit_critic_verdict(self.forum, "Critic", "approved", "Every original checked.",
                                                       review=self.review)
         self.assertEqual(result["state"]["formalization"]["status"], "approval_pending")
@@ -454,7 +454,7 @@ class OriginalUniverseCriticTests(unittest.TestCase):
         review = deepcopy(self.review)
         review["requirements"].pop()
         with patch.object(bump_contract, "_baseline_matches", return_value=True), \
-             patch("unity.bump_migration.validate_native_snapshot"):
+             patch("unity.bump.bump_migration.validate_native_snapshot"):
             with self.assertRaisesRegex(ValueError, "exact coverage"):
                 bump_state.submit_critic_verdict(self.forum, "Critic", "approved", "Incomplete review.", review=review)
 
@@ -462,7 +462,7 @@ class OriginalUniverseCriticTests(unittest.TestCase):
         review = deepcopy(self.review)
         review["requirements"][0]["declarations"] = []
         with patch.object(bump_contract, "_baseline_matches", return_value=True), \
-             patch("unity.bump_migration.validate_native_snapshot"):
+             patch("unity.bump.bump_migration.validate_native_snapshot"):
             with self.assertRaisesRegex(ValueError, "declaration references"):
                 bump_state.submit_critic_verdict(self.forum, "Critic", "approved", "Missing declaration.", review=review)
 
@@ -471,8 +471,10 @@ class EmptyModuleCriticTests(unittest.TestCase):
     """Saved controller-evidence gate tests; canned receipts are not native proof."""
 
     def setUp(self):
-        from unity.bump_migration import POLICY, coverage
-        from unity.bump_planner import empty_module_commands
+        from unity.bump import bump_migration, bump_planner
+        POLICY = bump_migration.POLICY
+        coverage = bump_migration.coverage
+        empty_module_commands = bump_planner.empty_module_commands
         self.index = {"occurrences": {}, "modules": {"Root": {"path": "Root.lean", "source_sha256": "b" * 64,
                      "occurrence_ids": [], "line_lengths": [14]}}}
         commands = empty_module_commands(self.index)

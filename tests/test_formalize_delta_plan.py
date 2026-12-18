@@ -4,8 +4,9 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_delta as delta, formalize_project as project
-from unity import formalize_runtime as runtime
+from unity.formalize import (
+    formalize_delta as delta, formalize_project as project, formalize_runtime as runtime,
+)
 from test_formalize_manifest_repair import informal_dag, project_baseline
 from test_formalize_command import changes_baseline
 from test_formalize_project import inventory, record

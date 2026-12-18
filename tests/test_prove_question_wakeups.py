@@ -8,9 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from unity import prove_runtime
+from unity.prove import prove_runtime
 from unity.forum import server
-from unity.prove_mcp import QuestionWakeups
+from unity.prove import prove_mcp
+
+QuestionWakeups = prove_mcp.QuestionWakeups
 
 
 def question(qid, to='Luna1', author='Terra1', chunk='goal', status='open'):
@@ -36,7 +38,7 @@ class QuestionsTests(unittest.TestCase):
             if operation == fcntl.LOCK_SH:
                 self.assertTrue(handle.readable(), 'NFS shared record locks need read access')
             return original_flock(handle, operation)
-        with patch('unity.prove_mcp.fcntl.flock', side_effect=nfs_flock):
+        with patch('unity.prove.prove_mcp.fcntl.flock', side_effect=nfs_flock):
             self.assertEqual(QuestionWakeups(self.forum).poll(self.state, self.agents, {}, {}),
                              [('Luna1', 'goal', 'q1', 'Terra1')])
 

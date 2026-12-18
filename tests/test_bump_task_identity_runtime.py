@@ -11,9 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import bump_migration as migration
-from unity import bump_planner as planner
-from unity import bump_runtime as runtime
+from unity.bump import bump_migration as migration, bump_planner as planner, bump_runtime as runtime
 from test_bump_migration_plan import migration_baseline
 
 

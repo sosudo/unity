@@ -8,8 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_workspace as jobs, optimize_metrics as metrics, optimize_tasks as tasks
-from unity import optimize_verification as verification, optimize_workflow as workflow
+from unity.optimize import (
+    optimize_workspace as jobs, optimize_metrics as metrics, optimize_tasks as tasks,
+    optimize_verification as verification, optimize_workflow as workflow,
+)
 from unity.forum import optimize_server as forum
 from unity.config import Agent, Roster
 
@@ -41,7 +43,7 @@ class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         mock = patch.object(jobs, "run", side_effect=self.fake_job)
         mock.start()
         self.addCleanup(mock.stop)
-        discover = patch("unity.optimize_workspace.discover", return_value={"modules": {"Example.lean": "Example"}, "unmatched": [], "issues": []})
+        discover = patch("unity.optimize.optimize_workspace.discover", return_value={"modules": {"Example.lean": "Example"}, "unmatched": [], "issues": []})
         discover.start()
         self.addCleanup(discover.stop)
         self.addCleanup(patch.stopall)

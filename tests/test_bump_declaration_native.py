@@ -15,13 +15,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import bump_bootstrap as bootstrap
-from unity import bump_contract as contract
-from unity import bump_migration as migration
-from unity import bump_preparation as preparation
-from unity import bump_state as state
-from unity.bump_spec import bump_paths
+from unity.bump import (
+    bump_bootstrap as bootstrap, bump_contract as contract, bump_migration as migration,
+    bump_preparation as preparation, bump_state as state, bump_spec,
+)
 from unity.config import Paths
+
+bump_paths = bump_spec.bump_paths
 
 
 class InstalledDeclarationMigrationTests(unittest.TestCase):

@@ -8,7 +8,7 @@ import unittest
 
 from asyncclick.testing import CliRunner
 from fastmcp import Client
-from unity import bump_tasks, bump_spawn
+from unity.bump import bump_tasks, bump_spawn
 from unity.commands import mcp as command
 from unity.config import Paths
 from unity.forum import bump_workflow_server as forum

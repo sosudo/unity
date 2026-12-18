@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from unity import formalize_spawn
+from unity.formalize import formalize_spawn
 from unity.forum import formalize_server
 from unity.config import Agent
 

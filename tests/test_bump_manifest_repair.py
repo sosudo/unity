@@ -9,10 +9,12 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from unity import bump_contract as contract, bump_state as state
-from unity import bump_contract, bump_representation, bump_state
-from unity import bump_project
-from unity.bump_spec import digest
+from unity.bump import (
+    bump_contract as contract, bump_state as state, bump_contract, bump_representation, bump_state,
+    bump_project, bump_spec,
+)
+
+digest = bump_spec.digest
 
 
 def project_baseline():

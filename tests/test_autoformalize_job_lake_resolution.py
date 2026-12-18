@@ -12,7 +12,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from unity import autoformalize_workspace as jobs, autoformalize_workspace as autoformalize_native
+from unity.autoformalize import (
+    autoformalize_workspace as jobs, autoformalize_workspace as autoformalize_native,
+)
 
 
 class JobLakeResolutionTests(unittest.TestCase):

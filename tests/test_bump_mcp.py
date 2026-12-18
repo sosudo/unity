@@ -31,13 +31,13 @@ class BumpMcpTests(unittest.IsolatedAsyncioTestCase):
             "unity.config.load_paths": {"return_value": self.paths},
             "fastmcp.Client": {"return_value": self.client},
             "fastmcp.client.transports.StdioTransport": {},
-            "unity.bump_orchestrator.build_bump_mcp": {
+            "unity.bump.bump_orchestrator.build_bump_mcp": {
                 "return_value": {"lean-lsp": {"command": "offline-only", "args": ["fixture"]}}},
             "unity.orchestrator.build_mcp": {"side_effect": AssertionError("generic external route")},
             "unity.orchestrator.build_solve_mcp": {"side_effect": AssertionError("solve route")},
-            "unity.autoformalize_orchestrator.build_autoformalize_mcp": {
+            "unity.autoformalize.autoformalize_orchestrator.build_autoformalize_mcp": {
                 "side_effect": AssertionError("autoformalize route")},
-            "unity.formalize_orchestrator.build_formalize_mcp": {
+            "unity.formalize.formalize_orchestrator.build_formalize_mcp": {
                 "side_effect": AssertionError("formalize route")},
             "subprocess.Popen": {"side_effect": AssertionError("real server forbidden")},
         }.items():

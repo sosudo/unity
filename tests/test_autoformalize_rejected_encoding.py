@@ -5,7 +5,10 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from unity import autoformalize_contract as contract, autoformalize_representation as review, autoformalize_state as state
+from unity.autoformalize import (
+    autoformalize_contract as contract, autoformalize_representation as review,
+    autoformalize_state as state,
+)
 from test_autoformalize_manifest_repair import ManifestStateFixture, output
 
 

@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from unity import bump_workspace as jobs, bump_workspace as bump_native
+from unity.bump import bump_workspace as jobs, bump_workspace as bump_native
 
 
 class JobLakeResolutionTests(unittest.TestCase):

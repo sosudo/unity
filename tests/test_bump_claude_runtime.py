@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import claude_agent_sdk
 
-from unity import bump_spawn
+from unity.bump import bump_spawn
 
 
 class ResultMessage:

@@ -13,10 +13,12 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from unity import formalize_state
+from unity.formalize import formalize_state
 from unity.forum import formalize_server as server
-from unity.formalize_spec import RepresentationRepairRequest
+from unity.formalize import formalize_spec
 from test_formalize_manifest_repair import ManifestStateFixture
+
+RepresentationRepairRequest = formalize_spec.RepresentationRepairRequest
 
 
 class ManifestServerTests(unittest.TestCase):

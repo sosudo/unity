@@ -6,7 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from . import blueprint, prove_contract, prove_contract as prove_source_scan
+from . import blueprint
 
 
 _DECL_HEAD_RE = re.compile(
@@ -102,6 +102,8 @@ def review_candidate(
 
     A frozen structural contract is required; printed types are diagnostic only.
     """
+    from .prove import prove_contract, prove_contract as prove_source_scan
+
     project_root = Path(project_root)
     issues: list[str] = []
     try:

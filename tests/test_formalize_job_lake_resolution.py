@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_workspace as jobs, formalize_workspace as formalize_native
+from unity.formalize import formalize_workspace as jobs, formalize_workspace as formalize_native
 
 
 class JobLakeResolutionTests(unittest.TestCase):

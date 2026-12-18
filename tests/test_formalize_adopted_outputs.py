@@ -11,8 +11,10 @@ from tests import test_formalize_project as project_tests
 from tests import test_formalize_delta_native as native_tests
 from tests.test_formalize_manifest_repair import output, machine_snapshot
 from tests.test_formalize_project import inventory, record
-from unity import formalize_contract as contract, formalize_state as state
-from unity import formalize_project as project, formalize_delta as delta, formalize_runtime as runtime
+from unity.formalize import (
+    formalize_contract as contract, formalize_state as state, formalize_project as project,
+    formalize_delta as delta, formalize_runtime as runtime,
+)
 
 
 class AdoptedOutputStateTests(manifest_tests.ManifestStateFixture):

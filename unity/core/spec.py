@@ -726,3 +726,43 @@ def require_source_matches(hooks, pipeline, paths, state: dict) -> None:
     if (not hooks.source_matches(paths, state)
             or hashlib.sha256(scope).hexdigest() != state.get("problem_sha256")):
         raise ValueError(f'{pipeline} sources or immutable UNITY.md scope changed; preserve this run and use a separate project copy for the new scope')
+
+
+class Spec:
+    """Check task specifications and file reservations."""
+
+    _known = staticmethod(_known)
+    _rows = staticmethod(_rows)
+    _task_map = staticmethod(_task_map)
+    _text = staticmethod(_text)
+    checked_inventory = staticmethod(checked_inventory)
+    digest = staticmethod(digest)
+    immutable_git_paths = staticmethod(immutable_git_paths)
+    informal_interpretation_hash = staticmethod(informal_interpretation_hash)
+    inventory_blockers = staticmethod(inventory_blockers)
+    library_declarations = staticmethod(library_declarations)
+    normalize_cleanup = staticmethod(normalize_cleanup)
+    normalize_paths = staticmethod(normalize_paths)
+    prerequisite_declarations = staticmethod(prerequisite_declarations)
+    record_candidate_reservations = staticmethod(record_candidate_reservations)
+    reservations = staticmethod(reservations)
+    task_spec_hash = staticmethod(task_spec_hash)
+    store_bytes = store_bytes
+
+    def source_digest(self, paths) -> str:
+        """Hash paths and exact bytes, detecting additions, removals and renames too."""
+        return self._digest({
+            path.relative_to(paths.unity / "source").as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in self._source_files(paths)
+        })
+
+    def snapshot_sources(self, paths) -> dict:
+        """Record a byte-preserving document bundle without changing the source tree."""
+        return snapshot_sources(self, self.PIPELINE, paths)
+
+    def source_matches(self, paths, state: dict) -> bool:
+        """Check the current input bytes against the source bound to this run."""
+        try:
+            return self.source_digest(paths) == (state.get("input_source") or {}).get("sha256")
+        except (OSError, ValueError):
+            return False

@@ -11,9 +11,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from unity import bump_setup, bump_tasks, bump_verification, bump_workflow
-from unity.bump_spawn import SpawnCleanupError
+from unity.bump import bump_setup, bump_tasks, bump_verification, bump_workflow, bump_spawn
 from unity.forum import bump_workflow_server as forum
+
+SpawnCleanupError = bump_spawn.SpawnCleanupError
 
 
 class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -528,7 +529,7 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
             launch.assert_not_called()
 
     async def test_existing_checkpoint_enables_initial_dispatch_barrier(self):
-        from unity import bump_spawn as bump_processes
+        from unity.bump import bump_spawn as bump_processes
         directory = self.paths.unity / "bump"
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "migration.json").write_text(json.dumps({"run_id": "test", "target_version": "v4.34.1"}))
@@ -2223,7 +2224,7 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(controller.state()["review"]["reviewer"], "Bob")
 
     async def test_child_recursion_keeps_same_roster_and_primary_review_contract(self):
-        from unity import bump_recursive
+        from unity.bump import bump_recursive
         child_root = self.temp / "child"
         child_root.mkdir()
         child_paths = bump_workflow.paths_for(child_root)

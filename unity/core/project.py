@@ -6,7 +6,8 @@ import copy
 import hashlib
 import json
 import re
-from pathlib import Path
+from copy import deepcopy
+from pathlib import Path, PurePosixPath
 
 
 def seal(project, value: dict) -> dict:
@@ -655,3 +656,128 @@ def require_writable_paths(scope, baseline: dict, paths) -> None:
             raise ValueError("not an eligible library source path: " + str(path))
         if path in baseline.get("files", {}) and path not in policy["editable_modules"]:
             raise ValueError("frozen auxiliary project source cannot be edited or claimed: " + path)
+
+
+class Project:
+    """Check the original project and the permitted scope of a change."""
+
+    def _digest(self, value: object) -> str:
+        """Give the SHA-256 hash of the canonical JSON text of the value."""
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False).encode()).hexdigest()
+
+    def _seal(self, value: dict) -> dict:
+        """Give a deep copy of the value with a new "sha256" field."""
+        return seal(self, value)
+
+    def _git(self, root: Path, *args: str) -> str:
+        """Run one Git command in the root directory. Give its stripped output. If it fails, raise ValueError."""
+        return git(self, root, *args)
+
+    def _safe_path(self, value: str) -> bool:
+        """Tell if the value is a relative project path outside the runtime directories."""
+        path = Path(value)
+        return bool(value) and not path.is_absolute() and ".." not in path.parts and not any(
+            part in self._RUNTIME for part in path.parts)
+
+    def _tracked(self, root: Path) -> list[str]:
+        """Give the sorted safe paths that Git tracks."""
+        return sorted(name for name in self._git(root, "ls-files", "-z").split("\0")
+                      if name and self._safe_path(name))
+
+    def _require_clean(self, root: Path) -> None:
+        """Make sure that all user work is unchanged. The runtime directories can change."""
+        return require_clean(self, root)
+
+    def _records(self, inspection: dict) -> dict:
+        """Make sure that the native inspection has complete declaration evidence. Give a copy of the records."""
+        return records(self, inspection)
+
+    def _require_editable_targets(self, selected, records: dict, holes: set[str]) -> None:
+        """Reject a scope with generated proof holes until native source ownership is available.
+
+    Lean can move a structure-field sorry into `definition._proof_1`. A name
+    prefix is not reliable evidence that a change to that auxiliary keeps the
+    other fields of the original definition. Do not make such ownership rights.
+    Unrelated generated declarations stay protected and can stay out of scope.
+    """
+        return require_editable_targets(selected, records, holes)
+
+    def _initial_scope(self, target_scope: str, records: dict, holes: set[str], *, eligible: set[str] | None = None) -> dict:
+        """Give the first scope ("all", "explicit" or "natural") for the target text."""
+        return initial_scope(self, target_scope, records, holes, eligible=eligible)
+
+    def baseline_is_valid(self, baseline: dict) -> bool:
+        """Do a fast checksum and schema check. This check does not replace the native verification."""
+        return not self.baseline_errors(baseline)
+
+    def require_original_branch(self, root: Path, baseline: dict) -> None:
+        """Make sure that the branch did not change. Use this guard on the original project checkout."""
+        branch = self._git(Path(root).resolve(), "branch", "--show-current")
+        if branch != baseline.get("branch"):
+            raise ValueError("existing project branch changed from the preserved baseline")
+
+    def _output_names(self, dag: dict) -> set[str]:
+        """Give the declaration names that the chunks of a plan produce."""
+        return output_names(dag)
+
+    def _signature(self, row: dict) -> dict:
+        """Give the identity fields of a declaration. The type AST is the authority, not the printed text."""
+        # Type ASTs are authoritative. Pretty-printed signatures are never identity.
+        return {key: row.get(key) for key in ("name", "module", "level_params", "type")}
+
+    def _preserved_meaning(self, row: dict) -> dict:
+        """Give the fields of a declaration that must not change."""
+        return {key: row.get(key) for key in
+                ("name", "module", "target_kind", "level_params", "type", "declaration_meaning", "proof_body")}
+
+    def _seal_scope(self, value: dict) -> dict:
+        """Give a deep copy of the value with a new "sha256" field."""
+        return seal_scope(value)
+
+    def _strings(self, value) -> bool:
+        """Tell if the value is a sorted list of unique nonempty strings."""
+        return (isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+                and value == sorted(set(value)))
+
+    def _path(self, value) -> bool:
+        """Tell if the value is a normal relative POSIX path to a ".lean" file outside the runtime directories."""
+        return (isinstance(value, str) and bool(value) and "\\" not in value and "\0" not in value
+                and not PurePosixPath(value).is_absolute() and ".." not in PurePosixPath(value).parts
+                and str(PurePosixPath(value)) == value and value.endswith(".lean")
+                and not set(PurePosixPath(value).parts) & {
+                    ".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"})
+
+    def _modules(self, value) -> bool:
+        """Tell if the value maps safe Lean paths to unique nonempty module names."""
+        return (isinstance(value, dict) and all(self._path(path) and isinstance(name, str) and name
+                                              for path, name in value.items())
+                and len(set(value.values())) == len(value))
+
+    def _ownership(self, layout: dict) -> tuple[dict, dict, list]:
+        """Give the modules, the module owners and the libraries. Raise ValueError if the metadata is not complete."""
+        return ownership(self, layout)
+
+    def _eligible(self, modules: dict, owners: dict, libraries: list) -> dict:
+        """Give the modules that a selected library owns."""
+        return {path: name for path, name in modules.items()
+                if set(owners[path]["libraries"]) & set(libraries)}
+
+    def _walk(self, modules: dict, initial: dict, imports: dict) -> set[str]:
+        """Give all module paths that the initial paths reach through their imports."""
+        return walk(modules, initial, imports)
+
+    def errors(self, policy: dict, baseline_layout: dict | None = None) -> list[str]:
+        """Examine a stored scope. Do not run Lake. Do not trust metadata from an agent."""
+        return errors(self, policy, baseline_layout)
+
+    def capture(self, root, layout: dict, mode: str = "all") -> dict:
+        """Make and seal a scope policy ("all" or "libraries") for the layout."""
+        return capture(self, root, layout, mode)
+
+    apply = apply
+
+    def _headers(self, root, files: set[str]) -> dict:
+        """Read the native Lean import headers of the files. Give the sorted imports of each file."""
+
+        return headers(root, files, workspace=self.jobs)

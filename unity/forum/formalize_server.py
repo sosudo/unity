@@ -24,13 +24,19 @@ from typing import Annotated, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from .. import artifacts, formalize_contract, formalize_state
-from .. import formalize_orchestrator as worktree
-from ..formalize_spec import SemanticReview, RepresentationRepairRequest, RepresentationReview, SourceDiagnosis
-from .. import formalize_representation, formalize_spec as formalize_files
-from ..formalize_spec import normalize_outputs
+from .. import artifacts
+from ..formalize import (
+    formalize_contract, formalize_state, formalize_orchestrator as worktree,
+    formalize_spec as formalize_files, formalize_representation,
+)
 from . import server as discussion
 from ..core import server as _server_core
+
+SemanticReview = formalize_files.SemanticReview
+RepresentationRepairRequest = formalize_files.RepresentationRepairRequest
+RepresentationReview = formalize_files.RepresentationReview
+SourceDiagnosis = formalize_files.SourceDiagnosis
+normalize_outputs = formalize_files.normalize_outputs
 
 _hooks = sys.modules[__name__]
 
@@ -112,7 +118,7 @@ def _submit_formal_commit(
     obsolete_files: list[dict] | None = None,
     submission_context: dict | None = None,
 ) -> dict:
-    from .. import formalize_workspace as formalize_cache, formalize_spec as formalize_files
+    from ..formalize import formalize_workspace as formalize_cache, formalize_spec as formalize_files
     return _server_core._submit_formal_commit(
         _hooks, formalize_cache, formalize_files, formalize_contract, formalize_state, strategy_id, author,
         task_id, commit_sha, notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
@@ -257,7 +263,7 @@ def claim_strategy(strategy_id: str, author: str) -> dict:
 def reserve_files(author: str, task_id: str, paths: list[str],
                   share_with: list[str] | None = None) -> dict:
     """Reserve task files; only the owning task can explicitly grant other tasks sharing."""
-    from .. import formalize_spec as formalize_files
+    from ..formalize import formalize_spec as formalize_files
     return _server_core.reserve_files(_hooks, formalize_files, author, task_id, paths, share_with)
 
 
@@ -621,8 +627,9 @@ def validate_chunks() -> dict:
     draft_path = os.getenv("UNITY_FORMALIZE_DRAFT_PATH", "")
     if not draft_path:
         raise ValueError("validate_chunks requires an assigned chunking draft path")
-    from ..formalize_spec import formalize_paths
-    from ..formalize_runtime import validate_chunking_draft
+    from ..formalize import formalize_spec, formalize_runtime
+    formalize_paths = formalize_spec.formalize_paths
+    validate_chunking_draft = formalize_runtime.validate_chunking_draft
     from ..config import Paths
 
     paths = formalize_paths(Paths.from_unity_dir(_root() / ".unity"))

@@ -9,8 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from openai_codex.types import ReasoningEffort
-from unity import orchestrator, prove_runtime, spawn
-from unity.commands import prove as command
+from unity import orchestrator, spawn, prove as command
+from unity.prove import prove_runtime
 
 
 class ProveEffortTests(unittest.IsolatedAsyncioTestCase):

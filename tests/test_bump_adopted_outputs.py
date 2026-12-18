@@ -11,8 +11,10 @@ from tests import test_bump_project as project_tests
 from tests import test_bump_delta_native as native_tests
 from tests.test_bump_manifest_repair import output, machine_snapshot
 from tests.test_bump_project import inventory, record
-from unity import bump_contract as contract, bump_state as state
-from unity import bump_project as project, bump_delta as delta, bump_runtime as runtime
+from unity.bump import (
+    bump_contract as contract, bump_state as state, bump_project as project, bump_delta as delta,
+    bump_runtime as runtime,
+)
 
 
 class AdoptedOutputStateTests(manifest_tests.ManifestStateFixture):

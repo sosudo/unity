@@ -11,12 +11,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import (
-    optimize_workspace as optimize_jobs, optimize_lake_guard, optimize_worktree as optimize_permissions,
+from unity.optimize import (
+    optimize_workspace as optimize_jobs, optimize_worktree as optimize_permissions,
+    optimize_spawn as optimize_processes, optimize_spawn, optimize_worktree,
 )
-from unity import optimize_spawn as optimize_processes, optimize_spawn, optimize_worktree
+from unity import optimize_lake_guard
 from unity import optimize_mcp_bridge
-from unity import optimize_tasks
+from unity.optimize import optimize_tasks
 
 
 class OptimizeOperationalTests(unittest.TestCase):
@@ -196,7 +197,7 @@ class OptimizeOperationalTests(unittest.TestCase):
         env = self.env(UNITY_OPTIMIZE_WORKFLOW="metric-optimization-v1",
             UNITY_OPTIMIZE_PROFILE="optimizing", UNITY_AGENT_NAME="A",
             UNITY_OPTIMIZE_WORKTREE=str(tree))
-        with patch("unity.optimize_workflow.paths_for", return_value="fixture paths"):
+        with patch("unity.optimize.optimize_workflow.paths_for", return_value="fixture paths"):
             paths, actual_tree, profile, author = optimize_mcp_bridge.worker_context(env, tree)
             self.assertEqual((paths, actual_tree, profile, author), ("fixture paths", tree, "optimizing", "A"))
             with self.assertRaisesRegex(ValueError, "assigned private"):

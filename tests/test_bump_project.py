@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import bump_contract as contract, bump_project as project
+from unity.bump import bump_contract as contract, bump_project as project
 
 
 def git(root, *args):

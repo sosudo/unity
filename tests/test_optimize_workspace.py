@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_workspace as workspace
+from unity.optimize import optimize_workspace as workspace
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -110,7 +110,7 @@ class InstalledWorkspaceTests(unittest.TestCase):
                            "ELAN_TOOLCHAIN": "leanprover/lean4:v" + cls.version}
         if cls.deployment_target is not None and platform.system() == "Darwin":
             cls.environment["MACOSX_DEPLOYMENT_TARGET"] = cls.deployment_target
-        source = Path(workspace.__file__).with_suffix(".lean")
+        source = Path(workspace.__file__).with_name("optimize_workspace.lean")
         generated = cls.directory / "workspace.c"
         cls.executable = cls.directory / "workspace"
         for command in ([str(cls.chain / "bin/lean"), "-R", str(source.parent), "-c", str(generated), str(source)],

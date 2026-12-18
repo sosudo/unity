@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import solve_workspace as solve_jobs
+from .solve import solve_workspace as solve_jobs
 from .core import workspace as guard
 from .core.workspace import _command_index
 

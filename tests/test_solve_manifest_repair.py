@@ -9,9 +9,10 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from unity import solve_contract as contract, solve_state as state
-from unity.solve_spec import digest
+from unity.solve import solve_contract as contract, solve_state as state, solve_spec
 from solve_port_fixtures import informal_dag, machine_snapshot, semantic_evidence
+
+digest = solve_spec.digest
 
 
 def output(name, file=None):

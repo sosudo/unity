@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from unity.config import Paths
-from unity import formalize_orchestrator, formalize_runtime, formalize_spawn
+from unity.formalize import formalize_orchestrator, formalize_runtime, formalize_spawn
 from unity.config import Agent, Roster
 
 
@@ -26,7 +26,7 @@ class FormalizeUvRuntimeTests(unittest.TestCase):
         self.paths = Paths.from_unity_dir(Path(temporary.name).resolve() / ".unity")
 
     def runtime(self, run="run-1", agent="Luna1"):
-        with patch("unity.formalize_runtime.shutil.which", return_value=None):
+        with patch("unity.formalize.formalize_runtime.shutil.which", return_value=None):
             return formalize_runtime._agent_runtime_env(
                 self.paths, {"run_id": run, "phase": "formalizing"}, agent,
                 task_id="target-1",

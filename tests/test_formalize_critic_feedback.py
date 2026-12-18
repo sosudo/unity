@@ -5,12 +5,15 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from unity import formalize_representation as formalize_report, formalize_state as state
-from unity import formalize_project
-from unity.formalize_spec import SemanticReview
-from unity.formalize_spec import digest
+from unity.formalize import (
+    formalize_representation as formalize_report, formalize_state as state, formalize_project,
+    formalize_spec,
+)
 import test_formalize_manifest_repair as manifest_fixture
 from test_formalize_manifest_repair import informal_dag, machine_snapshot, semantic_evidence
+
+SemanticReview = formalize_spec.SemanticReview
+digest = formalize_spec.digest
 
 
 class FeedbackFixture(manifest_fixture.ManifestStateFixture):

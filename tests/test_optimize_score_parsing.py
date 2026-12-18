@@ -4,7 +4,7 @@ import math
 import sys
 import unittest
 
-from unity import optimize_metrics as metrics
+from unity.optimize import optimize_metrics as metrics
 
 
 class ScoreParsingTests(unittest.TestCase):

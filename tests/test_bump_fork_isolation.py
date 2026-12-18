@@ -3,13 +3,16 @@
 import ast
 import asyncio
 import importlib
+import inspect
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_spec as formalize_input, formalize_workspace as formalize_jobs, formalize_state
-from unity import (
+from unity.formalize import (
+    formalize_spec as formalize_input, formalize_workspace as formalize_jobs, formalize_state,
+)
+from unity.bump import (
     bump_spec as bump_input, bump_workspace as bump_jobs, bump_orchestrator, bump_spawn, bump_state,
 )
 from unity.config import Paths
@@ -21,12 +24,20 @@ SOURCE = Path(__file__).resolve().parents[1] / "unity"
 
 class BumpForkIsolationTests(unittest.TestCase):
     def test_workflow_modules_do_not_import_other_structured_workflows(self):
-        files = [*SOURCE.glob("bump_*.py"), SOURCE / "commands/bump.py",
-                 SOURCE / "forum/bump_server.py"]
-        required = {"state", "contract", "workspace", "runtime", "spawn", "spec",
-                    "orchestrator", "representation", "project", "delta", "lake_guard"}
-        self.assertLessEqual({f"bump_{unit}.py" for unit in required}, {path.name for path in files})
+        pipeline = importlib.import_module("unity.bump")
+        files = [SOURCE / "bump.py", SOURCE / "bump_lake_guard.py", SOURCE / "forum/bump_server.py"]
+        files.append(SOURCE / "forum/bump_workflow_server.py")
         self.assertTrue(all(path.is_file() for path in files))
+        required = {
+            "advisory_cache", "bootstrap", "contract", "delta", "dependencies", "inventory",
+            "migration", "orchestrator", "planner", "preparation", "project", "recursive",
+            "representation", "runtime", "setup", "spawn", "spec", "state", "tasks", "verification",
+            "workflow", "workspace",
+        }
+        for unit in required:
+            with self.subTest(unit=unit):
+                component = getattr(pipeline, f"bump_{unit}")
+                self.assertEqual(Path(inspect.getfile(type(component))).resolve(), (SOURCE / "bump.py").resolve())
         forbidden = ("formalize", "autoformalize", "solve", "prove")
         for path in files:
             with self.subTest(module=path.name):
@@ -41,15 +52,21 @@ class BumpForkIsolationTests(unittest.TestCase):
                         self.assertFalse(any(part.startswith(forbidden) for part in name.split(".")), name)
 
     def test_owned_functions_are_not_aliases_to_formalize(self):
+        pipeline = importlib.import_module("unity.bump")
+        comparison = importlib.import_module("unity.formalize")
         for suffix, function in (("state", "load_state"), ("runtime", "run_formalizing_runtime"),
                                  ("spawn", "spawn"), ("contract", "build_sources"),
                                  ("workspace", "run"), ("representation", "current_representation_review"),
                                  ("representation", "completion_report")):
             with self.subTest(module=suffix):
-                owned = importlib.import_module("unity.bump_" + suffix)
-                original = importlib.import_module("unity.formalize_" + suffix)
-                self.assertIsNot(getattr(owned, function), getattr(original, function))
-                self.assertEqual(getattr(owned, function).__module__, "unity.bump_" + suffix)
+                owned = getattr(pipeline, "bump_" + suffix)
+                original = getattr(comparison, "formalize_" + suffix)
+                self.assertIsNot(owned, original)
+                method = getattr(owned, function)
+                other = getattr(original, function)
+                self.assertIsNot(method, other)
+                self.assertIsNot(getattr(method, "__func__", method), getattr(other, "__func__", other))
+                self.assertEqual(method.__module__, "unity.bump")
 
     def test_forum_paths_and_state_files_are_distinct(self):
         with tempfile.TemporaryDirectory() as directory:

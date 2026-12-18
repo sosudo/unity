@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import (
+from unity.formalize import (
     formalize_contract as contract, formalize_spec as formalize_input, formalize_project as project,
 )
 
@@ -137,7 +137,7 @@ class ContextContractTests(unittest.TestCase):
         source = {"candidate_id": "source", "sha256": "source-hash", "source_refs": []}
         dag = {"solution_candidate": "source", "solution_sha256": "source-hash", "chunks": self.tasks,
                "requirements": [], "spec": self.spec, "existing_targets": ["Project.target"]}
-        with patch("unity.formalize_state.formal_source", return_value=source), \
+        with patch("unity.formalize.formalize_state.formal_source", return_value=source), \
              patch.object(contract, "normalize_requirements", return_value=[]), \
              patch.object(contract, "normalize_spec", return_value=self.spec):
             with self.assertRaisesRegex(ValueError, "verified existing-project baseline"):
@@ -291,7 +291,7 @@ class InstalledLeanInventoryTests(unittest.TestCase):
             root = Path(directory)
             source = root / "Fixture.lean"
             environment = {**os.environ, "LEAN_PATH": str(root), "LEAN_SYSROOT": str(chain)}
-            helper = Path(contract.__file__).with_suffix(".lean")
+            helper = Path(contract.__file__).with_name("formalize_contract.lean")
 
             def inspect(proof):
                 source.write_text("namespace Fixture\n"
@@ -408,7 +408,7 @@ class InstalledLeanInventoryTests(unittest.TestCase):
             built = subprocess.run([str(chain / "bin/lean"), "-o", str(root / "ScopeFixture.olean"), str(source)],
                                    cwd=root, env=env, capture_output=True, text=True, timeout=90)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            result = subprocess.run([str(chain / "bin/lean"), "--run", str(Path(contract.__file__).with_suffix(".lean")),
+            result = subprocess.run([str(chain / "bin/lean"), "--run", str(Path(contract.__file__).with_name("formalize_contract.lean")),
                 "ScopeFixture", "--", "--inventory-only"], cwd=root, env=env, capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             inspected = json.loads(result.stdout.strip().splitlines()[-1])

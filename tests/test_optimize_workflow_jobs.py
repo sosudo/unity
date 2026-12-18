@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import optimize_workspace as optimize_jobs, optimize_lake_guard
+from unity.optimize import optimize_workspace as optimize_jobs
+from unity import optimize_lake_guard
 
 
 class WorkflowJobsTests(unittest.TestCase):

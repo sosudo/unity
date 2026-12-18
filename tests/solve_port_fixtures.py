@@ -6,8 +6,9 @@ validation or mock away source/task/contract binding checks.
 
 from copy import deepcopy
 
-from unity import solve_contract, solve_representation, solve_state
-from unity.solve_spec import digest
+from unity.solve import solve_contract, solve_representation, solve_state, solve_spec
+
+digest = solve_spec.digest
 
 
 def formal_fixture(candidate, chunks, *, requirements=None, contract=None):

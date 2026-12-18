@@ -4,12 +4,15 @@ import hashlib
 from pathlib import Path
 import unittest
 
-from unity import (
-    formalize_project, formalize_representation as formalize_report, formalize_project as formalize_scope, formalize_state,
+from unity.formalize import (
+    formalize_project, formalize_representation as formalize_report,
+    formalize_project as formalize_scope, formalize_state, formalize_spec,
 )
-from unity.commands import formalize as command
-from unity.formalize_spec import snapshot_sources, scope_bytes
+from unity import formalize as command
 import test_formalize_command as existing
+
+snapshot_sources = formalize_spec.snapshot_sources
+scope_bytes = formalize_spec.scope_bytes
 
 
 def library_baseline(base: dict) -> dict:

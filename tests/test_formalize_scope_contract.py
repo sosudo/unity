@@ -10,9 +10,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_contract as contract
-from unity import formalize_runtime as runtime
-from unity import formalize_project as scope, formalize_project as project, formalize_spec as formalize_input
+from unity.formalize import (
+    formalize_contract as contract, formalize_runtime as runtime, formalize_project as scope,
+    formalize_project as project, formalize_spec as formalize_input,
+)
 import test_formalize_context_contract as context_fixture
 
 

@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from unity import artifacts, bump_runtime as runtime
+from unity import artifacts
+from unity.bump import bump_runtime as runtime
 from unity.forum import bump_server as server
 
 

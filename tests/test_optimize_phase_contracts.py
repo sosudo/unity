@@ -9,9 +9,11 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from tests import test_optimize_workflow_lifecycle as lifecycle
-from unity import optimize_tasks as tasks, optimize_workflow as workflow
+from unity.optimize import optimize_tasks as tasks, optimize_workflow as workflow
 from unity.forum import optimize_server as forum
-from unity.optimize_spawn import SpawnCleanupError
+from unity.optimize import optimize_spawn
+
+SpawnCleanupError = optimize_spawn.SpawnCleanupError
 
 
 class OptimizePhaseContractTests(unittest.IsolatedAsyncioTestCase):
@@ -380,7 +382,7 @@ class OptimizePhaseContractTests(unittest.IsolatedAsyncioTestCase):
             state.update(phase="chunking", exploration_done=True)
         previous = tasks.begin_phase_dispatch(self.paths.forum, "chunking", ["A"])
         with self.fake_runtime(), \
-                patch('unity.optimize_spawn.assert_closed', side_effect=ValueError("Prior worker still live")):
+                patch('unity.optimize.optimize_spawn.assert_closed', side_effect=ValueError("Prior worker still live")):
             with self.assertRaisesRegex(ValueError, "Prior worker still live"):
                 await workflow.run(self.paths, self.roster, metric="length", continue_=True,
                                    max_attempts=2, retrospective=False)

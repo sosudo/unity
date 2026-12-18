@@ -10,8 +10,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import artifacts, optimize_workspace as jobs, optimize_metrics as m
-from unity import optimize_scoring as scoring, optimize_verification as v
+from unity import artifacts
+from unity.optimize import (
+    optimize_workspace as jobs, optimize_metrics as m, optimize_scoring as scoring,
+    optimize_verification as v,
+)
 
 _REAL_JOB_RUN = jobs.run
 
@@ -36,10 +39,10 @@ class ScoringTests(unittest.IsolatedAsyncioTestCase):
         self.method = {"description": "Explicit fixture tactic inventory", "direction": "lower"}
         self.build_calls, self.evaluations = [], []
         self.build_failure = False
-        build = patch('unity.optimize_workspace.run', side_effect=self.fake_build)
+        build = patch('unity.optimize.optimize_workspace.run', side_effect=self.fake_build)
         build.start()
         self.addCleanup(build.stop)
-        discover = patch("unity.optimize_workspace.discover", return_value={
+        discover = patch("unity.optimize.optimize_workspace.discover", return_value={
             "modules": {"Example.lean": "Example"}, "unmatched": [], "issues": []})
         discover.start()
         self.addCleanup(discover.stop)
@@ -443,7 +446,8 @@ class ScoringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list((self.root / ".unity" / "jobs" / "optimize").glob("*.json")), [])
 
     async def test_explicit_deadline_cancels_and_drains_owned_fixture(self):
-        from unity.optimize_workflow import Controller
+        from unity.optimize import optimize_workflow
+        Controller = optimize_workflow.Controller
         self.executable_metric(timeout=0.15)
         helper = self.root / ".unity" / "metrics" / "measure.py"
         helper.write_text("import time\nwhile True:\n time.sleep(1)\n")

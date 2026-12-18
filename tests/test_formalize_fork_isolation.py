@@ -3,16 +3,17 @@
 import ast
 import asyncio
 import importlib
+import inspect
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import (
+from unity.autoformalize import (
     autoformalize_spec as autoformalize_input, autoformalize_workspace as autoformalize_jobs,
     autoformalize_state,
 )
-from unity import (
+from unity.formalize import (
     formalize_spec as formalize_input, formalize_workspace as formalize_jobs, formalize_orchestrator,
     formalize_spawn, formalize_state,
 )
@@ -25,12 +26,17 @@ SOURCE = Path(__file__).resolve().parents[1] / "unity"
 
 class FormalizeForkIsolationTests(unittest.TestCase):
     def test_workflow_modules_do_not_import_other_structured_workflows(self):
-        files = [*SOURCE.glob("formalize_*.py"), SOURCE / "commands/formalize.py",
-                 SOURCE / "forum/formalize_server.py"]
-        required = {"state", "contract", "workspace", "runtime", "spawn", "spec",
-                    "orchestrator", "representation", "project", "delta", "lake_guard"}
-        self.assertLessEqual({f"formalize_{unit}.py" for unit in required}, {path.name for path in files})
+        pipeline = importlib.import_module("unity.formalize")
+        files = [SOURCE / "formalize.py", SOURCE / "formalize_lake_guard.py", SOURCE / "forum/formalize_server.py"]
         self.assertTrue(all(path.is_file() for path in files))
+        required = {
+            "contract", "delta", "orchestrator", "project", "representation", "runtime", "spawn",
+            "spec", "state", "workspace",
+        }
+        for unit in required:
+            with self.subTest(unit=unit):
+                component = getattr(pipeline, f"formalize_{unit}")
+                self.assertEqual(Path(inspect.getfile(type(component))).resolve(), (SOURCE / "formalize.py").resolve())
         forbidden = ("autoformalize", "solve", "prove")
         for path in files:
             with self.subTest(module=path.name):
@@ -45,15 +51,21 @@ class FormalizeForkIsolationTests(unittest.TestCase):
                         self.assertFalse(any(part.startswith(forbidden) for part in name.split(".")), name)
 
     def test_owned_functions_are_not_aliases_to_autoformalize(self):
+        pipeline = importlib.import_module("unity.formalize")
+        comparison = importlib.import_module("unity.autoformalize")
         for suffix, function in (("state", "load_state"), ("runtime", "run_formalizing_runtime"),
                                  ("spawn", "spawn"), ("contract", "build_sources"),
                                  ("workspace", "run"), ("representation", "current_representation_review"),
                                  ("representation", "completion_report")):
             with self.subTest(module=suffix):
-                owned = importlib.import_module("unity.formalize_" + suffix)
-                original = importlib.import_module("unity.autoformalize_" + suffix)
-                self.assertIsNot(getattr(owned, function), getattr(original, function))
-                self.assertEqual(getattr(owned, function).__module__, "unity.formalize_" + suffix)
+                owned = getattr(pipeline, "formalize_" + suffix)
+                original = getattr(comparison, "autoformalize_" + suffix)
+                self.assertIsNot(owned, original)
+                method = getattr(owned, function)
+                other = getattr(original, function)
+                self.assertIsNot(method, other)
+                self.assertIsNot(getattr(method, "__func__", method), getattr(other, "__func__", other))
+                self.assertEqual(method.__module__, "unity.formalize")
 
     def test_forum_paths_and_state_files_are_distinct(self):
         with tempfile.TemporaryDirectory() as directory:

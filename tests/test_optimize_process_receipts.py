@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_spawn
+from unity.optimize import optimize_spawn
 
 
 @unittest.skipUnless(os.name == "posix", "owned sessions require POSIX")

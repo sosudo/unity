@@ -14,7 +14,7 @@ from pathlib import Path
 from rich.console import Console
 
 from .config import Agent
-from .execution_policy import ExecutionPolicy
+from .core.spawn import ExecutionPolicy
 from .core import spawn as _spawn_core
 from .core.spawn import (
     _agent_env, _idle_guard, _max_retries, _process_group_wrapper, _retry_sleep, _ts, _write_codex_agents,

@@ -12,9 +12,10 @@ from unittest.mock import patch
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 
-from unity import optimize_metrics as metrics, optimize_tasks as tasks
-from unity import optimize_verification as verification
-from unity import optimize_spawn
+from unity.optimize import (
+    optimize_metrics as metrics, optimize_tasks as tasks, optimize_verification as verification,
+    optimize_spawn,
+)
 
 
 class OptimizeScoreTransportTests(unittest.IsolatedAsyncioTestCase):

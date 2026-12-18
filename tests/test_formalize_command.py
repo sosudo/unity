@@ -10,10 +10,14 @@ from unittest.mock import AsyncMock, patch
 
 from asyncclick.testing import CliRunner
 
-from unity import formalize_project, formalize_state
-from unity.commands import formalize as command
+from unity.formalize import formalize_project, formalize_state
+from unity import formalize as command
 from unity.config import Paths
-from unity.formalize_spec import formalize_paths, scope_bytes, snapshot_sources
+from unity.formalize import formalize_spec
+
+formalize_paths = formalize_spec.formalize_paths
+scope_bytes = formalize_spec.scope_bytes
+snapshot_sources = formalize_spec.snapshot_sources
 
 
 def changes_baseline(base):

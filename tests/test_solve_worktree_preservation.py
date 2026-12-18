@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import artifacts, solve_representation, solve_state, worktree
+from unity import artifacts, worktree
+from unity.solve import solve_representation, solve_state
 from unity.forum import solve_server
 from tests.solve_port_fixtures import initialize_graph
 

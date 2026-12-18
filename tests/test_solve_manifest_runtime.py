@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import solve_formal_runtime as runtime
+from unity.solve import solve_formal_runtime as runtime
 
 
 def repair_record():

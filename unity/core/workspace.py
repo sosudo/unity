@@ -778,3 +778,61 @@ def run_guarded(pipeline: str, jobs, args: Sequence[str], env: Mapping[str, str]
     if completed.stderr:
         sys.stderr.write(completed.stderr)
     return int(completed.returncode)
+
+
+class Workspace:
+    """Control jobs and run the Lean inspector in the selected project."""
+
+    _cancel_process = staticmethod(_cancel_process)
+    _signal_process = staticmethod(_signal_process)
+
+    def cancellation_scope(self, event: Event | None):
+        """Apply the cancellation request to nested checks."""
+        return cancellation_scope(self._cancellation, event)
+
+    def cancellation_disabled(self):
+        """Permit recovery after a cancellation."""
+        return self.cancellation_scope(None)
+
+    def check_cancelled(self) -> None:
+        """Stop the check if the controller requests cancellation."""
+        check_cancelled(self._cancellation, self.JobCancelled, self.PIPELINE)
+
+    def _jobs_dir(self, project_root: Path) -> Path:
+        """Get the job directory for this pipeline."""
+        return jobs_dir(project_root, self.PIPELINE)
+
+    def _run_native(self, root: Path, command: list[str], *, name: str):
+        """Run one command to prepare a Lean inspector."""
+        return run_native(self, root, command, name=name,
+                          error=f"Lean {name} inspector preparation failed: ")
+
+    def _run(self, root: Path, command: list[str]):
+        """Run the workspace inspector."""
+        return run_inspector(self, root, command)
+
+    def _build_lock(self, project_root: Path):
+        """Get exclusive access to the build."""
+        return build_lock(project_root, self.PIPELINE, self._cancellation, self.check_cancelled)
+
+    def terminate(self, project_root: Path, *, owner: str | None = None) -> int:
+        """Stop the jobs for one owner or for the full pipeline."""
+        return terminate(self._jobs_dir(project_root), owner=owner)
+
+    def _toolchain_identity(self, root: Path, *, name: str) -> dict:
+        """Read the toolchain identity for this project."""
+        return toolchain_identity(self._run_native, root, name=name)
+
+    def executable(self,
+        root: Path,
+        source: Path,
+        *,
+        name: str,
+        link_args: tuple[str, ...] = (),
+        timings: dict | None = None,
+    ) -> Path:
+        """Get the native inspector for this source and toolchain."""
+        return executable(
+            self.PIPELINE, self._run_native, self._toolchain_identity, root, source,
+            name=name, link_args=link_args, timings=timings,
+        )

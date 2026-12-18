@@ -8,10 +8,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import (
+from unity.formalize import (
     formalize_contract as contract, formalize_spec as formalize_files, formalize_project as project,
+    formalize_project as scope, formalize_workspace,
 )
-from unity import formalize_project as scope, formalize_workspace
 from test_formalize_project import git, inventory, record
 
 
@@ -195,7 +195,7 @@ class LibraryScopeTests(unittest.TestCase):
                 self.assertTrue(any(row["code"] == "project_scope_violation" for row in issues))
 
     def test_file_reservations_cannot_claim_frozen_auxiliary(self):
-        from unity import formalize_state
+        from unity.formalize import formalize_state
         baseline = self.capture()
 
         @contextmanager

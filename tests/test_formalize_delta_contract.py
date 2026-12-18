@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import formalize_contract as contract
+from unity.formalize import formalize_contract as contract
 
 
 class DeltaContractTests(unittest.TestCase):

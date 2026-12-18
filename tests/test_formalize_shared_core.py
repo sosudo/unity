@@ -1,9 +1,12 @@
 """Check the inspection retries and the verification records of each pipeline."""
 
+from hashlib import sha256
 from importlib import import_module
+from io import BytesIO
 import json
 from pathlib import Path
 from subprocess import CompletedProcess
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -28,8 +31,9 @@ class SharedCoreTests(unittest.TestCase):
 
     def check_retry(self, pipeline, root, *, unavailable):
         """Simulate two native inspections. Check the command and the second receipt."""
-        contract = import_module(f"unity.{pipeline}_contract")
-        workspace = import_module(f"unity.{pipeline}_workspace")
+        module = import_module(f"unity.{pipeline}")
+        contract = getattr(module, f"{pipeline}_contract")
+        workspace = getattr(module, f"{pipeline}_workspace")
         (root / ".git").mkdir()
         helper = root / "inspector"
         helper.touch()
@@ -62,16 +66,55 @@ class SharedCoreTests(unittest.TestCase):
         self.assertEqual(output["compiled_receipt"], compiled)
         self.assertEqual(timings.get("cache_unavailable_reinspection", False), unavailable)
 
+    def test_original_context_reads_the_archive_before_it_reuses_a_receipt(self):
+        """Read the original Lean file from Git. Use the saved result on the next call."""
+        data = b"theorem target : True := by trivial\n"
+        archive = BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as stream:
+            item = tarfile.TarInfo("Main.lean")
+            item.size = len(data)
+            stream.addfile(item, BytesIO(data))
+        baseline = {
+            "head": "a" * 40, "files": {"Main.lean": sha256(data).hexdigest()},
+            "layout": {"modules": {"Main.lean": "Main"}}, "original_contexts": {},
+            "environment": {"dependencies": {}},
+        }
+        for pipeline in PROJECTS:
+            module = import_module(f"unity.{pipeline}")
+            delta = getattr(module, f"{pipeline}_delta")
+            contract = getattr(module, f"{pipeline}_contract")
+            result = CompletedProcess([], 0, archive.getvalue(), b"")
+            inventory = {
+                "project_records": {}, "project_declarations": [], "project_axioms": [],
+                "project_sorries": [], "project_used_axioms": [],
+            }
+            with (
+                self.subTest(pipeline=pipeline), TemporaryDirectory() as directory,
+                patch.object(delta.subprocess, "run", return_value=result) as run,
+                patch.object(contract, "_dependencies", return_value={}),
+                patch.object(contract, "build_sources", return_value={"returncode": 0}),
+                patch.object(contract, "inspect_environment", return_value=inventory) as inspect,
+            ):
+                root = Path(directory)
+                (root / "Main.lean").write_text("changed")
+                first = delta.original_context(root, baseline, "Main")
+                self.assertEqual(first, delta.original_context(root, baseline, "Main"))
+                self.assertEqual((root / "Main.lean").read_text(), "changed")
+                run.assert_called_once()
+                inspect.assert_called_once()
+                self.assertEqual(inspect.call_args.kwargs["module_context"], ["Main"])
+
     def test_policy_hashes_cover_shared_checks(self):
         """Change one file in memory. Check that its verification hash changes."""
-        common = "contract spec runtime workers state workspace".split()
+        common = "contract spec runtime state workspace".split()
         project = "project delta".split()
         for pipeline in PIPELINES:
-            contract = import_module(f"unity.{pipeline}_contract")
-            review = import_module(f"unity.{pipeline}_representation")
+            module = import_module(f"unity.{pipeline}")
+            contract = getattr(module, f"{pipeline}_contract")
+            review = getattr(module, f"{pipeline}_representation")
             modules = common + project if pipeline in PROJECTS else common
             self.check_hash(pipeline, contract.policy_hash, modules)
-            self.check_hash(pipeline, review._policy_hash, ["representation"])
+            self.check_hash(pipeline, review._policy_hash, ["representation", "spec"])
 
     def check_hash(self, pipeline, policy, modules):
         """Test each input separately. Clear cached results after each test."""
@@ -79,10 +122,11 @@ class SharedCoreTests(unittest.TestCase):
         clear = getattr(policy, "cache_clear", lambda: None)
         clear()
         original = policy()
-        for name in modules:
+        for name in [*modules, pipeline]:
             def changed(path):
                 data = read(path)
-                return data + b"\n" if path.parts[-2:] == ("core", name + ".py") else data
+                folder = "unity" if name == pipeline else "core"
+                return data + b"\n" if path.parts[-2:] == (folder, name + ".py") else data
 
             with self.subTest(pipeline=pipeline, module=name), patch.object(Path, "read_bytes", changed):
                 clear()

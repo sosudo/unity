@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from unity import formalize_workspace as workspace
+from unity.formalize import formalize_workspace as workspace
 
 
 class WorkspaceReportTests(unittest.TestCase):
@@ -82,7 +82,7 @@ class InstalledLeanScopeWorkspaceTests(unittest.TestCase):
         cls.directory = Path(directory.name).resolve()
         cls.environment = {**os.environ, "PATH": str(cls.chain / "bin") + os.pathsep + os.environ.get("PATH", ""),
                            "LEAN_SYSROOT": str(cls.chain), "LEAN_PATH": ""}
-        source = Path(workspace.__file__).with_suffix(".lean")
+        source = Path(workspace.__file__).with_name("formalize_workspace.lean")
         generated = cls.directory / "workspace.c"
         cls.executable = cls.directory / "workspace"
         for command in ([str(cls.chain / "bin/lean"), "-R", str(source.parent), "-c", str(generated), str(source)],
@@ -216,7 +216,7 @@ class InstalledLeanScopeWorkspaceTests(unittest.TestCase):
             self.skipTest("requires already installed Lean 4.28.0; never downloads")
         environment = {**self.environment, "PATH": str(chain / "bin") + os.pathsep + os.environ.get("PATH", ""),
                        "LEAN_SYSROOT": str(chain)}
-        source = Path(workspace.__file__).with_suffix(".lean")
+        source = Path(workspace.__file__).with_name("formalize_workspace.lean")
         binary, generated = self.root / "workspace428", self.root / "workspace428.c"
         self.write("lean-toolchain", "leanprover/lean4:v4.28.0\n")
         commands = ([str(chain / "bin/lean"), "-R", str(source.parent), "-c", str(generated), str(source)],
@@ -235,7 +235,7 @@ class InstalledLeanScopeWorkspaceTests(unittest.TestCase):
         self.assertEqual(reports[1]["imports"], {"src/Example/Defs.lean": ["Init", "Example.«odd-name»"]})
 
     def test_real_baseline_library_scope_succeeds_and_all_scope_rejects_broken_executable(self):
-        from unity import formalize_project as project
+        from unity.formalize import formalize_project as project
 
         self.write(".gitignore", ".lake/\n.unity/\n.worktrees/\n")
         # This dependency-free fixture creates its empty manifest before the

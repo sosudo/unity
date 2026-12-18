@@ -2,7 +2,7 @@
 import unittest
 from copy import deepcopy
 
-from unity import bump_inventory as inventory
+from unity.bump import bump_inventory as inventory
 
 
 def name_ast(name):

@@ -12,6 +12,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 
@@ -357,7 +358,7 @@ def _inspect_environment(
         timings["native_helper"] = native_timings
         timings["inspector_job"] = job_timings
     executable = native.executable(
-        root, Path(hooks.__file__).with_suffix(".lean"), name="contract", timings=native_timings,
+        root, hooks.inspector, name="contract", timings=native_timings,
     )
     cache_key, cache_identity, cache_before, cached = None, None, None, None
     # Real projects have Git identity. Incomplete environments and unavailable
@@ -1919,3 +1920,248 @@ def prepare_project_contract(
         "adopted_outputs": hooks.adopted_output_records(previous_contract),
     })
     return contract
+
+
+class Contract:
+    """Check the source and the evidence for each declaration."""
+
+    _alpha_binders = staticmethod(_alpha_binders)
+    _binding_tasks = staticmethod(_binding_tasks)
+    _external_evidence = staticmethod(_external_evidence)
+    _git = staticmethod(_git)
+    _native_axioms = staticmethod(_native_axioms)
+    _prerequisite_blocker = staticmethod(_prerequisite_blocker)
+    _prerequisite_evidence = staticmethod(_prerequisite_evidence)
+    _seal_contract = staticmethod(_seal_contract)
+    _semantic_record = staticmethod(_semantic_record)
+    digest = staticmethod(digest)
+    measure = staticmethod(measure)
+    prerequisite_blockers = staticmethod(prerequisite_blockers)
+    observe_failure_inputs = observe_failure_inputs
+    source_files = source_files
+    _file_hashes = _file_hashes
+    _dependency_file_hashes = _dependency_file_hashes
+    module_for_file = module_for_file
+    _external_records = _external_records
+
+    def environment_identity(self, root: Path) -> dict:
+        return environment_identity(self, self.jobs, root)
+
+    def workspace_modules(self, root: Path) -> dict[str, str]:
+        return self.workspace_layout(root)["modules"]
+
+    def inspect_declarations(self, root: Path, tasks: list[dict]) -> dict:
+        return self.inspect_environment(root, tasks)["targets"]
+
+    def initialize_source_contract(self, paths, dag: dict) -> dict:
+        """Publish a contract artifact, separate from read-only plan preparation."""
+        return initialize_source_contract(self, self.PIPELINE, paths, dag)
+
+    output_manifest_blockers = output_manifest_blockers
+
+    def carry_forward_revalidation(self, paths, new_contract: dict, old_state: dict,
+                                   new_chunks: list[dict], new_requirements: list[dict]) -> dict:
+        """Fresh kernel evidence for unchanged completed tasks in a replanned contract.
+
+    A failed check preserves nothing; it does not prevent a valid new plan from
+    proceeding. Historical candidates and their old verification are never edited.
+    """
+        return carry_forward_revalidation(
+            self, self.jobs, paths, new_contract, old_state, new_chunks, new_requirements,
+        )
+
+    def workspace_layout(self, root: Path) -> dict:
+        return workspace_layout(self, self.jobs, root)
+
+
+class SourceContract(Contract):
+    """Check declarations from the supplied source."""
+
+    def _load_state_api(self):
+        """Load the state module when the contract needs it."""
+
+        return self.state
+
+    def _dependencies(self, root: Path) -> dict:
+        """Pin actual dependency source bytes, including local/path dependencies.
+
+    Build output is excluded. Do not trust the manifest revision alone when a
+    shared package checkout can have local edits.
+    """
+        return _source_dependencies(self, root)
+
+    def source_identity(self, root: Path, *, layout: dict | None = None) -> dict:
+        """Return the commit, source digest and environment for the current project."""
+        return source_identity(self, root, layout, project=False)
+
+    def inspect_environment(self, root: Path, tasks: list[dict], *, layout: dict | None = None,
+                            timings: dict | None = None,
+                            external_declarations: list[str] | None = None,
+                            prerequisite_declarations: list[str] | None = None,
+                            _compiled_before: dict | None = None) -> dict:
+        # Import every project module: generated/private dependencies are inspected by
+        # the Lean helper, not filtered through the web blueprint presentation model.
+        return source_inspect_environment(
+            self, self.jobs, self.jobs, self.jobs, self.PIPELINE, root,
+            tasks, layout=layout, timings=timings, external_declarations=external_declarations,
+            prerequisite_declarations=prerequisite_declarations, _compiled_before=_compiled_before,
+        )
+
+    def freeze_formal_contract(self, paths, dag: dict) -> dict:
+        """Build the chunker's scaffold and freeze its meaning before proof search."""
+        return source_freeze_formal_contract(self, self.PIPELINE, paths, dag)
+
+    def prepare_source_contract(self, paths, dag: dict, *, state: dict | None = None,
+                                environment: dict | None = None, main_sha: str | None = None) -> dict:
+        """Pin an informal plan without generating, building, or inspecting Lean.
+
+    A plan records obligations, not trusted declarations. Only successful exact
+    candidate checks can extend ``bindings`` and ``targets`` later.
+    """
+
+        return prepare_source_contract(
+            self, self.state, paths, dag, state=state, environment=environment, main_sha=main_sha,
+        )
+
+    def invalidate_bindings(self, contract: dict, task_ids: set[str]) -> tuple[dict, set[str]]:
+        """Explicit revisions invalidate actual meaning dependencies, not just DAG hints.
+
+    Return new current state; never edit historical contracts or candidates. A
+    removed binding can only be adopted again by another checked candidate.
+    """
+        return source_invalidate_bindings(contract, task_ids)
+
+    def _check_incremental_contract(self, root: Path, contract: dict, tasks: list[dict], *, completed: set[str],
+                                    proposed_outputs: list[dict] | None, task_id: str | None,
+                                    stage: str, final: bool, layout: dict | None,
+                                    environment: dict | None, timings: dict | None) -> dict:
+        return _source_check_incremental_contract(
+            self, self.jobs, root, contract, tasks, completed=completed,
+            proposed_outputs=proposed_outputs, task_id=task_id, stage=stage, final=final, layout=layout,
+            environment=environment, timings=timings,
+        )
+
+    def check_formal_contract(self, root: Path, contract: dict, tasks: list[dict],
+                              *, completed: set[str], layout: dict | None = None,
+                              environment: dict | None = None, timings: dict | None = None,
+                              proposed_outputs: list[dict] | None = None, task_id: str | None = None,
+                              stage: str = "complete", final: bool = False) -> dict:
+        """Check exact adopted meaning; new representations extend it only on success."""
+        return source_check_formal_contract(
+            self, self.jobs, root, contract, tasks, completed=completed, layout=layout,
+            environment=environment, timings=timings, proposed_outputs=proposed_outputs, task_id=task_id,
+            stage=stage, final=final,
+        )
+
+    def _problem_matches(self, paths, state: dict) -> bool:
+        try:
+            return hashlib.sha256(paths.unity_md.read_bytes()).hexdigest() == state["problem_sha256"]
+        except OSError:
+            return False
+
+
+class ProjectContract(Contract):
+    """Check declarations in the original project."""
+
+    _dependency_directory_name = _dependency_directory_name
+
+    def _dependencies(self, root: Path) -> dict:
+        """Pin actual dependency source bytes, including local/path dependencies.
+
+    Build output is excluded. Do not trust the manifest revision alone when a
+    shared package checkout can have local edits.
+    """
+        return _project_dependencies(self, root)
+
+    def source_identity(self, root: Path, *, layout: dict | None = None) -> dict:
+        """Return the commit, source digest and environment for the current project."""
+        return source_identity(self, root, layout, project=True)
+
+    def inspect_module_context(self, root: Path, module: str, *, layout: dict,
+                               tasks: list[dict] | None = None, inventory_only: bool = True) -> dict:
+        """Inspect one real import environment, never unrelated sibling modules."""
+        return self.inspect_environment(root, tasks or [], layout=layout, module_context=[module],
+                                   _inventory_only=inventory_only)
+
+    def _inspect_contexts(self, root: Path, tasks: list[dict], *, layout: dict, timings: dict | None,
+                          external_declarations: list[str] | None,
+                          prerequisite_declarations: list[str] | None, inventory_only: bool) -> dict:
+        return _inspect_contexts(
+            self, self.jobs, root, tasks, layout=layout, timings=timings,
+            external_declarations=external_declarations, prerequisite_declarations=prerequisite_declarations,
+            inventory_only=inventory_only,
+        )
+
+    def inspect_environment(self, root: Path, tasks: list[dict], *, layout: dict | None = None,
+                            timings: dict | None = None,
+                            external_declarations: list[str] | None = None,
+                            prerequisite_declarations: list[str] | None = None,
+                            _compiled_before: dict | None = None,
+                            _inventory_only: bool = False,
+                            module_context: list[str] | None = None,
+                            _optional_evidence: bool = False) -> dict:
+        # New change-focused baselines inspect actual contexts independently;
+        # explicit legacy all/library scopes retain their saved import semantics.
+        return project_inspect_environment(
+            self, self.jobs, self.jobs, self.jobs, self.PIPELINE, root, tasks, layout=layout,
+            timings=timings, external_declarations=external_declarations,
+            prerequisite_declarations=prerequisite_declarations, _compiled_before=_compiled_before,
+            _inventory_only=_inventory_only, module_context=module_context,
+            _optional_evidence=_optional_evidence,
+        )
+
+    def invalidate_bindings(self, contract: dict, task_ids: set[str]) -> tuple[dict, set[str]]:
+        """Explicit revisions invalidate actual meaning dependencies, not just DAG hints.
+
+    Return new current state; never edit historical contracts or candidates. A
+    removed binding can only be adopted again by another checked candidate.
+    """
+        return project_invalidate_bindings(self, contract, task_ids)
+
+    adopted_output_records = adopted_output_records
+
+    def adopted_output_paths(self, contract: dict) -> set[str]:
+        return {row["file"] for row in self.adopted_output_records(contract)}
+
+    def adopted_output_tasks(self, contract: dict, *, root: Path | None = None) -> list[dict]:
+        """Coverage includes retained files, without requiring removed scaffolds.
+
+    Missing retained files can result from separately checked explicit cleanup;
+    current bindings still undergo their ordinary declaration/existence checks.
+    """
+        return [{"task_id": row["task_id"], "lean_decl": row["declaration"], "lean_file": row["file"]}
+                for row in self.adopted_output_records(contract)
+                if root is None or (root / row["file"]).exists()]
+
+    def _check_incremental_contract(self, root: Path, contract: dict, tasks: list[dict], *, completed: set[str],
+                                    proposed_outputs: list[dict] | None, task_id: str | None,
+                                    stage: str, final: bool, layout: dict | None,
+                                    environment: dict | None, timings: dict | None) -> dict:
+        return _project_check_incremental_contract(
+            self, self.jobs, root, contract, tasks, completed=completed,
+            proposed_outputs=proposed_outputs, task_id=task_id, stage=stage, final=final, layout=layout,
+            environment=environment, timings=timings,
+        )
+
+    def check_formal_contract(self, root: Path, contract: dict, tasks: list[dict],
+                              *, completed: set[str], layout: dict | None = None,
+                              environment: dict | None = None, timings: dict | None = None,
+                              proposed_outputs: list[dict] | None = None, task_id: str | None = None,
+                              stage: str = "complete", final: bool = False) -> dict:
+        """Check exact adopted meaning; new representations extend it only on success."""
+        return project_check_formal_contract(
+            self, self.jobs, root, contract, tasks, completed=completed, layout=layout,
+            environment=environment, timings=timings, proposed_outputs=proposed_outputs, task_id=task_id,
+            stage=stage, final=final,
+        )
+
+    def _problem_matches(self, paths, state: dict) -> bool:
+        scope_bytes = self.inputs.scope_bytes
+        try:
+            return hashlib.sha256(scope_bytes(paths)).hexdigest() == state["problem_sha256"]
+        except (OSError, ValueError, KeyError):
+            return False
+
+    def _candidate_build_reusable(self, root: Path, contract: dict, candidate: dict, current: dict) -> bool:
+        """A changes-mode build receipt includes every actual compiled context."""
+        return candidate_build_reusable(self, self.jobs, root, contract, candidate, current)

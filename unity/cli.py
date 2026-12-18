@@ -2,10 +2,9 @@
 
 import asyncclick as click
 
-from .commands import (
-    project, autoformalize, formalize, prove, optimize, worktree, solve, bump,
-    tools, maintenance, mcp,
-)
+from . import autoformalize, bump, formalize, optimize, prove, solve
+from .commands import maintenance, mcp, project, tools, worktree
+
 
 _COMMANDS = (
     project.new, project.init, autoformalize.command, formalize.command, prove.command,

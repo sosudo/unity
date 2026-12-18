@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-from unity import solve_state
+from unity.solve import solve_state
 from unity.forum import solve_server
 
 

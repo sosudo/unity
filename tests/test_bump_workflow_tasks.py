@@ -10,8 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 
-from unity import bump_tasks as tasks
-from unity import bump_verification as verification
+from unity.bump import bump_tasks as tasks, bump_verification as verification
 from unity.forum import bump_workflow_server as forum
 
 

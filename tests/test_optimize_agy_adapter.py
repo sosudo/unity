@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from unity import optimize_agy_sandbox, optimize_spawn, spawn
+from unity import optimize_agy_sandbox, spawn
+from unity.optimize import optimize_spawn
 from unity.config import Agent
 
 

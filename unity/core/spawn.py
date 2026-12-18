@@ -9,9 +9,12 @@ import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Protocol
 
 from ..config import Agent
+
 
 CompletionCallback = Callable[[str | None], Awaitable[str | None]]
 
@@ -1384,3 +1387,133 @@ async def _cleanup_codex_attempt(hooks, codex, interrupt_task, pid_file) -> None
         await hooks._close_codex_bounded(codex)
     finally:
         await hooks._drain_spawn_cleanup(hooks._terminate_process_group(pid_file, captured_births=births))
+
+
+class Spawn:
+    """Start workers and record the result of each call."""
+
+    _agent_env = staticmethod(_agent_env)
+    _sum_usage = staticmethod(_sum_usage)
+    _ts = staticmethod(_ts)
+    _write_codex_agents = staticmethod(_write_codex_agents)
+    _PERMANENT = ("exit code 1", "usage limit", "upgrade to", "authentication", "unauthorized",
+                  "401", "invalid api key", "login", "requires a newer version")
+    _CODEX_INTERRUPT_REQUEST_TIMEOUT = 10.0
+    _CODEX_INTERRUPT_DRAIN_TIMEOUT = 20.0
+    _CODEX_CLOSE_TIMEOUT = 15.0
+    _completion_feedback = _completion_feedback
+    _emit_delta = _emit_delta
+    _flush_delta = _flush_delta
+
+    def _tool_log(self, cwd, name: str, tool: str, detail: str = "") -> None:
+        """Per-call tool telemetry → .unity/logs/tools.jsonl (best-effort)."""
+        from ..config import find_unity_dir
+        return _tool_log(find_unity_dir, cwd, name, tool, detail)
+
+    def _write_run_log(self,
+        agent: Agent,
+        cwd: Path,
+        seconds: float,
+        log_context: dict | None = None,
+    ) -> None:
+        """Append per-agent run accounting to .unity/logs/run.jsonl (best-effort)."""
+        from ..config import find_unity_dir
+        return _write_run_log(self, find_unity_dir, agent, cwd, seconds, log_context)
+
+    def _worktree_write_roots(self, cwd: Path) -> tuple[Path, ...]:
+        """Grant worker source access, plus the shared paths used by existing tools.
+
+    Main-checkout phases retain their existing permissions. Resolve .unity and
+    package links: granting their parent would also grant writes to main source.
+    This isolates source edits, not mutually distrustful agents' shared state.
+    """
+        return _worktree_write_roots(self.PIPELINE, cwd)
+
+    async def _terminate_process_group(self, pid_file: Path | None) -> None:
+        return await _formal_terminate_process_group(pid_file)
+
+    def _log(self, name: str, msg, cwd=None) -> None:
+        return _formal_log(self, name, msg, cwd)
+
+    claude_spawner = claude_spawner
+
+
+class FormalSpawn(Spawn):
+    """Start a worker for formalization."""
+
+    _claude_continuation = _claude_continuation
+
+
+class ManagedSpawn(Spawn):
+    """Track worker processes until they stop."""
+
+    _process_group_alive = _process_group_alive
+    _process_group_births = _process_group_births
+    _capture_process_group_births = _capture_process_group_births
+    _terminate_process_group_checked = _terminate_process_group_checked
+
+    def _log(self, name: str, msg, cwd=None) -> None:
+        return _managed_log(self, name, msg, cwd)
+
+    async def _close_codex_bounded(self, codex) -> None:
+        # Already-cancelled workers must not start another full 15s close wait:
+        # the controller's hard cancellation drain is only 10s. Still start SDK
+        # close so its transport/router can wake registered notification queues.
+        current = asyncio.current_task()
+        timeout = (self._CODEX_CANCELLED_CLOSE_TIMEOUT if current and current.cancelling()
+                   else self._CODEX_CLOSE_TIMEOUT)
+        try:
+            await asyncio.wait_for(codex.close(), timeout=timeout)
+        except (asyncio.TimeoutError, Exception):
+            pass
+
+    _cleanup_codex_attempt = _cleanup_codex_attempt
+
+
+class RuntimeHooks(Protocol):
+    """Lifecycle and telemetry hooks used by the common execution loops."""
+    _last_run_stats: 'dict'
+    _CODEX_INTERRUPT_REQUEST_TIMEOUT: 'float'
+    _CODEX_INTERRUPT_DRAIN_TIMEOUT: 'float'
+    _CODEX_CLOSE_TIMEOUT: 'float'
+
+    def _agent_env(self, agent, codex_home=None, env_overrides=None) -> 'dict': ...
+    def _stop_requested(self, cwd) -> 'bool': ...
+    def _process_group_wrapper(self, executable: 'Path', directory: 'Path', label: 'str') -> 'tuple[Path, Path]': ...
+    async def _terminate_process_group(self, pid_file, **kwargs) -> 'None': ...
+    def _idle_guard(self, iterator, timeout): ...
+    def _log(self, name, message, cwd=None) -> 'None': ...
+    def _give_up(self, error, attempt: 'int') -> 'bool': ...
+    def _retry_sleep(self, error) -> 'float': ...
+    def _write_codex_agents(self, home, subagents) -> 'None': ...
+    def _codex_notifications(self, handle, codex, idle_timeout, stream_started, pid_file=None): ...
+    async def _cleanup_codex_attempt(self, codex, interrupt_task, pid_file) -> 'None': ...
+    async def _drain_spawn_cleanup(self, cleanup) -> 'None': ...
+    async def _completion_feedback(self, callback, final, cwd): ...
+    def _write_run_log(self, agent, cwd, seconds, log_context=None) -> 'None': ...
+    def _sum_usage(self, previous, current): ...
+    def _emit_delta(self, name, text): ...
+    def _flush_delta(self, name): ...
+    def _tool_log(self, cwd, name, tool, detail=""): ...
+
+
+@dataclass(frozen=True)
+class ExecutionPolicy:
+    """Explicit adapters around one shared set of Claude/Codex/AG loops.
+
+    Preparation hooks return backend option dictionaries, not running workers.
+    Claude preparation may return `sdk_cwd` for a separate SDK startup directory.
+    It defaults to the caller cwd and does not change lifecycle/source bindings.
+    `on_normal_completion` preserves an existing opt-in continuation API; normal
+    pipeline callers and the Optimize controller do not enable it implicitly.
+    """
+    hooks: 'RuntimeHooks'
+    claude_options: 'Callable[..., dict[str, Any]]'
+    finish_claude: 'Callable[..., None]'
+    codex_options: 'Callable[..., dict[str, Any]]'
+    antigravity_options: 'Callable[..., dict[str, Any]]'
+    callback_error: 'type[Exception]'
+    unsuccessful_error: 'type[Exception]'
+    cleanup_error: 'type[Exception]'
+    on_normal_completion: 'Callable[[str | None], Awaitable[str | None]] | None' = None
+    started_at: 'float | None' = None

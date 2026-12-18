@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from unity import optimize_spawn
+from unity.optimize import optimize_spawn
 from unity.forum import optimize_server
 from unity.config import Agent
 

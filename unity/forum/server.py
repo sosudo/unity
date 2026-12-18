@@ -17,7 +17,7 @@ from pathlib import Path
 from fastmcp import FastMCP
 
 from .. import artifacts as artifact_store
-from .. import prove_state as prove_store
+from ..prove import prove_state as prove_store
 from .. import worktree
 
 mcp = FastMCP("unity-forum")

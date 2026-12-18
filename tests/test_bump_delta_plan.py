@@ -4,8 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from unity import bump_delta as delta, bump_project as project
-from unity import bump_runtime as runtime
+from unity.bump import bump_delta as delta, bump_project as project, bump_runtime as runtime
 from test_bump_manifest_repair import informal_dag, project_baseline
 from test_bump_project import inventory, record
 

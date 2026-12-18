@@ -13,8 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 from asyncclick.testing import CliRunner
 
-from unity import solve_state
-from unity.commands import solve as solve_command
+from unity.solve import solve_state
+from unity import solve as solve_command
 from unity.config import Paths
 from solve_port_fixtures import initialize_graph, machine_snapshot, semantic_evidence, verification_receipt
 

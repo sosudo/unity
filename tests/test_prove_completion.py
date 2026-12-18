@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import asyncclick as click
 
-from unity.commands import prove as command
+from unity import prove as command
 
 
 class ProveCompletionTests(unittest.IsolatedAsyncioTestCase):

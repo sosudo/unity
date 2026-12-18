@@ -25,13 +25,19 @@ from typing import Annotated, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
-from .. import artifacts, bump_contract, bump_state
-from .. import bump_orchestrator as worktree
-from ..bump_spec import SemanticReview, RepresentationRepairRequest, RepresentationReview, SourceDiagnosis
-from .. import bump_representation, bump_spec as bump_files
-from ..bump_spec import normalize_outputs
+from .. import artifacts
+from ..bump import (
+    bump_contract, bump_state, bump_orchestrator as worktree, bump_spec as bump_files,
+    bump_representation,
+)
 from . import server as discussion
 from ..core import server as _server_core
+
+SemanticReview = bump_files.SemanticReview
+RepresentationRepairRequest = bump_files.RepresentationRepairRequest
+RepresentationReview = bump_files.RepresentationReview
+SourceDiagnosis = bump_files.SourceDiagnosis
+normalize_outputs = bump_files.normalize_outputs
 
 _hooks = sys.modules[__name__]
 
@@ -52,7 +58,7 @@ def configure(forum_dir: Path, project_root: Path, profile: str = "chunking") ->
     PROJECT_ROOT = Path(project_root).resolve()
     PROFILE = profile
     FORUM_DIR.mkdir(parents=True, exist_ok=True)
-    from .. import bump_tasks
+    from ..bump import bump_tasks
     _COMPILER_WORKFLOW = (FORUM_DIR / bump_tasks.STATE_FILE).exists()
     if _COMPILER_WORKFLOW:
         from . import bump_workflow_server
@@ -119,7 +125,7 @@ def _submit_formal_commit(
     obsolete_files: list[dict] | None = None,
     submission_context: dict | None = None,
 ) -> dict:
-    from .. import bump_workspace as bump_cache, bump_spec as bump_files
+    from ..bump import bump_workspace as bump_cache, bump_spec as bump_files
     return _server_core._submit_formal_commit(
         _hooks, bump_cache, bump_files, bump_contract, bump_state, strategy_id, author, task_id,
         commit_sha, notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
@@ -235,7 +241,8 @@ def bump_requirements(offset: int = 0, limit: int = 20) -> str:
                             if "requirement-" + key in page_ids}
     migration_commands = {}
     if contract.get("migration_policy") == 1:
-        from ..bump_planner import empty_module_commands
+        from ..bump import bump_planner
+        empty_module_commands = bump_planner.empty_module_commands
         commands = empty_module_commands(contract["project_baseline"]["migration"]["original_index"])
         migration_commands = {key: {"command_obligation": key, **value} for key, value in commands.items()
                               if "requirement-" + key in page_ids}
@@ -266,7 +273,8 @@ def bump_task(task_id: str) -> str:
 
 def _append_migration_brief(formal: dict, lines: list[str]) -> None:
     """Add instructions for declaration repairs to the migration brief."""
-    from ..bump_migration import is_migration
+    from ..bump import bump_migration
+    is_migration = bump_migration.is_migration
     if is_migration(formal.get("contract") or {}):
         lines.extend([
             "Migration assignments are declaration repairs, including mutual declaration groups "
@@ -335,7 +343,7 @@ def claim_strategy(strategy_id: str, author: str) -> dict:
 def reserve_files(author: str, task_id: str, paths: list[str],
                   share_with: list[str] | None = None) -> dict:
     """Reserve task files; only the owning task can explicitly grant other tasks sharing."""
-    from .. import bump_spec as bump_files
+    from ..bump import bump_spec as bump_files
     return _server_core.reserve_files(_hooks, bump_files, author, task_id, paths, share_with)
 
 
@@ -706,8 +714,9 @@ def validate_chunks() -> dict:
     draft_path = os.getenv("UNITY_BUMP_DRAFT_PATH", "")
     if not draft_path:
         raise ValueError("validate_chunks requires an assigned chunking draft path")
-    from ..bump_spec import bump_paths
-    from ..bump_runtime import validate_chunking_draft
+    from ..bump import bump_spec, bump_runtime
+    bump_paths = bump_spec.bump_paths
+    validate_chunking_draft = bump_runtime.validate_chunking_draft
     from ..config import Paths
 
     paths = bump_paths(Paths.from_unity_dir(_root() / ".unity"))

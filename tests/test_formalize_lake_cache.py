@@ -16,7 +16,7 @@ from unittest.mock import patch
 import uuid
 
 from unity.config import Paths
-from unity import formalize_runtime
+from unity.formalize import formalize_runtime
 
 
 class FormalizeLakeCacheTests(unittest.TestCase):
@@ -52,7 +52,7 @@ class FormalizeLakeCacheTests(unittest.TestCase):
             other_unity.write_text("#!/bin/sh\nexit 1\n")
             other_unity.chmod(0o700)
             paths = Paths.from_unity_dir(root / "project" / ".unity")
-            with patch("unity.formalize_runtime.sys.executable", str(python)), \
+            with patch("unity.formalize.formalize_runtime.sys.executable", str(python)), \
                     patch.dict(os.environ, {"PATH": str(global_bin)}):
                 for phase in ("chunking", "critic", "retrospective", "formalizing"):
                     with self.subTest(phase=phase):
@@ -65,7 +65,7 @@ class FormalizeLakeCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             paths = Paths.from_unity_dir(root / ".unity")
-            with patch("unity.formalize_runtime.shutil.which", return_value="/fixture/lake"):
+            with patch("unity.formalize.formalize_runtime.shutil.which", return_value="/fixture/lake"):
                 env = formalize_runtime._agent_runtime_env(paths, {"run_id": "path-test", "phase": "formalizing"}, "Luna1")
             entries = env["PATH"].split(os.pathsep)
             self.assertEqual(entries[0], str(paths.unity / "bin" / "formalize"))
@@ -111,7 +111,7 @@ class InstalledLeanCacheSandboxTests(unittest.TestCase):
             version = self.chain.name.rsplit("---v", 1)[-1]
             (work / "lean-toolchain").write_text("leanprover/lean4:v" + version + "\n")
             paths = Paths.from_unity_dir(work / ".unity")
-            with patch("unity.formalize_runtime.shutil.which", return_value=str(self.chain / "bin/lake")):
+            with patch("unity.formalize.formalize_runtime.shutil.which", return_value=str(self.chain / "bin/lake")):
                 runtime = formalize_runtime._agent_runtime_env(
                     paths, {"run_id": "sandbox-test", "phase": "formalizing"}, "Luna1",
                 )

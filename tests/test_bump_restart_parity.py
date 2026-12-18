@@ -15,7 +15,8 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
-from unity import bump_runtime, bump_spawn, formalize_runtime, formalize_spawn
+from unity.bump import bump_runtime, bump_spawn
+from unity.formalize import formalize_runtime, formalize_spawn
 
 
 def normalized_tree(source):

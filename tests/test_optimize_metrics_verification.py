@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_metrics as m, optimize_verification as v
+from unity.optimize import optimize_metrics as m, optimize_verification as v
 
 
 class MetricsAndVerificationTests(unittest.TestCase):
@@ -28,10 +28,10 @@ class MetricsAndVerificationTests(unittest.TestCase):
         self.metric = m.load_metric(self.root, "length")
         self.method = {"description": "Fixture explicitly counted tactic invocations", "direction": "lower"}
         self.calls = []
-        self.mock = patch('unity.optimize_workspace.run', side_effect=self.fake_build)
+        self.mock = patch('unity.optimize.optimize_workspace.run', side_effect=self.fake_build)
         self.mock.start()
         self.addCleanup(self.mock.stop)
-        discover = patch("unity.optimize_workspace.discover", return_value={"modules": {"Example.lean": "Example"}, "unmatched": [], "issues": []})
+        discover = patch("unity.optimize.optimize_workspace.discover", return_value={"modules": {"Example.lean": "Example"}, "unmatched": [], "issues": []})
         discover.start()
         self.addCleanup(discover.stop)
 
@@ -204,7 +204,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
         before = self.measurement(3, identity=identity, kind="measured")
         after = self.measurement(1, identity=identity)
         saved = deepcopy((before, after, self.metric, identity))
-        with patch.object(v, "_git", side_effect=AssertionError("no Git")), patch('unity.optimize_workspace.run', side_effect=AssertionError("no tools")):
+        with patch.object(v, "_git", side_effect=AssertionError("no Git")), patch('unity.optimize.optimize_workspace.run', side_effect=AssertionError("no tools")):
             self.assertEqual(m.measurement_errors(before, self.metric, identity, subject="first"), [])
             self.assertEqual(m.measurement_errors(after, self.metric, identity, subject="first"), [])
             self.assertEqual(m.comparison_errors(before, after, subject="first"), [])
@@ -314,7 +314,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
             if "+Example" in command:
                 return subprocess.CompletedProcess(command, 1, "Example.lean:1:0: error: failed selected module\n", "")
             return subprocess.CompletedProcess(command, 0, "default passed\n", "")
-        with patch('unity.optimize_workspace.run', side_effect=fake):
+        with patch('unity.optimize.optimize_workspace.run', side_effect=fake):
             build = v.build_scope(self.root, scope=self.scope)
         self.assertFalse(build["passed"])
         self.assertEqual([row["passed"] for row in build["builds"]], [True, False])
@@ -322,7 +322,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
 
     def test_selected_srcdir_file_uses_actual_lake_module_mapping(self):
         self.write("src/Nested.lean", "theorem nested : True := by trivial\n")
-        with patch("unity.optimize_workspace.discover", return_value={"modules": {"src/Nested.lean": "Nested"}, "unmatched": [], "issues": []}):
+        with patch("unity.optimize.optimize_workspace.discover", return_value={"modules": {"src/Nested.lean": "Nested"}, "unmatched": [], "issues": []}):
             build = v.build_scope(self.root, scope={"files": ["src/Nested.lean"]}, selected_files=["src/Nested.lean"])
         self.assertTrue(build["passed"])
         self.assertEqual(build["commands"][-1], ["lake", "--rehash", "build", "+Nested"])
@@ -330,7 +330,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
 
     def test_unowned_selected_source_is_unchecked_not_default_build_success(self):
         self.write("Draft.lean", "theorem draft : True := by trivial\n")
-        with patch("unity.optimize_workspace.discover", return_value={"modules": {}, "unmatched": ["Draft.lean"], "issues": []}):
+        with patch("unity.optimize.optimize_workspace.discover", return_value={"modules": {}, "unmatched": ["Draft.lean"], "issues": []}):
             build = v.build_scope(self.root, scope={}, selected_files=["Draft.lean"])
         self.assertFalse(build["passed"])
         self.assertEqual(build["unchecked_files"], ["Draft.lean"])
@@ -343,7 +343,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
 
     def test_changed_actual_build_directory_rejected_before_build(self):
         layout = {"modules": {"Example.lean": "Example"}, "build_dir": "generated", "unmatched": [], "issues": []}
-        with patch("unity.optimize_workspace.discover", return_value=layout):
+        with patch("unity.optimize.optimize_workspace.discover", return_value=layout):
             with self.assertRaisesRegex(ValueError, "build directory differs"):
                 v.build_scope(self.root, scope=self.scope, selected_files=["Example.lean"])
         self.assertEqual(self.calls, [])
@@ -355,7 +355,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
         def fake(root, command, **kwargs):
             self.write("generated/lib/Example.olean", "offline generated output")
             return subprocess.CompletedProcess(command, 0, "build passed\n", "")
-        with patch("unity.optimize_workspace.discover", return_value=layout), patch('unity.optimize_workspace.run', side_effect=fake):
+        with patch("unity.optimize.optimize_workspace.discover", return_value=layout), patch('unity.optimize.optimize_workspace.run', side_effect=fake):
             build = v.build_scope(self.root, scope=scope, selected_files=["Example.lean"])
         self.assertTrue(build["passed"])
         self.assertEqual(v.file_identity(self.root, scope), before)
@@ -365,7 +365,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
         self.install_metric("completion")
         metric = m.load_metric(self.root, "completion")
         baseline = self.baseline(2, metric=metric)
-        with patch("unity.optimize_workspace.discover", return_value={"modules": {}, "unmatched": ["Example.lean"], "issues": []}):
+        with patch("unity.optimize.optimize_workspace.discover", return_value={"modules": {}, "unmatched": ["Example.lean"], "issues": []}):
             snapshot = v.verify_candidate(self.root, baseline=baseline, metric=metric, scope=self.scope,
                 measurements={"first": self.measurement(1, metric=metric)})
         self.assertFalse(snapshot["passed"])
@@ -374,13 +374,13 @@ class MetricsAndVerificationTests(unittest.TestCase):
     def test_completion_allows_broken_baseline(self):
         self.install_metric("completion")
         metric = m.load_metric(self.root, "completion")
-        with patch('unity.optimize_workspace.run', return_value=subprocess.CompletedProcess([], 1, "Example.lean:1:0: error: unknown name\n", "")):
+        with patch('unity.optimize.optimize_workspace.run', return_value=subprocess.CompletedProcess([], 1, "Example.lean:1:0: error: unknown name\n", "")):
             baseline = self.baseline(1, metric=metric)
         self.assertFalse(baseline["build"]["passed"])
         self.assertEqual(len(baseline["build"]["errors"]), 1)
 
     def test_length_does_not_call_broken_baseline_success(self):
-        with patch('unity.optimize_workspace.run', return_value=subprocess.CompletedProcess([], 1, "error: bad build\n", "")):
+        with patch('unity.optimize.optimize_workspace.run', return_value=subprocess.CompletedProcess([], 1, "error: bad build\n", "")):
             with self.assertRaisesRegex(ValueError, "baseline build failed"):
                 self.baseline()
 
@@ -455,7 +455,7 @@ class MetricsAndVerificationTests(unittest.TestCase):
 
     def test_successful_report_is_pure_and_primary_bound(self):
         state = self.completed()
-        with patch.object(v, "_git", side_effect=AssertionError("must not run Git")), patch('unity.optimize_workspace.run', side_effect=AssertionError("must not run tools")):
+        with patch.object(v, "_git", side_effect=AssertionError("must not run Git")), patch('unity.optimize.optimize_workspace.run', side_effect=AssertionError("must not run tools")):
             result = v.completion_report(state)
         self.assertEqual(result["status"], "accepted")
         state["review"]["verdict"]["author"] = "Other"

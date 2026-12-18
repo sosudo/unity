@@ -9,10 +9,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from unity.orchestrator import build_mcp
-from unity.solve_formal_orchestrator import build_solve_formal_mcp
+from unity.solve import solve_formal_orchestrator
 from unity.config import Agent
-from unity.solve_formal_spawn import _write_codex_config, solve_mcp_with_runtime_env, spawn
+from unity.solve import solve_formal_spawn
 from unity.spawn import _write_codex_config as prove_write_codex_config, spawn as prove_spawn
+
+build_solve_formal_mcp = solve_formal_orchestrator.build_solve_formal_mcp
+_write_codex_config = solve_formal_spawn._write_codex_config
+solve_mcp_with_runtime_env = solve_formal_spawn.solve_mcp_with_runtime_env
+spawn = solve_formal_spawn.spawn
 
 
 def worker(name="Ada", backend="codex"):
@@ -116,8 +121,8 @@ class SolveNativeMcpEnvironmentTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(backend=backend_name), patch.dict(os.environ, controller_env, clear=True):
                 servers = build_solve_formal_mcp(paths, "formalizing")
                 snapshot = copy.deepcopy(servers)
-                with patch(f"unity.solve_formal_spawn.{backend_function}", new_callable=AsyncMock, return_value="done") as backend, \
-                     patch("unity.solve_formal_spawn._write_run_log"):
+                with patch(f"unity.solve.solve_formal_spawn.{backend_function}", new_callable=AsyncMock, return_value="done") as backend, \
+                     patch("unity.solve.solve_formal_spawn._write_run_log"):
                     await asyncio.gather(*(
                         spawn(
                             worker(name, backend_name), "system", "task", Path("/test/project"), servers,

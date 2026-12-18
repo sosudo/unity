@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import bump_inventory as inventory, bump_migration as migration
+from unity.bump import bump_inventory as inventory, bump_migration as migration
 
 
 def lean_name(*parts):
@@ -227,7 +227,7 @@ class MigrationBaselineTests(unittest.TestCase):
             lookalike = root / "target/.worktrees/bump-worker"
             lookalike.mkdir(parents=True)
             (lookalike / ".git").write_text("gitdir: /foreign/repository/worktrees/worker\n")
-            with patch("unity.bump_contract._git", side_effect=["/foreign/common", "/bound/common"]):
+            with patch("unity.bump.bump_contract._git", side_effect=["/foreign/common", "/bound/common"]):
                 with self.assertRaisesRegex(ValueError, "sealed target or an owned Bump worktree"):
                     migration.require_inputs(lookalike, value)
             with self.assertRaisesRegex(ValueError, "sealed target or an owned Bump worktree"):
@@ -243,7 +243,7 @@ class MigrationBaselineTests(unittest.TestCase):
                 (root / tree).mkdir()
                 for name, data in contents.items():
                     (root / tree / name).write_text(data)
-            with patch("unity.bump_contract._dependencies", return_value={}):
+            with patch("unity.bump.bump_contract._dependencies", return_value={}):
                 migration.require_inputs(root / "target", value)
                 (root / "source/Fixture.lean").write_text("def original := 2\n")
                 with self.assertRaisesRegex(ValueError, "original migration source changed"):
@@ -265,7 +265,7 @@ class MigrationBaselineTests(unittest.TestCase):
                     for name, data in contents.items():
                         (root / tree / name).write_text(data)
                 (root / preserved / "Added.lean").write_text("def newInput := 1\n")
-                with patch("unity.bump_contract._dependencies", return_value={}):
+                with patch("unity.bump.bump_contract._dependencies", return_value={}):
                     with self.assertRaises(ValueError):
                         migration.require_inputs(root / "target", value)
 
@@ -366,19 +366,19 @@ class DeclarationRepairProgressTests(unittest.TestCase):
         (folder / "diagnostics.json").write_text(json.dumps({"main_sha": "a" * 40,
             "errors": [self.other_error]}))
         for target, values in (
-            ("unity.bump_migration.require_inputs", {}),
-            ("unity.bump_migration._patch_issues", {"return_value": []}),
-            ("unity.bump_contract._git", {"return_value": "a" * 40}),
-            ("unity.bump_contract.policy_hash", {"return_value": "b" * 64}),
-            ("unity.bump_contract.adopted_output_records", {"return_value": {}}),
-            ("unity.bump_contract._seal_contract", {"side_effect": migration.seal}),
+            ("unity.bump.bump_migration.require_inputs", {}),
+            ("unity.bump.bump_migration._patch_issues", {"return_value": []}),
+            ("unity.bump.bump_contract._git", {"return_value": "a" * 40}),
+            ("unity.bump.bump_contract.policy_hash", {"return_value": "b" * 64}),
+            ("unity.bump.bump_contract.adopted_output_records", {"return_value": {}}),
+            ("unity.bump.bump_contract._seal_contract", {"side_effect": migration.seal}),
         ):
             mocked = patch(target, **values)
             mocked.start()
             self.addCleanup(mocked.stop)
 
     def verify(self, current=None, returncode=1):
-        with patch('unity.bump_planner.diagnostics_from_output', return_value=current or self.current):
+        with patch('unity.bump.bump_planner.diagnostics_from_output', return_value=current or self.current):
             return migration.verify_candidate(self.root, self.contract, self.task, self.candidate,
                 formal_tasks=[self.task], build={"returncode": returncode, "output": "fixture diagnostics"},
                 layout={"modules": {"Fixture.lean": "Fixture"}})
@@ -467,7 +467,7 @@ class DeclarationAssignmentBoundaryTests(unittest.TestCase):
         task = {"task_id": key, "migration": {"kind": "declaration", "original_ids": [key]}}
         candidate = {"base_main_sha": "a" * 40, "commit_sha": "b" * 40, "changed_paths": ["Helper.lean"]}
         for body in ("theorem helper : True := by sorry\n", "axiom helper : False\n"):
-            with self.subTest(body=body), patch("unity.bump_migration._git_text", return_value=body):
+            with self.subTest(body=body), patch("unity.bump.bump_migration._git_text", return_value=body):
                 issues = migration._patch_issues(Path("/fixture/target"), contract, task, candidate)
                 self.assertTrue(issues, "New files must not skip the same candidate trust guard as existing files")
 
@@ -518,7 +518,7 @@ class DeclarationAssignmentBoundaryTests(unittest.TestCase):
         task = {"task_id": key, "migration": {"kind": "declaration", "original_ids": [key]}}
         candidate = {"base_main_sha": "a" * 40, "commit_sha": "b" * 40, "changed_paths": ["Helper.lean"]}
         body = '-- sorry admit axiom\n/- axiom /- sorry -/ admit -/\ndef helper : String := "sorry admit axiom"\n'
-        with patch("unity.bump_migration._git_text", return_value=body):
+        with patch("unity.bump.bump_migration._git_text", return_value=body):
             self.assertEqual(migration._patch_issues(Path("/fixture/target"), contract, task, candidate), [])
 
 
@@ -537,7 +537,7 @@ class DeclarationColumnBoundaryTests(unittest.TestCase):
             task = {"task_id": key, "migration": {"kind": "declaration", "original_ids": [key]}}
             candidate = {"base_main_sha": "a" * 40, "commit_sha": "b" * 40,
                          "changed_paths": ["Fixture.lean"]}
-            with patch("unity.bump_migration._git_text", side_effect=[before, after]):
+            with patch("unity.bump.bump_migration._git_text", side_effect=[before, after]):
                 return migration._patch_issues(root / "target", contract, task, candidate)
 
     def test_only_assigned_declaration_can_change_on_shared_line(self):

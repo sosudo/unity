@@ -2,6 +2,8 @@
 
 import asyncio
 import ast
+import inspect
+import textwrap
 import json
 import os
 from pathlib import Path
@@ -12,8 +14,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from unity import optimize_spawn, optimize_worktree, spawn, worktree
-from unity.execution_policy import ExecutionPolicy
+from unity.optimize import optimize_spawn, optimize_worktree
+from unity import spawn, worktree
+from unity.core.spawn import ExecutionPolicy
 from unity.forum import optimize_server
 from unity.config import Agent
 
@@ -45,7 +48,8 @@ class SharedExecutionAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(policy.hooks, optimize_spawn)
                 self.assertIs(policy.on_normal_completion, callback)
                 # An adapter must not quietly grow a second retry/stream loop.
-                tree = ast.parse(Path(optimize_spawn.__file__).read_text())
+                source = inspect.getsource(getattr(optimize_spawn, name))
+                tree = ast.parse(textwrap.dedent(source))
                 function = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
                                 and node.name == name)
                 self.assertFalse(any(isinstance(node, (ast.For, ast.AsyncFor, ast.While))
@@ -120,7 +124,7 @@ class SharedExecutionAdapterTests(unittest.IsolatedAsyncioTestCase):
             scratch.mkdir()
             with patch.object(optimize_spawn, "_worktree_write_roots", return_value=(root,)), \
                     patch.object(optimize_spawn, "_claude_sandbox_tmpdir", return_value=scratch), \
-                    patch('unity.optimize_worktree.claude_worktree_options', side_effect=ValueError("fixture")):
+                    patch('unity.optimize.optimize_worktree.claude_worktree_options', side_effect=ValueError("fixture")):
                 with self.assertRaisesRegex(ValueError, "fixture"):
                     optimize_spawn._claude_options(root, "system", {}, "bypassPermissions", {})
             self.assertFalse(scratch.exists())

@@ -614,3 +614,53 @@ async def source_repair_turn(
             paths.forum, issue_id, agent.name, claim["attempt_id"], error=error,
         )
     return {"status": "attempted", "issue": issue, "error": error}
+
+
+class Representation:
+    """Record reviews of formal statements and their source material."""
+
+    _merge_lock = staticmethod(_merge_lock)
+    repair_attempt_limit = staticmethod(repair_attempt_limit)
+    representation_review_input = representation_review_input
+    snapshot = snapshot
+    queue_representation_review = queue_representation_review
+    attempted_reviewers = attempted_reviewers
+
+    def pending_representation_reviews(self, state: 'dict') -> 'list[dict]':
+        return [record for key in state.get("formal_tasks", {})
+                if (record := self.current_representation_review(state, key)) and record["status"] == "pending"]
+
+    claim_representation_review = claim_representation_review
+    _source_issue = _source_issue
+    finish_representation_attempt = finish_representation_attempt
+    recover_representation_reviews = recover_representation_reviews
+    source_diagnosis_input = source_diagnosis_input
+
+    def source_diagnosis_current(self, state: 'dict', issue_id: 'str') -> 'dict | None':
+        row = state.get("source_issues", {}).get(issue_id, {}).get("diagnosis")
+        return deepcopy(row) if row and row["input_sha256"] == self.source_diagnosis_input(state, issue_id)["input_sha256"] else None
+
+    def persist_report(self, paths, *, accepted: 'bool' = True) -> 'dict':
+        """Publish an idempotent immutable report without recompiling or changing acceptance.
+
+    Incomplete reports describe observed recorded state, not a currently verified
+    or accepted source revision. Accepted reports are rechecked against current
+    inputs under the same merge lock used by candidate integration.
+    """
+        return persist_report(
+            self, self.contract, self.state, self.PIPELINE, paths, accepted=accepted,
+        )
+
+    def _state(self):
+        # State calls these helpers while holding its existing transaction.
+
+        return self.state
+
+    submit_representation_review = submit_representation_review
+    submit_source_diagnosis = submit_source_diagnosis
+
+    async def run_source_repairs(self, roster, paths, max_attempts, issue_ids=None) -> 'dict':
+        """Rotate the existing roster over requested open issues; never run model rounds."""
+        return await run_source_repairs(
+            self, self.state, roster, paths, max_attempts, issue_ids,
+        )

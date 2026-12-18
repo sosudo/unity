@@ -20,8 +20,11 @@ from ..blueprint import (
     scan_blueprint as _scan_blueprint_shared,
     source_stamp as _source_stamp_shared,
 )
-from ..prove_state import load_state as _load_prove_state
-from ..solve_state import load_state as _load_solve_state
+from ..prove import prove_state
+from ..solve import solve_state
+
+_load_prove_state = prove_state.load_state
+_load_solve_state = solve_state.load_state
 
 app = FastAPI(title="unity-forum")
 FORUM_DIR: Path = Path("forum")
@@ -199,7 +202,9 @@ def _bump_history_exists() -> bool:
 
 def _compiler_bump_state() -> dict | None:
     """Read the new Bump state without initializing or reconfiguring a server."""
-    from ..bump_tasks import STATE_FILE, load
+    from ..bump import bump_tasks
+    STATE_FILE = bump_tasks.STATE_FILE
+    load = bump_tasks.load
     forum = _bump_forum()
     return load(forum) if (forum / STATE_FILE).exists() else None
 
@@ -321,7 +326,9 @@ def _optimize_state() -> dict:
     """Read Optimize only; the dashboard never initializes or advances a run."""
     if not _optimize_command():
         return {}
-    from ..optimize_tasks import STATE_FILE, load
+    from ..optimize import optimize_tasks
+    STATE_FILE = optimize_tasks.STATE_FILE
+    load = optimize_tasks.load
     directory = FORUM_DIR / "optimize"
     return load(directory) if (directory / STATE_FILE).is_file() else {}
 
@@ -365,7 +372,9 @@ def _discussion_forum() -> Path:
 
 def _formalize_dag() -> dict:
     """Source-bound gap-filling DAG, independent of any saved Autoformalize graph."""
-    from ..formalize_state import assignment_view, load_state
+    from ..formalize import formalize_state
+    assignment_view = formalize_state.assignment_view
+    load_state = formalize_state.load_state
     state = load_state(_formalize_forum())
     chunks = []
     for task in state.get("formal_tasks", {}).values():
@@ -410,7 +419,9 @@ def _bump_dag() -> dict:
     current = _compiler_bump_state()
     if current is not None:
         return _compiler_bump_dag(current)
-    from ..bump_state import assignment_view, load_state
+    from ..bump import bump_state
+    assignment_view = bump_state.assignment_view
+    load_state = bump_state.load_state
     state = load_state(_bump_forum())
     chunks = []
     for task in state.get("formal_tasks", {}).values():
@@ -452,7 +463,9 @@ def _bump_dag() -> dict:
 
 def _autoformalize_dag() -> dict:
     """Informal source DAG with independent implementation/review evidence."""
-    from ..autoformalize_state import assignment_view, load_state
+    from ..autoformalize import autoformalize_state
+    assignment_view = autoformalize_state.assignment_view
+    load_state = autoformalize_state.load_state
     state = load_state(_autoformalize_forum())
     chunks = []
     for task in state.get("formal_tasks", {}).values():
@@ -495,8 +508,10 @@ def _autoformalize_dag() -> dict:
 
 def _solve_formal_dag(state: dict) -> dict:
     """Solve-owned formal graph; the informal paper graph remains separate."""
-    from ..solve_state import assignment_view, source_issues_blocking_task
-    from ..solve_representation import current_representation_review
+    from ..solve import solve_state, solve_representation
+    assignment_view = solve_state.assignment_view
+    source_issues_blocking_task = solve_state.source_issues_blocking_task
+    current_representation_review = solve_representation.current_representation_review
 
     chunks = []
     for task in state.get("formal_tasks", {}).values():
@@ -936,7 +951,8 @@ def get_autoformalize_state():
     """Independent supplied-source formalization state; no informal approval gate."""
     if not _autoformalize_command():
         return {}
-    from ..autoformalize_state import load_state
+    from ..autoformalize import autoformalize_state
+    load_state = autoformalize_state.load_state
     return load_state(_autoformalize_forum())
 
 
@@ -954,7 +970,8 @@ def get_formalize_state():
     """Existing-project source formalization state, isolated from other commands."""
     if not _formalize_command():
         return {}
-    from ..formalize_state import load_state
+    from ..formalize import formalize_state
+    load_state = formalize_state.load_state
     return load_state(_formalize_forum())
 
 
@@ -974,7 +991,8 @@ def get_bump_state():
     current = _compiler_bump_state()
     if current is not None:
         return current
-    from ..bump_state import load_state
+    from ..bump import bump_state
+    load_state = bump_state.load_state
     return load_state(_bump_forum())
 
 
@@ -1121,7 +1139,8 @@ def _agent_statuses(chunks: dict) -> list:
                         "strategy": "assisting: " + strategy.get("description", ""),
                     }
     elif _formalize_command(active=True):
-        from ..formalize_state import load_state
+        from ..formalize import formalize_state
+        load_state = formalize_state.load_state
         state = load_state(_formalize_forum())
         for strategy in state.get("strategies", {}).values():
             if strategy.get("owner") and strategy.get("status") in ("claimed", "paused"):
@@ -1135,7 +1154,8 @@ def _agent_statuses(chunks: dict) -> list:
                         "strategy": "assisting: " + strategy.get("description", ""),
                     }
     elif _autoformalize_command(active=True):
-        from ..autoformalize_state import load_state
+        from ..autoformalize import autoformalize_state
+        load_state = autoformalize_state.load_state
         state = load_state(_autoformalize_forum())
         for strategy in state.get("strategies", {}).values():
             if strategy.get("owner") and strategy.get("status") in ("claimed", "paused"):
@@ -2749,19 +2769,23 @@ def api_run_stop(payload: dict = Body(default={})):
         # worktrees get cleaned up. Force mode (second click) kills the process group.
         (ROOT_DIR / "stop-requested").write_text(str(time.time()))
         if st.get("command") == "formalize":
-            from ..formalize_workspace import terminate
+            from ..formalize import formalize_workspace
+            terminate = formalize_workspace.terminate
             terminate(_project_root())
         elif st.get("command") == "bump":
-            from ..bump_workspace import terminate
+            from ..bump import bump_workspace
+            terminate = bump_workspace.terminate
             unity = _bump_unity()
             (unity / "stop-requested").write_text(str(time.time()))
             terminate(unity.parent)
         return {"ok": True, "stopping": True}
     if st.get("command") == "formalize":
-        from ..formalize_workspace import terminate
+        from ..formalize import formalize_workspace
+        terminate = formalize_workspace.terminate
         terminate(_project_root())
     elif st.get("command") == "bump":
-        from ..bump_workspace import terminate
+        from ..bump import bump_workspace
+        terminate = bump_workspace.terminate
         terminate(_bump_unity().parent)
     pid = st["pid"]
     try:

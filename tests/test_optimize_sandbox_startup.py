@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_spawn
+from unity.optimize import optimize_spawn
 
 
 # The pinned CLI appends these missing-file mounts after explicit denyWrite.

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from . import autoformalize_workspace as autoformalize_jobs
+from .autoformalize import autoformalize_workspace as autoformalize_jobs
 from .core import workspace as guard
 from .core.workspace import _command_index
 

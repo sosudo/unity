@@ -191,26 +191,30 @@ async def mcp(server, tool, args, args_file):
     else:
         if active_bump:
             from dataclasses import replace
-            from ..bump_orchestrator import build_bump_mcp
+            from ..bump import bump_orchestrator
+            build_bump_mcp = bump_orchestrator.build_bump_mcp
             shared_forum, shared_root = _bump_shared_paths(paths)
             specs = build_bump_mcp(
                 replace(paths, forum=shared_forum, project_root=shared_root), bump_profile)
         elif active_formalize:
             from dataclasses import replace
-            from ..formalize_orchestrator import build_formalize_mcp
+            from ..formalize import formalize_orchestrator
+            build_formalize_mcp = formalize_orchestrator.build_formalize_mcp
             shared_forum, shared_root = _formalize_shared_paths(paths)
             specs = build_formalize_mcp(
                 replace(paths, forum=shared_forum, project_root=shared_root), formalize_profile)
         elif active_autoformalize:
             from dataclasses import replace
-            from ..autoformalize_orchestrator import build_autoformalize_mcp
+            from ..autoformalize import autoformalize_orchestrator
+            build_autoformalize_mcp = autoformalize_orchestrator.build_autoformalize_mcp
             shared_forum, _ = _autoformalize_shared_paths(paths)
             specs = build_autoformalize_mcp(replace(paths, forum=shared_forum), autoformalize_profile)
         elif active_solve and solve_profile in {
             "chunking", "formalizing", "critic", "source_repair", "representation_review",
         }:
             from dataclasses import replace
-            from ..solve_formal_orchestrator import build_solve_formal_mcp
+            from ..solve import solve_formal_orchestrator
+            build_solve_formal_mcp = solve_formal_orchestrator.build_solve_formal_mcp
             shared_forum, shared_root = _solve_shared_paths(paths)
             specs = build_solve_formal_mcp(
                 replace(paths, forum=shared_forum, project_root=shared_root), solve_profile,
@@ -218,7 +222,7 @@ async def mcp(server, tool, args, args_file):
         else:
             specs = build_solve_mcp(paths, solve_profile) if active_solve else build_mcp(paths)
         if active_prove:
-            from .. import prove_mcp
+            from ..prove import prove_mcp
             # .unity may link to shared main; project_root retains the caller's checkout.
             specs = prove_mcp.for_checkout(specs, paths.project_root)
         if server not in specs:

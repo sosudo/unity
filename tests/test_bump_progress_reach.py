@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from unity import bump_tasks, bump_verification
+from unity.bump import bump_tasks, bump_verification
 
 _TEST_LAKE = os.environ.get("UNITY_BUMP_TEST_LAKE", "")
 

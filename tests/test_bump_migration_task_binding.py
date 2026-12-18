@@ -4,7 +4,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from unity import bump_inventory as inventory, bump_migration as migration, bump_planner as planner
+from unity.bump import bump_inventory as inventory, bump_migration as migration, bump_planner as planner
 from test_bump_migration_checks import declaration, report
 
 

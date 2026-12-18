@@ -12,8 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import bump_contract as contract
-from unity import bump_project as project
+from unity.bump import bump_contract as contract, bump_project as project
 
 
 class InstalledLeanDeltaTests(unittest.TestCase):

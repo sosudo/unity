@@ -293,7 +293,7 @@ def build_prove_dag(project_root: Path, unity_dir: Path, targets: str = "All") -
     unity_dir = Path(unity_dir)
 
     # Freeze types only from a successful build and the Prove kernel inspector.
-    from . import prove_contract
+    from .prove import prove_contract
     try:
         build = subprocess.run(["lake", "build"], cwd=project_root, check=False)
     except OSError as exc:

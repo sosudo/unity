@@ -139,8 +139,9 @@ class _Fixture:
         return sandbox
 
     def scoring_fixture(self):
-        from unity import optimize_metrics as metrics, optimize_tasks as tasks
-        from unity import optimize_verification as verification
+        from unity.optimize import (
+            optimize_metrics as metrics, optimize_tasks as tasks, optimize_verification as verification,
+        )
 
         directory = self.project / ".unity" / "forum" / "optimize"
         scope = {"targets": "Main.lean only", "files": ["Main.lean"]}
@@ -198,7 +199,7 @@ class _Fixture:
         return directory, request["request_id"], subject, program
 
     def assert_advisory_score_only(self, directory, request_id, subject):
-        from unity import optimize_tasks as tasks
+        from unity.optimize import optimize_tasks as tasks
         state = tasks.load(directory)
         report = state["scoring_requests"][request_id]["reports"][subject]
         self.assertEqual(report["raw_value"], 1)
@@ -582,7 +583,8 @@ class OptimizeAgySandboxPolicyTests(_Fixture, unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[-3:], [str(self.agy), "--print", "feedback with spaces"])
 
     def test_outer_owned_group_wrapper_is_isolated_before_python_startup(self):
-        from unity.optimize_spawn import _process_group_wrapper
+        from unity.optimize import optimize_spawn
+        _process_group_wrapper = optimize_spawn._process_group_wrapper
         self.fake_bwrap.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
         sandbox = self.prepare()
         wrapper, pid_file = _process_group_wrapper(Path(sandbox.executable),

@@ -15,7 +15,10 @@ import tempfile
 import traceback
 
 from . import artifacts
-from .optimize_spawn import _optimize_codex_tool_policy, optimize_mcp_with_runtime_env
+from .optimize import optimize_spawn
+
+_optimize_codex_tool_policy = optimize_spawn._optimize_codex_tool_policy
+optimize_mcp_with_runtime_env = optimize_spawn.optimize_mcp_with_runtime_env
 
 
 def worker_context(environ=None, cwd=None):
@@ -44,7 +47,8 @@ def worker_context(environ=None, cwd=None):
         raise ValueError("Optimize private worktree does not bind this project")
     if (unity / "forum").resolve() != root / ".unity/forum":
         raise ValueError("Optimize shared forum binding changed")
-    from .optimize_workflow import paths_for
+    from .optimize import optimize_workflow
+    paths_for = optimize_workflow.paths_for
     return paths_for(root), tree, profile, author
 
 
@@ -83,7 +87,8 @@ async def call_tool(server, tool, arguments, *, environ=None, cwd=None):
         raise ValueError("MCP arguments must be a JSON object")
     env = os.environ if environ is None else environ
     paths, tree, profile, author = worker_context(env, cwd)
-    from .optimize_workflow import mcp_servers
+    from .optimize import optimize_workflow
+    mcp_servers = optimize_workflow.mcp_servers
     servers = optimize_mcp_with_runtime_env(mcp_servers(paths, profile), env)
     server = "unity-forum" if server == "forum" else server
     score_only = bool(env.get("UNITY_OPTIMIZE_SCORE_REQUEST_ID", "").strip())

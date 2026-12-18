@@ -14,9 +14,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from fastmcp import Client
 
-from unity import optimize_tasks as tasks, optimize_workflow as workflow
+from unity.optimize import optimize_tasks as tasks, optimize_workflow as workflow
 from unity.forum import optimize_server as forum
-from unity.optimize_spawn import SpawnCleanupError
+from unity.optimize import optimize_spawn
+
+SpawnCleanupError = optimize_spawn.SpawnCleanupError
 
 
 class OptimizeWorkflowLifecycleTests(unittest.IsolatedAsyncioTestCase):

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import claude_agent_sdk
 
 from unity import spawn
-from unity.execution_policy import ExecutionPolicy
+from unity.core.spawn import ExecutionPolicy
 
 
 class ResultMessage:

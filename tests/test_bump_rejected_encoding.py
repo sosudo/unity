@@ -5,7 +5,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from unity import bump_contract as contract, bump_representation as review, bump_state as state
+from unity.bump import bump_contract as contract, bump_representation as review, bump_state as state
 from test_bump_manifest_repair import ManifestStateFixture, output
 
 

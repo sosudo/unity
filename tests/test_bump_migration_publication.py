@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import bump_state
+from unity.bump import bump_state
 
 
 class MigrationPublicationTests(unittest.TestCase):
@@ -70,7 +70,7 @@ class MigrationPublicationTests(unittest.TestCase):
         identities = {key: {"path": "Fixture.lean", "original_ids": [key]} for key in tasks}
         previous = {old["task_id"]: deepcopy(old)}
         compiler = {"controller": "metadata"}
-        with patch("unity.bump_migration.bind_task_identities", return_value=identities) as bind:
+        with patch("unity.bump.bump_migration.bind_task_identities", return_value=identities) as bind:
             bump_state._bind_migration_tasks(state, previous_tasks=previous, compiler_metadata=compiler)
         bind.assert_called_once_with(baseline, requirements, tasks,
                                      previous_tasks=previous, compiler_metadata=compiler)
@@ -91,7 +91,7 @@ class MigrationPublicationTests(unittest.TestCase):
                     state["formal_candidates"]["candidate"] = {
                         "candidate_id": "candidate", "status": "submitted" if operation == "begin" else "merging"}
                 before = bump_state.state_path(forum).read_bytes()
-                with patch("unity.bump_migration.require_task_identities",
+                with patch("unity.bump.bump_migration.require_task_identities",
                            side_effect=ValueError("missing migration identity")) as guard:
                     with self.assertRaisesRegex(ValueError, "missing migration identity"):
                         if operation == "begin":

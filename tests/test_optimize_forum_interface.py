@@ -19,8 +19,10 @@ from claude_agent_sdk import ClaudeAgentOptions
 from claude_agent_sdk._errors import CLIJSONDecodeError
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
-from unity import artifacts, optimize_mcp_bridge as bridge, optimize_tasks as tasks
-from unity import optimize_metrics as metrics, optimize_verification as verification
+from unity import artifacts, optimize_mcp_bridge as bridge
+from unity.optimize import (
+    optimize_tasks as tasks, optimize_metrics as metrics, optimize_verification as verification,
+)
 from unity.forum import optimize_server as forum
 
 
@@ -812,8 +814,10 @@ class OptimizeForumInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(text)["schema"], "optimize-plan-validation-v1")
 
     async def test_native_catalog_and_shell_policy_match_without_phase_permission_expansion(self):
-        from unity.optimize_spawn import _optimize_codex_tool_policy
-        from unity.optimize_workflow import mcp_servers, paths_for
+        from unity.optimize import optimize_spawn, optimize_workflow
+        _optimize_codex_tool_policy = optimize_spawn._optimize_codex_tool_policy
+        mcp_servers = optimize_workflow.mcp_servers
+        paths_for = optimize_workflow.paths_for
         for profile in forum.PROFILES:
             async with Client(forum.build_server(profile)) as client:
                 names = {tool.name for tool in await client.list_tools()}

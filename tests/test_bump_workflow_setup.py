@@ -11,7 +11,7 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from unity import bump_dependencies as deps, bump_setup as setup, bump_recursive as recursive
+from unity.bump import bump_dependencies as deps, bump_setup as setup, bump_recursive as recursive
 from unity.config import Paths
 
 

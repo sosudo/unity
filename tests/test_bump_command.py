@@ -7,10 +7,12 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from asyncclick.testing import CliRunner
-from unity import bump_setup, bump_tasks, bump_workflow
-from unity.commands import bump as command
+from unity.bump import bump_setup, bump_tasks, bump_workflow
+from unity import bump as command
 from unity.config import Paths
-from unity.bump_spec import bump_paths
+from unity.bump import bump_spec
+
+bump_paths = bump_spec.bump_paths
 
 
 class BumpCommandTests(unittest.IsolatedAsyncioTestCase):

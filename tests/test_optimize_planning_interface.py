@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from unity import optimize_tasks as tasks
+from unity.optimize import optimize_tasks as tasks
 
 
 class OptimizePlanningInterfaceTests(unittest.TestCase):

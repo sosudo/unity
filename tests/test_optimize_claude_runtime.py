@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import claude_agent_sdk
 
-from unity import optimize_spawn
+from unity.optimize import optimize_spawn
 
 
 class ResultMessage:

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
-from unity import optimize_spawn
+from unity.optimize import optimize_spawn
 
 
 _SERVER_SCRIPT = r'''import os, pathlib, subprocess, sys, time

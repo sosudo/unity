@@ -8,8 +8,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from unity import optimize_metrics as metrics, optimize_tasks as tasks
-from unity import optimize_verification as verification
+from unity.optimize import (
+    optimize_metrics as metrics, optimize_tasks as tasks, optimize_verification as verification,
+)
 from unity.forum import optimize_server as forum
 
 
@@ -603,7 +604,7 @@ def draft := sorry
     def test_measurements_preserve_provenance_and_method(self):
         self.baseline_and_round()
         identity = seal({"main_sha": "base", "files": {"A.lean": "current"}, "config": {}})
-        with patch("unity.optimize_verification.file_identity", return_value=identity):
+        with patch("unity.optimize.optimize_verification.file_identity", return_value=identity):
             row = forum.record_current_measurement("Bob", self.chunks[0], 3, self.method, "three actual tactics")
             self.assertEqual(row["evidence_kind"], "agent_judged")
             self.assertEqual(row["source_sha256"], identity["sha256"])
@@ -615,7 +616,7 @@ def draft := sorry
         self.baseline_and_round()
         identity = seal({"main_sha": "base", "files": {"A.lean": "current"}, "config": {}})
         judgment = {"improved": True, "reason": "The user-defined qualitative rubric prefers direct structure"}
-        with patch("unity.optimize_verification.file_identity", return_value=identity):
+        with patch("unity.optimize.optimize_verification.file_identity", return_value=identity):
             forum.record_current_measurement("Bob", self.chunks[0], 3, self.method, "three actual tactics",
                                                comparison_judgment=judgment)
             with self.assertRaisesRegex(ValueError, "comparison judgment"):

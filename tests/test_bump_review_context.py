@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import bump_tasks
+from unity.bump import bump_tasks
 from unity.forum import bump_workflow_server as forum
 
 

@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from unity import artifacts, autoformalize_representation, autoformalize_state, worktree
+from unity import artifacts, worktree
+from unity.autoformalize import autoformalize_representation, autoformalize_state
 from unity.forum import autoformalize_server
 
 
