@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import re
-from copy import deepcopy
 from pathlib import Path, PurePosixPath
 
 
@@ -781,3 +780,103 @@ class Project:
         """Read the native Lean import headers of the files. Give the sorted imports of each file."""
 
         return headers(root, files, workspace=self.jobs)
+
+    migration = None
+
+    def capture_baseline(self, root: Path, target_scope: str = "All", inspection: dict | None = None,
+                         *, project_scope: str = "all") -> dict:
+        """Build the original project and record its baseline before dispatch."""
+        contract = self.contract
+        if project_scope == "changes":
+            if inspection is not None:
+                raise ValueError("change-focused baselines do not accept a whole-project inventory")
+            return self.delta.capture(root, target_scope)
+        return self._core.capture_baseline(self, root, target_scope, inspection, project_scope=project_scope,
+                                      contract=contract, scope_module=self)
+
+    def baseline_errors(self, baseline: dict) -> list[str]:
+        """List the errors in the project baseline."""
+        if self.migration is not None and (isinstance(baseline, dict) and baseline.get("policy") == "migration-v1"):
+            migration_errors = self.migration.baseline_errors
+            return migration_errors(baseline)
+        if isinstance(baseline, dict) and baseline.get("version") == 2:
+            return self.delta.errors(baseline)
+        return self._core.baseline_errors(self, baseline, scope_module=self)
+
+    def require_pinned_inputs(self, root: Path, baseline: dict, *, allowed_new_paths=()) -> None:
+        """Check the original files and the dependency versions before Lake runs."""
+        contract = self.contract
+        if self.migration is not None and (baseline.get("policy") == "migration-v1"):
+            require_inputs = self.migration.require_inputs
+            require_inputs(root, baseline, allowed_new_paths=allowed_new_paths)
+            return
+        root, allowed, writable = self._core.require_pinned_inputs(self, root, baseline,
+                                                              allowed_new_paths=allowed_new_paths,
+                                                              contract=contract, scope_module=self)
+        if baseline.get("version") == 2:
+            self._core.require_no_new_inputs(contract, root, baseline, allowed)
+            self.delta.require_source_edits(root, baseline, allowed_new_paths=writable)
+
+    def bind_scope(self, baseline: dict, dag: dict, *, root: Path | None = None) -> dict:
+        """Bind the plan to the original names that the user selected."""
+        if self.migration is not None and (baseline.get("policy") == "migration-v1"):
+            if self.baseline_errors(baseline):
+                raise ValueError("invalid original migration baseline")
+            return copy.deepcopy(baseline)
+        errors = self.baseline_errors(baseline)
+        if errors:
+            raise ValueError("; ".join(errors))
+        if baseline.get("version") == 2:
+            return self.delta.bind_scope(root, baseline, dag)
+        return self._core.bind_scope(self, baseline, dag)
+
+    def validate_baseline(self, root: Path, baseline: dict, inspection: dict | None = None, *,
+                          final: bool = False, allowed_new_paths=(), allowed_incomplete_declarations=(),
+                          claimed_declarations=None, allowed_incomplete_files=None) -> list[str]:
+        """Check that the project meets the original requirements."""
+        contract = self.contract
+        errors = self.baseline_errors(baseline)
+        if errors:
+            return errors
+        root = Path(root).resolve()
+        if self.migration is not None and (baseline.get("policy") == "migration-v1"):
+            try:
+                self.migration.require_inputs(root, baseline, allowed_new_paths=allowed_new_paths)
+                return []
+            except ValueError as exc:
+                return [str(exc)]
+        if baseline.get("version") == 2:
+            return self.delta.validate(root, baseline, inspection, final=final,
+                allowed_new_paths=allowed_new_paths,
+                allowed_incomplete_declarations=allowed_incomplete_declarations,
+                claimed_declarations=claimed_declarations, allowed_incomplete_files=allowed_incomplete_files)
+        return self._core.validate_baseline(self, root, baseline, inspection, errors, final=final,
+                                       allowed_new_paths=allowed_new_paths,
+                                       allowed_incomplete_declarations=allowed_incomplete_declarations,
+                                       allowed_incomplete_files=allowed_incomplete_files,
+                                       contract=contract, scope_module=self)
+
+    def mode(self, baseline: dict | None) -> str:
+        """Read the verification scope. Reject an invalid policy."""
+        if self.migration is not None and ((baseline or {}).get("policy") == "migration-v1"):
+            baseline_errors = self.migration.baseline_errors
+            issues = baseline_errors(baseline)
+            if issues:
+                raise ValueError("; ".join(issues))
+            return baseline["project_scope"]
+        if self._core.changes_requested(baseline):
+            issues = self.delta.baseline_errors(baseline)
+            if issues:
+                raise ValueError("; ".join(issues))
+            return "changes"
+        return self._core.mode(self, baseline)
+
+    def require_writable_paths(self, baseline: dict, paths) -> None:
+        """Reject changes to files outside the selected scope."""
+        if self.migration is not None and (baseline.get("policy") == "migration-v1"):
+            selected = set(baseline["migration"]["selected_modules"].values())
+            for path in paths:
+                if not self._path(path) or (path in baseline["files"] and path not in selected):
+                    raise ValueError("source is outside the original migration scope: " + str(path))
+            return
+        return self._core.require_writable_paths(self, baseline, paths)

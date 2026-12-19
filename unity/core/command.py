@@ -1,5 +1,6 @@
 """Prepare worker sessions and run the shared command steps."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -10,6 +11,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import asyncclick as click
+
+from .. import orchestrator as shared
 
 
 def _formal_round_attempted(pipeline, state: dict, previous_round: str | None) -> bool:
@@ -141,14 +144,15 @@ async def _run_critics(hooks, state_api, roster, paths, max_attempts: int | floa
         agent for agent in roster.agents
         if agent.name != roster.primary.name
     ]
-    state = state_api.load_state(paths.forum)
-    adopted = {key for row in (state["formalization"].get("spec") or {}).get("arguments", [])
-               for key in row["repair_ids"]}
-    repair_authors = {state_api.author_key(state["source_repairs"][key]["author"])
-                      for key in adopted}
-    critics = [critic for critic in critics if state_api.author_key(critic.name) not in repair_authors]
-    if not critics:
-        raise click.ClickException("No independent critic remains to review the adopted source repairs")
+    if hooks.PIPELINE != "solve":
+        state = state_api.load_state(paths.forum)
+        adopted = {key for row in (state["formalization"].get("spec") or {}).get("arguments", [])
+                   for key in row["repair_ids"]}
+        repair_authors = {state_api.author_key(state["source_repairs"][key]["author"])
+                          for key in adopted}
+        critics = [critic for critic in critics if state_api.author_key(critic.name) not in repair_authors]
+        if not critics:
+            raise click.ClickException("No independent critic remains to review the adopted source repairs")
 
     for critic in critics:
         attempt = 0
@@ -180,7 +184,8 @@ async def _run_critics(hooks, state_api, roster, paths, max_attempts: int | floa
 async def _run_retrospective(hooks, build_pipeline_mcp, state_api, pipeline, roster, paths) -> dict:
     """Run one retrospective agent and validate its saved report."""
     run_id = state_api.load_state(paths.forum)["run_id"]
-    report_path = paths.forum / "retrospective.json"
+    project = pipeline in {"bump", "formalize"}
+    report_path = (paths.forum if project else paths.unity) / "retrospective.json"
     result = {"run_id": run_id, "status": "incomplete", "reason": "no new retrospective result saved"}
     try:
         # Reset even on --continue: an earlier result from this run is not evidence
@@ -205,7 +210,7 @@ async def _run_retrospective(hooks, build_pipeline_mcp, state_api, pipeline, ros
             "the actual checked run artifacts or source locations supporting each lesson. "
             "Do not compute file hashes; Unity records them after reading the saved files. "
             "Do not inspect Unity installation internals. Save the report and end the turn.",
-            hooks.worktree.role_view(paths.project_root, "retrospective"),
+            hooks.worktree.role_view(paths.project_root, "retrospective") if project else paths.project_root,
             build_pipeline_mcp(paths, "retrospective"),
             tools_prompt=f"{hooks.PIPELINE.upper()}_RETROSPECTIVE_TOOLS", icrl_enabled=False,
             brief_provider=hooks._brief_provider(paths, "retrospective"), mcp_profile=pipeline,
@@ -229,6 +234,71 @@ async def _run_retrospective(hooks, build_pipeline_mcp, state_api, pipeline, ros
     else:
         click.echo(f"retrospective {result['status']}: {report_path}")
     return result
+
+
+def prepare_sources(hooks, jobs, root, run_architect, validate_project):
+    """Stop active jobs before you refresh the shared build cache."""
+    jobs.terminate(root)
+    if run_architect:
+        hooks.architect(root)
+    click.echo("Refreshing Mathlib build cache...")
+    hooks.lake.cache_get(root)
+    if validate_project:
+        click.echo("Validating Lean project...")
+        hooks.lake.build(root)
+
+
+def prepare_project(jobs, contract, root, validate_project, baseline):
+    """Stop active jobs. Check the original project if the caller requests a build."""
+    jobs.terminate(root)
+    if validate_project:
+        click.echo("Validating Lean project...")
+        options = {"baseline": baseline} if baseline is not None else {}
+        result = contract.build_sources(root, full=True, task_id="resume-preflight", **options)
+        if result["returncode"]:
+            raise ValueError("existing project failed validation: " + result["output"][-3000:])
+
+
+def command_roster(hooks, state_api, paths):
+    """Load the agents and check for duplicate names."""
+    roster = hooks.load_roster(paths.agents_yaml, use_learned_strength=False)
+    names = [state_api.author_key(agent.name) for agent in roster.agents]
+    if len(names) != len(set(names)):
+        raise click.ClickException(f"{hooks.PIPELINE} agent names must be unique ignoring case")
+    return roster
+
+
+def recover_sources(hooks, jobs, state_api, paths, root):
+    """Stop active jobs and recover interrupted merges and source repairs."""
+    jobs.terminate(root)
+    try:
+        hooks.recover_interrupted_formal_merges(paths)
+        state_api.recover_source_repairs(paths.forum)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def source_input(hooks, paths, previous, fresh):
+    """Save the source files for a new run. Check the original files for a continued run."""
+    if not paths.unity_md.is_file():
+        raise click.ClickException("Missing .unity/UNITY.md; initialize the project or restore its scope/instructions file")
+    try:
+        if fresh:
+            return hooks.snapshot_sources(paths)
+        hooks.require_source_matches(paths, previous)
+        return previous["input_source"]
+    except (OSError, ValueError, KeyError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+async def chunk_sources(hooks, orchestrator, spec, runtime, contract, state_api, roster, paths, max_attempts):
+    """Use the workspace and draft checks of the current pipeline."""
+    from .. import artifacts
+    return await _chunk_source(
+        hooks, artifacts, orchestrator.chunking_workspace, spec.store_bytes, runtime.read_chunking_draft,
+        runtime.prepare_chunking_draft, runtime.seed_chunking_draft, runtime.chunking_diagnostic,
+        contract, state_api, hooks.PIPELINE, roster, paths, max_attempts,
+    )
 
 
 async def _chunk_source(
@@ -467,12 +537,13 @@ async def _chunk_source(
 
 
 def _prepare_critic_snapshot(hooks, contract_api, state_api, paths) -> bool:
-    """Make sure a current machine review snapshot exists, then enter the critic phase."""
+    """Check the current verification record before the critic starts."""
     with hooks._merge_lock(paths.project_root):
         state = state_api.load_state(paths.forum)
         if not state["formalization"].get("contract"):
+            kind = {"solve": "solve", "autoformalize": "autoformalization"}.get(hooks.PIPELINE, "formalization")
             raise click.ClickException(
-                "this formalization run has no protected formal specification; request_rechunk before resuming review"
+                f"this {kind} run has no protected formal specification; request_rechunk before resuming review"
             )
         snapshot = state["formalization"].get("review_snapshot") or {}
         if not contract_api.snapshot_is_current(paths, state, snapshot, require_complete=False):
@@ -506,7 +577,8 @@ async def _run_critic(hooks, build_pipeline_mcp, state_api, pipeline, roster, pa
         "check any remaining concerns, and submit the structured verdict before finishing. "
         if attempt > 1 else ""
     )
-    await hooks.dispatch(
+    dispatch = hooks.formal_dispatch if pipeline == "solve" else hooks.dispatch
+    await dispatch(
         [critic],
         roster,
         hooks.load_prompt(f"{hooks.PIPELINE}/CRITIC"),
@@ -524,9 +596,14 @@ async def _run_critic(hooks, build_pipeline_mcp, state_api, pipeline, roster, pa
         "Submit one structured verdict with submit_formalization_verdict and mandatory snapshot-bound "
         "per-requirement review evidence. Reopen only the exact Lean tasks that "
         "need repair. "
-        + "Do not rewrite supplied documents or reopen solving. Report source defects with evidence; "
-        "do not approve a changed or weakened result.",
-        hooks.worktree.role_view(paths.project_root, "critic"),
+        + ("Do not edit accepted PROOF.tex directly. Use lean_reopen for encoding/proof defects, "
+           "propose_source_fix for a corrected paper requiring independent paper review, or reopen_solving "
+           "when the accepted mathematics needs further informal work. UNITY.md remains the original problem; "
+           if pipeline == "solve" else
+           "Do not rewrite supplied documents or reopen solving. Report source defects with evidence; ")
+        + "do not approve a changed or weakened result.",
+        (hooks.worktree.role_view(paths.project_root, "critic") if pipeline in {"bump", "formalize"}
+         else paths.project_root),
         build_pipeline_mcp(paths, "critic"),
         tools_prompt=f"{hooks.PIPELINE.upper()}_CRITIC_TOOLS",
         icrl_enabled=False,
@@ -547,6 +624,99 @@ async def _run_critic(hooks, build_pipeline_mcp, state_api, pipeline, roster, pa
             f"critic attempt {attempt} ended without submitting a structured verdict; "
             "review remains incomplete"
         )
+
+
+async def _review_requests(hooks, state_api, state, roster, paths, max_attempts) -> bool:
+    """Repair open issues before review. Return True if the phase must start again."""
+    solving = hooks.PIPELINE == "solve"
+    if state_api.ready_source_issues(state):
+        state = await hooks.run_source_repairs(roster, paths, max_attempts)
+        if solving and state.get("phase") != "critic":
+            return True
+    request = state_api.pending_replan(state)
+    if request:
+        with hooks._merge_lock(paths.project_root):
+            state_api.begin_replan(paths.forum, request["request_id"])
+        return True
+    if state_api.open_source_issues(state):
+        if solving:
+            raise click.ClickException("Source issues remain unresolved; repair or reopen the accepted paper")
+        raise click.ClickException("Source issues remain unresolved after repair attempts; review is incomplete")
+    return False
+
+
+async def _formal_round(hooks, state_api, build_mcp, state, roster, paths, root):
+    """Count a completed round. Check the result before the next review."""
+    previous = (state["formalization"].get("last_round") or {}).get("round_id")
+    state = await hooks.run_formalizing_runtime(
+        roster, paths, build_mcp(paths, "formalizing"), hooks.load_prompt(f"{hooks.PIPELINE}/FORMALIZING"),
+    )
+    attempted = (not hooks.stop_requested(root) and state.get("phase") == "formalizing"
+                 and hooks._formal_round_attempted(state, previous))
+    if (not hooks.stop_requested(root) and state.get("phase") == "formalizing"
+            and not state_api.pending_replan(state) and not state_api.open_source_issues(state)):
+        hooks._prepare_critic_snapshot(paths)
+    return 1 if attempted else 0
+
+
+async def run_source_phases(hooks, state_api, build_mcp, roster, paths, root, max_attempts):
+    """Run planning, formalization and review until acceptance or a stop request."""
+    pipeline = hooks.PIPELINE
+    attempts = 0
+    while not hooks.stop_requested(root):
+        state = state_api.load_state(paths.forum)
+        hooks.require_source_matches(paths, state)
+        phase = state["phase"]
+        if phase == "complete":
+            break
+        if phase == "chunking":
+            await hooks._chunk_source(roster, paths, max_attempts)
+        elif phase == "formalizing":
+            if attempts >= max_attempts:
+                raise click.ClickException(
+                    f"{pipeline} exhausted MAX_ATTEMPTS={max_attempts} before formalization acceptance"
+                )
+            attempts += await _formal_round(hooks, state_api, build_mcp, state, roster, paths, root)
+        elif phase == "critic":
+            if not await _review_requests(hooks, state_api, state, roster, paths, max_attempts):
+                await hooks._run_critics(roster, paths, max_attempts)
+        else:
+            raise click.ClickException(f"unknown {pipeline} phase '{phase}'")
+
+
+def save_incomplete_report(hooks, paths, name):
+    """Save the incomplete report. Keep the original error if the save fails."""
+    try:
+        hooks.persist_report(paths, accepted=False)
+    except (OSError, ValueError) as exc:
+        hooks.click.echo(f"Warning: could not persist incomplete {name} report: {exc}")
+
+
+async def finish_source_run(hooks, roster, paths, root):
+    """Publish the report. Check an existing project again after the retrospective."""
+    pipeline = hooks.PIPELINE
+    if hooks.stop_requested(root):
+        hooks._save_incomplete_report(paths)
+        click.echo(f"{pipeline} stopped safely; rerun with --continue to resume")
+        return
+    try:
+        hooks.persist_report(paths, accepted=True)
+    except (OSError, ValueError) as exc:
+        hooks._save_incomplete_report(paths)
+        raise click.ClickException(f"Could not publish the accepted snapshot report: {exc}") from exc
+    if hooks._retrospective_enabled():
+        await hooks._run_retrospective(roster, paths)
+        if pipeline in {"bump", "formalize"}:
+            try:
+                hooks.persist_report(paths, accepted=True)
+            except (OSError, ValueError) as exc:
+                hooks._save_incomplete_report(paths)
+                raise click.ClickException(f"Project changed after acceptance; evidence preserved: {exc}") from exc
+    hooks.mark_done(paths, pipeline)
+    if pipeline == "bump":
+        click.echo("bump complete: selected original Lean declarations preserved and migration accepted")
+    else:
+        click.echo(f"{pipeline} complete: supplied-source Lean formalization accepted")
 
 
 async def call_stdio(paths, server, spec, tool, kwargs):
@@ -811,3 +981,146 @@ def codex_reasoning_effort(setting: 'str', agent_name: 'str', value: 'str | None
     if value not in allowed:
         raise ValueError(f"{setting} contains an invalid effort")
     return value
+
+
+class Orchestrator:
+    """Prepare the prompt and the environment for each worker."""
+
+    draft = staticmethod(draft)
+    load_prompt = staticmethod(shared.load_prompt)
+    mark_done = staticmethod(shared.mark_done)
+    mark_phase = staticmethod(shared.mark_phase)
+    resume_point = staticmethod(shared.resume_point)
+    stop_requested = staticmethod(shared.stop_requested)
+    toposort = staticmethod(shared.toposort)
+
+    def load_role_prompt(self, name: str) -> str:
+        """Read the prompt for the selected role."""
+        return load_role_prompt(self, self.PIPELINE, name)
+
+    def _preamble(self, agent, roster, ranking=None, *, icrl_enabled=False) -> str:
+        """Describe the roles of the workers."""
+        return _preamble(agent, roster, ranking, icrl_enabled=icrl_enabled)
+
+    async def _dispatch(self, agents, roster, base_prompt, task, cwd, mcp, tools_prompt, brief_provider,
+                        log_context, mcp_profile, on_normal_completion, env_overrides, cleanup_error=()):
+        """Start one worker for each agent. Wait for all workers to stop."""
+        pipeline = self.PIPELINE
+
+        def agent_cwd(agent):
+            return cwd[agent.name] if isinstance(cwd, dict) else cwd
+
+        any_cwd = next(iter(cwd.values())) if isinstance(cwd, dict) else cwd
+        if self.stop_requested(any_cwd):
+            self._console.print("[yellow]stop requested — skipping phase[/yellow]")
+            return []
+
+        context = self.library.library_context()
+        full = base_prompt + "\n\n" + self.load_prompt(tools_prompt)
+        if context:
+            full += "\n\n" + context
+        subagents = self.library.library_subagents()
+
+        def brief(agent):
+            if os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off":
+                return ""
+            try:
+                if brief_provider is not None:
+                    text = brief_provider(agent.name)
+                else:
+                    from ..config import find_unity_dir
+                    server = self._forum_server()
+                    unity = find_unity_dir(Path(any_cwd))
+                    if unity is None:
+                        return ""
+                    forum = unity.resolve() / "forum"
+                    profile = None
+                    if pipeline == "solve":
+                        profile = (env_overrides or {}).get("UNITY_SOLVE_PROFILE")
+                    else:
+                        forum /= pipeline
+                    server.configure(forum, unity.resolve().parent,
+                                     profile or (log_context or {}).get("phase", "chunking"))
+                    text = getattr(server, f"{pipeline}_brief")(agent.name)
+                return (
+                    f"\nWorkspace brief (live state — refresh anytime with {pipeline}_brief):\n{text}\n"
+                    if text else ""
+                )
+            except Exception:
+                return ""
+
+        dispatch_tasks = []
+
+        async def spawn_one(agent):
+            runtime_env = env_overrides
+            if pipeline in {"formalize", "bump"}:
+                from ..config import Paths, find_unity_dir
+                _agent_runtime_env = self.runtime._agent_runtime_env
+                unity = find_unity_dir(Path(agent_cwd(agent)))
+                runtime_env = {}
+                if unity is not None:
+                    runtime_env = _agent_runtime_env(
+                        Paths.from_unity_dir(unity.resolve()), log_context or {}, agent.name,
+                    )
+                runtime_env.update(env_overrides or {})
+            try:
+                return await self.spawn(
+                    agent, self._preamble(agent, roster) + brief(agent) + full, task,
+                    agent_cwd(agent), mcp, subagents=subagents,
+                    log_context=log_context, mcp_profile=mcp_profile,
+                    on_normal_completion=on_normal_completion,
+                    env_overrides=runtime_env,
+                )
+            except cleanup_error:
+                # A retained execution is fatal, not an ordinary model failure.
+                # Cancel only this dispatch's peers; gather below still drains all
+                # their owned cleanup before propagating the original failure.
+                current = asyncio.current_task()
+                for peer in dispatch_tasks:
+                    if peer is not current and not peer.done():
+                        peer.cancel()
+                raise
+
+        if pipeline == "bump":
+            # Create all peer references before the first await can expose a failure.
+            dispatch_tasks = [asyncio.create_task(spawn_one(agent)) for agent in agents]
+            results = await asyncio.gather(*dispatch_tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, self.SpawnCleanupError):
+                    raise result
+        else:
+            results = await asyncio.gather(*(spawn_one(agent) for agent in agents), return_exceptions=True)
+        for agent, result in zip(agents, results):
+            if isinstance(result, Exception):
+                self._console.print(f"[red]agent {agent.name} failed: {result!r}[/red]")
+        return results
+
+
+class ProjectOrchestrator(Orchestrator):
+    """Keep each project worker in its own Git worktree."""
+
+    def _name(self, name: str) -> str:
+        return self.PIPELINE + "-" + name
+
+    def agent_branch(self, name: str) -> str:
+        return self._shared.agent_branch(self._name(name))
+
+    def agent_worktree(self, project_path: Path, name: str) -> Path:
+        return self._shared.agent_worktree(project_path, self._name(name))
+
+    def verify_candidate_commit(self, project_path, name, commit_sha, *, allow_unchanged=False):
+        return self._shared.verify_candidate_commit(
+            project_path, self._name(name), commit_sha, allow_unchanged=allow_unchanged)
+
+    def force_sync_from_main(self, project_path, name):
+        """Save the changes in the worktree before you call this function."""
+        return self._shared.force_sync_from_main(project_path, self._name(name))
+
+    def cleanup_worktree(self, name, worktree_path, project_path):
+        """Check the path. Keep the worktree available for the next run."""
+        if Path(worktree_path) != self.agent_worktree(project_path, name):
+            raise ValueError(f"not a {self.PIPELINE.title()}-owned worktree")
+
+    def role_view(self, project_path: Path, role: str) -> Path:
+        """Prepare a checkout for a planning or review task."""
+        return role_view(self, project_path, role, error=f"unknown {self.PIPELINE.title()} view role")

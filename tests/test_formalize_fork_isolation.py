@@ -64,6 +64,15 @@ class FormalizeForkIsolationTests(unittest.TestCase):
                 method = getattr(owned, function)
                 other = getattr(original, function)
                 self.assertIsNot(method, other)
+                if suffix == "workspace":
+                    # Check that each call uses the job state of its own pipeline.
+                    for jobs, run in ((owned, method), (original, other)):
+                        self.assertIs(run.__self__, jobs)
+                        with patch.object(jobs.workspace, "run") as start:
+                            run(Path("project"), ["lake", "build"])
+                            start.assert_called_once()
+                            self.assertIs(start.call_args.args[0], jobs)
+                    continue
                 self.assertIsNot(getattr(method, "__func__", method), getattr(other, "__func__", other))
                 self.assertEqual(method.__module__, "unity.formalize")
 

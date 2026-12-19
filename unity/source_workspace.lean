@@ -1,30 +1,12 @@
 /-
-Autoformalize-only Lake module discovery. Compile once per helper/toolchain revision:
+Find Lake modules for Solve and Autoformalize.
 
-  lake env lean -R <this file's directory> -c <cache>/workspace.c <this file>
-  lake env leanc -o <cache>/workspace <cache>/workspace.c -lLake -rdynamic
-
-Then run from the package root:
-
-  lake env <cache>/workspace src/Example.lean src/Example/Defs.lean Main.lean
-
-Native linking and interpreter symbol export (`-rdynamic` on Unix) are required
-to evaluate arbitrary lakefile.lean configuration. The cached-configuration Lake
-loader cannot safely run through `lean --run`; TOML alone does not expose this.
-
-The final stdout line is JSON with `modules` (project-relative source path to
-import name), `traces` (module name to package-relative trace file), `build_dir`,
-`source_roots`, `unmatched`, and `issues`. Pass the controller's
-already checked source paths; unowned scratch files are reported as unmatched.
-The caller must reject an unmatched required target, and must still check source
-containment/symlinks. Pass --layout-only to inspect configuration without source
-enumeration. With no arguments, Lake's configured library globs and
-executable roots are enumerated (not the transitive imports of those modules).
-
-Use Lake's actual Lean/TOML package loader and source lookup, not a TOML parser
-or path-to-namespace heuristic. Root-only loading deliberately avoids dependency
-updates/materialization: loadWorkspace invokes the same package loader but may
-update the manifest when it is missing. No build is performed by this helper.
+Compile the helper with Lake and export interpreter symbols for lakefile.lean.
+Run it from the package root. Pass the checked source paths or --layout-only.
+With no arguments, return the configured library modules and executable roots.
+Use the package loader without a workspace update. Return the JSON report on
+the last line. The caller must check path containment and reject required
+targets that have no owner.
 -/
 import Lake
 import Lake.DSL
@@ -32,7 +14,7 @@ import Lake.Load.Package
 
 open Lean Lake System
 
-namespace UnityAutoformalizeWorkspace
+namespace UnitySourceWorkspace
 
 private def loadRoot : IO Package := do
   let (elan?, lean?, lake?) ← findInstall?
@@ -103,11 +85,11 @@ private def discover (paths : List String) : IO Json := do
     ("build_dir", Json.str (relPathFrom pkg.dir pkg.buildDir).normalize.toString),
     ("unmatched", toJson unmatched), ("issues", toJson issues)]
 
-end UnityAutoformalizeWorkspace
+end UnitySourceWorkspace
 
 def main (args : List String) : IO UInt32 := do
   try
-    let result ← UnityAutoformalizeWorkspace.discover args
+    let result ← UnitySourceWorkspace.discover args
     IO.println result.compress
     return if (result.getObjValAs? (Array String) "issues").toOption == some #[] then 0 else 1
   catch error =>

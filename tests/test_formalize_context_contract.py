@@ -291,7 +291,7 @@ class InstalledLeanInventoryTests(unittest.TestCase):
             root = Path(directory)
             source = root / "Fixture.lean"
             environment = {**os.environ, "LEAN_PATH": str(root), "LEAN_SYSROOT": str(chain)}
-            helper = Path(contract.__file__).with_name("formalize_contract.lean")
+            helper = contract.inspector
 
             def inspect(proof):
                 source.write_text("namespace Fixture\n"
@@ -408,7 +408,7 @@ class InstalledLeanInventoryTests(unittest.TestCase):
             built = subprocess.run([str(chain / "bin/lean"), "-o", str(root / "ScopeFixture.olean"), str(source)],
                                    cwd=root, env=env, capture_output=True, text=True, timeout=90)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            result = subprocess.run([str(chain / "bin/lean"), "--run", str(Path(contract.__file__).with_name("formalize_contract.lean")),
+            result = subprocess.run([str(chain / "bin/lean"), "--run", str(contract.inspector),
                 "ScopeFixture", "--", "--inventory-only"], cwd=root, env=env, capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             inspected = json.loads(result.stdout.strip().splitlines()[-1])

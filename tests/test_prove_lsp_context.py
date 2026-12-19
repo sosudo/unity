@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from asyncclick.testing import CliRunner
 
 from unity.prove import prove_mcp, prove_runtime, prove_state
-from unity.commands import mcp as mcp_command
+from unity import cli as mcp_command
 from unity import prove as prove_command
 
 
@@ -165,7 +165,7 @@ class ShellBridgeBindingTests(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(patch('fastmcp.Client', factory))
             stack.enter_context(patch.object(mcp_command, '_call_solve_stdio', stdio))
             stack.enter_context(patch.object(mcp_command, '_call_autoformalize_stdio', stdio))
-            result = await CliRunner().invoke(mcp_command.command,
+            result = await CliRunner().invoke(mcp_command.mcp,
                 [server, 'lean_local_search', '{"query":"fixture_name"}'],
                 catch_exceptions=False)
         self.assertEqual(result.exit_code, 0, result.output)

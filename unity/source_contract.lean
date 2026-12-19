@@ -1,42 +1,22 @@
 /-
-AUTOFORMALIZE-only kernel contract and axiom extractor. This is deliberately independent of
-the human-readable blueprint extractor, and never applies its name/noise filters.
+Extract the kernel contract and axiom dependencies for Solve and Autoformalize.
 
-After building all project modules, Unity runs the cached native inspector:
+Supply all project modules before the separator and the target names after it.
+Check the toolchain and external dependencies separately. For example, run
+
   lake env <cache>/contract Module.One Module.Two -- Target.one Target.two
-The same helper can be interpreted with lean --run for equivalence tests.
 
-The module arguments define project ownership; callers MUST separately pin/audit
-all external dependencies and the toolchain. Output is a JSON object containing
-`targets` (keyed by exact declaration name), `issues`, and whole-project
-`project_axioms`/`project_sorries` lists, plus `project_used_axioms` containing
-the transitive axiom dependencies of every project-owned declaration.
-The project_sorries list records direct sorryAx
-uses in any project declaration's type or value, so even unused private proof
-holes are visible. The direct axiom and placeholder lists are final-completion
-checks; transitive native-evaluation dependencies are checked at every merge.
-None of these proof-dependent lists is a frozen meaning.
-A target has `name`,
-`target_kind`, `module`, `level_params`, structural `type`, project-owned
-`meanings`, and full-environment `axioms`. Only `axioms` is proof-dependent.
-The caller hashes the other fields, not the entire record including `axioms`.
-
-Expressions, names, and universe levels use tagged structural JSON for identity,
-never pretty printing. External signatures also have a display-only rendering,
-excluded from semantic fingerprints. Non-kernel Expr.mdata annotations are erased; all other constructors,
-binders, indices, and levels are preserved. Meanings follow types and definition
-values (including opaque values), inductive constructors and recursor rules, but
-never theorem proof bodies. A def/opaque target's own value is protected too.
-The separate axiom traversal DOES follow every proof body, including external,
-generated, and private declarations loaded with importAll. Dependency edges are
-memoized across targets; visited sets make recursive inductive graphs finite.
-Missing targets/constants, bad arguments, and import failures fail closed.
+The caller checks the project for direct axioms and uses of sorryAx at completion.
+At each merge it checks all axiom dependencies, including those in proof bodies.
+Use structural JSON for the target identity. Exclude the proof-dependent axioms,
+display text and timing data. Follow the types and definition values of dependencies
+to identify their meanings. Traverse theorem proofs only for the axiom checks.
 -/
 import Lean
 
 open Lean
 
-namespace UnityAutoformalizeContract
+namespace UnitySourceContract
 
 private def tag (s : String) (xs : Array Json := #[]) : Json :=
   Json.arr (#[Json.str s] ++ xs)
@@ -353,7 +333,7 @@ private def extract (modules targets externals witnesses : List String) : IO (Js
       ("project_audit", toJson (audited - targetsChecked))]),
     ("issues", Json.arr (issues.map Json.str))], if issues.isEmpty then 0 else 1)
 
-end UnityAutoformalizeContract
+end UnitySourceContract
 
 def main (args : List String) : IO UInt32 := do
   let modules := args.takeWhile (· != "--")
@@ -367,7 +347,7 @@ def main (args : List String) : IO UInt32 := do
       "usage: lake env <contract-executable> Module... -- Target... [--external Declaration...] [--prerequisite Declaration...]"])]).compress
     return 1
   try
-    let (result, code) ← UnityAutoformalizeContract.extract modules targets externals witnesses
+    let (result, code) ← UnitySourceContract.extract modules targets externals witnesses
     IO.println result.compress
     return code
   catch e =>

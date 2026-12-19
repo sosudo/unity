@@ -1,17 +1,857 @@
-"""Register the Unity commands and start the command line interface."""
+"""Register and run the Unity commands."""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
 
 import asyncclick as click
 
-from . import autoformalize, bump, formalize, optimize, prove, solve
-from .commands import maintenance, mcp, project, tools, worktree
+from . import __version__, artifacts, autoformalize, bump, formalize, lake, optimize, prove, solve
+from .config import UNITY_DIRNAME, Paths, find_unity_dir, load_paths, load_roster, require_unity_dir
+from .core import command as _command_core
+from .forum import web
+from .interactive import run_interactive
+from .library import ensure_library, library_context, library_dir, library_subagents
+from .orchestrator import (
+    _preamble, build_mcp, dispatch, load_prompt, mark_done, mark_phase, read_finalized,
+    resume_point, run_worktree_phase, stop_requested, toposort,
+)
+from .worktree import ensure_git_excludes
+
+
+_DEFAULT_METRICS = Path(__file__).parent / "defaults" / "metrics"
+
+_ENV_DEFAULT = (
+    "# Cap on solving, formalization, and critic loop retries (blank = indefinite)\n"
+    "MAX_ATTEMPTS=\n"
+    "# Set to false to skip prove/solve retrospective phases\n"
+    "RETROSPECTIVE=true\n"
+    "# Independent semantic approvals required for a solve paper candidate\n"
+    "UNITY_SOLVE_REVIEW_QUORUM=1\n"
+    "# Set to off to disable workspace-brief injection (ablation)\n"
+    "UNITY_FORUM_BRIEF=on\n"
+    "# Large tool/command output is retained as shared artifacts\n"
+    "UNITY_ARTIFACT_THRESHOLD_BYTES=16384\n"
+    "UNITY_ARTIFACT_PREVIEW_BYTES=4096\n"
+    "UNITY_ARTIFACT_READ_LIMIT_BYTES=12000\n"
+    "# Optional service keys — unlock extra agent tools when set\n"
+    "AXLE_API_KEY=\n"
+    "ARISTOTLE_API_KEY=\n"
+)
+
+
+def _is_lean_project(root: Path) -> bool:
+    return (root / "lakefile.toml").exists() or (root / "lakefile.lean").exists()
+
+
+def _seed_default_metrics(metrics_dir: Path) -> None:
+    """Seed the default ImProver metrics; never overwrite a user's existing metric."""
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    for src in _DEFAULT_METRICS.glob("*.md"):
+        dest = metrics_dir / src.name
+        if not dest.exists():
+            shutil.copy2(src, dest)
+
+
+_AGENTS_TEMPLATE = """\
+# Unity roster — add agents here or (easier) in the web UI: `unity serve` -> agents tab.
+# One group per model; `names` spawns one agent instance per name.
+# The PRIMARY agent (mark a group with `primary: true`; default: the first group) runs the
+# solo phases: preparation, architect bootstrap, the critic, and the retrospective — make it
+# your strongest model. Strength is learned automatically per model (autostrength); set
+# `strength:` only to override. `budget`: USD per agent instance.
+#
+# agents:
+# - names: [Ada]
+#   model: claude-opus-4-6
+#   backend: claude_code        # claude_code | codex
+#   provider: anthropic
+#   primary: true
+#   budget: 10
+agents: []
+"""
+
+
+def _write_agents_yaml(path: Path) -> None:
+    path.write_text(_AGENTS_TEMPLATE)
+
+
+async def run_init(root: Path) -> None:
+    """Prepare .unity/ for the Lean project at `root`, then warm the build."""
+    if not _is_lean_project(root):
+        raise click.ClickException(
+            "not a Lean project (no lakefile.toml/lakefile.lean here) — cd into your project first"
+        )
+
+    unity = root / UNITY_DIRNAME
+    if unity.exists() and not click.confirm(f"{unity} exists — overwrite its config?", default=False):
+        raise click.Abort()
+
+    unity.mkdir(exist_ok=True)
+    paths = Paths.from_unity_dir(unity)
+    paths.forum.mkdir(exist_ok=True)
+    paths.logs.mkdir(exist_ok=True)
+    paths.artifacts.mkdir(exist_ok=True)
+    _seed_default_metrics(unity / "metrics")
+    ensure_library()
+
+    paths.env.write_text(_ENV_DEFAULT)
+    _write_agents_yaml(paths.agents_yaml)
+    paths.unity_md.write_text(
+        "# Goal\n\n<what to formalize / prove / create>\n\n"
+        "## State\n\n<maintained across runs by the primary agent>\n"
+    )
+
+    ensure_git_excludes(root, (".unity/",))
+
+    click.echo(f"\nInitialized {unity}")
+    click.echo("Next: `unity serve` -> agents tab to set up your roster (presets included),")
+    click.echo("edit the goal under the prompt tab, then hit run.")
+    click.echo("Fetching build cache...")
+    lake.cache_get(root)
+    click.echo("Building project...")
+    lake.build(root)
+
+
+@click.command(name="init")
+async def init():
+    """Prepare .unity/ for an existing Lean project (roster is configured in `unity serve`)."""
+    await run_init(Path.cwd())
+
+
+@click.command(name="new")
+@click.argument("project_name")
+@click.option("--version", default="latest", help="Lean toolchain version.")
+@click.option("--math", is_flag=True, default=False, help="Include Mathlib.")
+async def new(project_name, version, math):
+    """Create a new Lean project and initialize it as a Unity project."""
+    lake.new_project(project_name, math=math)
+    project = Path.cwd() / project_name
+
+    if version != "latest":
+        (project / "lean-toolchain").write_text(f"leanprover/lean4:{version}\n")
+
+    lake.ensure_initial_commit(project)
+    await run_init(project)
+
+
+@click.command(name="complete")
+async def complete():
+    """Remove Unity artifacts from a Lean project."""
+    unity = find_unity_dir()
+    if unity is None:
+        raise click.ClickException("no .unity/ found in this project")
+    root = unity.parent
+    worktrees = root / ".worktrees"
+    if not click.confirm(f"Remove {unity}, {worktrees}, and their .gitignore entries?", default=False):
+        raise click.Abort()
+
+    shutil.rmtree(unity)
+    shutil.rmtree(worktrees, ignore_errors=True)
+
+    gi = root / ".gitignore"
+    if gi.exists():
+        drop = {".unity/", ".worktrees/"}
+        kept = [ln for ln in gi.read_text().splitlines() if ln.strip() not in drop]
+        gi.write_text("\n".join(kept) + ("\n" if kept else ""))
+
+    click.echo(f"Removed {unity} and {worktrees}")
+
+
+def _source_dir() -> Path:
+    d = require_unity_dir() / "source"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@click.group(name="source")
+def source():
+    """Manage source material in .unity/source/."""
+
+
+@source.command(name="add")
+@click.argument("path", type=click.Path(exists=True))
+async def source_add(path):
+    """Copy a file or folder into .unity/source/."""
+    src = Path(path)
+    dest = _source_dir() / src.name
+    if src.is_dir():
+        shutil.copytree(src, dest, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dest)
+    click.echo(f"Added {dest}")
+
+
+@source.command(name="remove")
+@click.argument("name")
+async def source_remove(name):
+    """Remove a file or folder from .unity/source/."""
+    target = _source_dir() / Path(name).name
+    if not target.exists():
+        raise click.ClickException(f"{target} not found in .unity/source/")
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    click.echo(f"Removed {target}")
+
+
+@source.command(name="list")
+async def source_list():
+    """List all files in .unity/source/ (recursive)."""
+    d = _source_dir()
+    entries = sorted(p.relative_to(d) for p in d.rglob("*"))
+    if not entries:
+        click.echo("(.unity/source/ is empty)")
+        return
+    for e in entries:
+        click.echo(e)
+
+
+@source.command(name="help")
+@click.pass_context
+async def source_help(ctx):
+    """Show help for the source subcommands."""
+    click.echo(ctx.parent.get_help())
+
+
+@click.command(name="create")
+@click.option("--continue", "continue_", is_flag=True, default=False, help="Run a reprompt cycle first.")
+async def create(continue_):
+    """Create a library in Lean based off of the informal description in UNITY.md."""
+    await _run("create", continue_)
+
+
+@click.command(name="verify")
+@click.option("--targets", default="All", help="What to verify.")
+@click.option("--continue", "continue_", is_flag=True, default=False, help="Run a reprompt cycle first.")
+async def verify(targets, continue_):
+    """For software/program verification"""
+    await _run("verify", continue_, targets)
+
+
+async def _run(pipeline, continue_, targets=None):
+    """Run the selected phases and ask the primary agent to review each result."""
+    creating = pipeline == "create"
+    paths = load_paths()
+    (paths.unity / "stop-requested").unlink(missing_ok=True)  # stale safe-stop flag
+    roster = load_roster(paths.agents_yaml)
+    mcp = build_mcp(paths)
+    resume = resume_point(paths, pipeline, continue_)
+    if creating:
+        _order = ["preparation", "architect", "exploration", "creation", "chunking", "recreation",
+                  "rechunking", "formalizing", "critic", "retrospective"]
+    else:
+        _order = ["preparation", "architect", "semiformalization", "exploration", "verifying", "critic", "retrospective"]
+
+    def _do(phase: str) -> bool:
+        return resume is None or _order.index(phase) >= _order.index(resume)
+
+    if resume is not None:
+        click.echo(f"resuming from phase: {resume}")
+    root = paths.project_root
+    max_attempts = float(os.getenv("MAX_ATTEMPTS") or "inf")  # blank/unset = indefinite
+
+    if resume is None:
+        if continue_:
+            await dispatch([roster.primary], roster, load_prompt(f"{pipeline}/PREPARATION"),
+                           "Analyze the current project state and latest logs; update .unity/UNITY.md with context for continuing.",
+                           root, mcp)
+        else:
+            # Fresh run: bootstrap LeanArchitect (version-guarded; skips cleanly when no
+            # toolchain-matching release exists or the dependency breaks the build).
+            mark_phase(pipeline, "architect")
+            await dispatch([roster.primary], roster, load_prompt("ARCHITECT"),
+                           "Fresh-run bootstrap: add LeanArchitect as a project dependency pinned to the "
+                           "ref matching lean-toolchain, verify with lake build (revert + skip on any "
+                           "breakage), so later phases can annotate declarations with @[blueprint].",
+                           root, mcp)
+
+    if creating:
+        if _do("exploration"):
+            await dispatch(roster.agents, roster, load_prompt("create/EXPLORATION"),
+                           "Research the library described in .unity/UNITY.md — its domain, relevant existing Mathlib "
+                           "APIs, prior art, and design/formalization strategies — to inform the specification and build.",
+                           root, mcp)
+
+        if _do("creation"):
+            await dispatch(roster.agents, roster, load_prompt("create/CREATION"),
+                           "Collaboratively design the library described in .unity/UNITY.md and write its full "
+                           "specification to .unity/source/SPEC.md.",
+                           root, mcp)
+
+        if _do("chunking"):
+            await dispatch(roster.agents, roster, load_prompt("create/CHUNKING"),
+                           "Separate .unity/source/SPEC.md into chunks — each definition/structure/theorem/etc. a "
+                           "node with its dependencies; write .unity/dag.json.",
+                           root, mcp)
+            toposort(paths)
+    else:
+        if _do("semiformalization"):
+            await dispatch(roster.agents, roster, load_prompt("verify/SEMIFORMALIZATION"),
+                           f"Model the source code in .unity/source/ and the verification goals in .unity/UNITY.md "
+                           f"(scope: {targets}) as a dependency DAG of chunks — data structures, function behaviors, "
+                           f"specifications, and the correctness properties to verify; write .unity/dag.json.",
+                           root, mcp)
+            toposort(paths)
+
+        if _do("exploration"):
+            await dispatch(roster.agents, roster, load_prompt("verify/EXPLORATION"),
+                           "Resolve external dependencies and gather helper material (relevant Lean/Mathlib libraries, "
+                           "semantics models, prior verifications) for the chunks.",
+                           root, mcp)
+
+    if resume != "retrospective":
+        i = 0
+        approved = False   # formalization accepted [critic.json]
+        if creating:
+            finalized = True   # specification accepted as-is [finalized.json]
+        while (not approved) and (i < max_attempts) and not stop_requested(root):
+            if creating:
+                if not finalized:
+                    await dispatch(roster.agents, roster, load_prompt("create/RECREATION"),
+                                   "Revise the specification in .unity/source/SPEC.md to address the issues raised during formalization.",
+                                   root, mcp)
+                    await dispatch(roster.agents, roster, load_prompt("create/RECHUNKING"),
+                                   "Re-chunk the revised .unity/source/SPEC.md into .unity/dag.json, keeping dependencies correct.",
+                                   root, mcp)
+                    toposort(paths)
+                (paths.unity / "finalized.json").write_text(json.dumps({"finalized": True}))
+                await run_worktree_phase(roster, paths, mcp, load_prompt("create/FORMALIZING"), "Formalize")
+            else:
+                await run_worktree_phase(roster, paths, mcp, load_prompt("verify/VERIFYING"), "Verify")
+            (paths.unity / "critic.json").write_text(json.dumps({"approved": False, "verdict": "stalled"}))
+            await dispatch([roster.primary], roster, load_prompt(f"{pipeline}/CRITIC"),
+                           "Review the project. Spot-fix trivial issues; write .unity/CRITIC.md with the remaining "
+                           "issues; set .unity/critic.json to {\"approved\": true} only if every target is fully "
+                           "proven (no sorry/axiom in scope, builds clean, no cheating), otherwise false.",
+                           root, mcp)
+            try:
+                _c = json.loads((paths.unity / "critic.json").read_text())
+            except (OSError, json.JSONDecodeError):
+                _c = {}
+            approved = bool(_c.get("approved", False))
+            verdict = _c.get("verdict", "stalled")
+            click.echo(f"critic verdict: {verdict} (approved={approved})")
+            if creating:
+                finalized = read_finalized(paths)
+            i += 1
+
+    await dispatch([roster.primary], roster, load_prompt(f"{pipeline}/RETROSPECTIVE"),
+                   "Distill lessons from this run into the library.",
+                   root, mcp)
+    mark_done(paths, pipeline)
+
+
+_AGENT_SYSTEM = """You are the primary agent of this Unity project, in an interactive session with the user.
+
+Help them with whatever they ask about the Lean project: explore or explain the code, prove or sketch
+things, search Mathlib, inspect the forum, run builds, or make edits they request. Use your tools; don't
+guess when a tool can tell you. Operate only within this project and its `.unity/` directory.
+"""
+
+_DOCTOR_SYSTEM = """You are the primary agent of this Unity project, acting as an interactive **resolver**
+(`unity doctor`). The user suspects something is wrong; help them diagnose and fix it.
+
+Survey before you conclude: the Lean project's build state (prefer Axle's `check`), `.unity/UNITY.md`,
+`.unity/dag.json` (parseable? dependencies sane?), `.unity/agents.yaml`, the forum (stuck threads,
+stale flags in `critic.json` / `finalized.json`), `.unity/logs/`, and any leftover `.worktrees/` or
+dangling `worktree/*` branches from a crashed run.
+
+Explain what you find, propose the fix, and apply it when the user agrees (or when it's clearly safe:
+pruning dead worktrees, repairing malformed JSON, resetting stale flags). Operate only within this
+project and its `.unity/` directory.
+"""
+
+
+async def _run_session(instructions: str) -> None:
+    """Start a primary agent session with the specified instructions."""
+    paths = load_paths()
+    roster = load_roster(paths.agents_yaml)
+    context = library_context()
+    system = (_preamble(roster.primary, roster) + instructions + "\n\n" + load_prompt("TOOLS")
+              + (f"\n\n{context}" if context else ""))
+    await run_interactive(roster.primary, system, paths.project_root, build_mcp(paths),
+                          library_subagents())
+
+
+@click.command(name="serve")
+@click.option("--port", default=8080, type=int, help="Port for the dashboard.")
+async def serve(port):
+    """Serve the web control center (run from inside a unity-initialized project)."""
+    paths = load_paths()  # errors with a clear message when no project .unity/ exists
+    click.echo(f"Serving the unity control center on http://localhost:{port}  (project: {paths.project_root.name})")
+    await web.run(paths.forum, paths.unity, port)
+
+
+@click.command(name="agent")
+async def agent():
+    """Run an interactive session with the primary agent."""
+    await _run_session(_AGENT_SYSTEM)
+
+
+@click.command(name="doctor")
+async def doctor():
+    """Run an interactive resolver session via the primary agent."""
+    await _run_session(_DOCTOR_SYSTEM)
+
+
+@click.command(
+    name="capture",
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+)
+@click.argument("command", nargs=-1, type=click.UNPROCESSED)
+async def capture(command):
+    """Run COMMAND directly and retain large stdout/stderr under .unity/artifacts/."""
+    if not command:
+        raise click.UsageError("missing command after 'unity capture --'")
+    paths = load_paths()
+    source = shlex.join(command)
+    try:
+        completed = subprocess.run(
+            list(command),
+            cwd=paths.project_root,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        sections = []
+        if completed.stdout:
+            sections.append(completed.stdout.rstrip("\n"))
+        if completed.stderr:
+            sections.append(completed.stderr.rstrip("\n"))
+        output = "\n".join(sections)
+        code = completed.returncode
+    except OSError as exc:
+        output = f"could not execute {command[0]}: {exc}"
+        code = 127
+
+    if output:
+        compacted = artifacts.compact_text(
+            paths.artifacts,
+            output,
+            kind="command_output",
+            producer=os.getenv("UNITY_AGENT_NAME", ""),
+            source=source,
+            metadata={"exit_code": code, "argv": list(command)},
+        )
+        if isinstance(compacted, dict):
+            click.echo(artifacts.format_compacted(compacted, exit_code=code))
+        else:
+            click.echo(compacted)
+    elif code:
+        click.echo(f"Command exited {code} with no output.")
+    if code:
+        raise click.exceptions.Exit(code)
+
+
+_TEMPLATE = """# {name}
+
+## Prompt
+{prompt}
+
+## Examples
+{examples}
+
+## Score function
+{score}
+
+## Metric function
+{metric}
+"""
+
+
+def _metrics_dir() -> Path:
+    d = require_unity_dir() / "metrics"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _metric_path(name: str) -> Path:
+    return _metrics_dir() / f"{Path(name).name.lower()}.md"
+
+
+@click.group(name="metric")
+def metric():
+    """Manage optimization metrics in .unity/metrics/ (for `unity optimize`)."""
+
+
+@metric.command(name="add")
+@click.argument("name")
+async def metric_add(name):
+    """Create a new metric interactively at .unity/metrics/<name>.md."""
+    path = _metric_path(name)
+    if path.exists():
+        raise click.ClickException(f"metric '{name}' already exists — use `unity metric modify {name}`")
+    prompt = await click.prompt("Prompt (what to optimize for, how to judge an improvement)")
+    examples = await click.prompt("Examples (optional)", default="")
+    score = await click.prompt("Score function — a file in .unity/metrics/ (optional)", default="")
+    metric_fn = await click.prompt("Metric function — a file in .unity/metrics/ (optional)", default="")
+    path.write_text(_TEMPLATE.format(
+        name=name,
+        prompt=prompt,
+        examples=examples or "(none)",
+        score=score or "(none)",
+        metric=metric_fn or "(none)",
+    ))
+    click.echo(f"Created {path}")
+
+
+@metric.command(name="modify")
+@click.argument("name")
+async def modify(name):
+    """Open an existing metric in your editor."""
+    path = _metric_path(name)
+    if not path.exists():
+        raise click.ClickException(f"metric '{name}' not found")
+    edited = click.edit(path.read_text())
+    if edited is None:
+        click.echo("No changes.")
+    else:
+        path.write_text(edited)
+        click.echo(f"Updated {path}")
+
+
+@metric.command(name="remove")
+@click.argument("name")
+async def metric_remove(name):
+    """Remove .unity/metrics/<name>.md."""
+    path = _metric_path(name)
+    if not path.exists():
+        raise click.ClickException(f"metric '{name}' not found")
+    path.unlink()
+    click.echo(f"Removed {path}")
+
+
+@metric.command(name="move")
+@click.argument("file", type=click.Path(exists=True, dir_okay=False))
+async def move(file):
+    """Move a file into .unity/metrics/ (e.g. a score or metric function to reference by name)."""
+    src = Path(file)
+    dest = _metrics_dir() / src.name
+    shutil.move(str(src), str(dest))
+    click.echo(f"Moved {dest}")
+
+
+@metric.command(name="list")
+async def metric_list():
+    """List metrics and helper files in .unity/metrics/."""
+    d = _metrics_dir()
+    entries = sorted(p.relative_to(d) for p in d.rglob("*"))
+    if not entries:
+        click.echo("(.unity/metrics/ is empty)")
+        return
+    for e in entries:
+        click.echo(e)
+
+
+@metric.command(name="help")
+@click.pass_context
+async def metric_help(ctx):
+    """Show help for the metric subcommands."""
+    click.echo(ctx.parent.get_help())
+
+
+_FRONTMATTER = re.compile(r"^---\n.*?name:", re.DOTALL)
+
+
+@click.command(name="help")
+@click.pass_context
+async def help(ctx):
+    """List all commands."""
+    group = ctx.parent.command
+    click.echo("Usage: unity [OPTIONS] COMMAND [ARGS]...\n")
+    click.echo("  Unity — multi-agent autoformalization for Lean 4.\n")
+    click.echo("Commands:")
+    width = max(len(n) for n in group.commands)
+    for name in sorted(group.commands):
+        text = (group.commands[name].help or "").strip()
+        desc = text.splitlines()[0] if text else ""
+        click.echo(f"  {name:<{width}}  {desc}")
+
+
+@click.command(name="version")
+async def version():
+    """Show the Unity version."""
+    click.echo(__version__)
+
+
+@click.command(name="update")
+async def update():
+    """Fetch the latest version of Unity and update."""
+    if subprocess.run(["uv", "tool", "upgrade", "unity"]).returncode != 0:
+        raise click.ClickException("update failed")
+
+
+@click.command(name="uninstall")
+async def uninstall():
+    """Uninstall Unity."""
+    if not click.confirm("Uninstall unity (uv tool uninstall unity)?", default=False):
+        raise click.Abort()
+    if subprocess.run(["uv", "tool", "uninstall", "unity"]).returncode != 0:
+        raise click.ClickException("uninstall failed")
+
+
+@click.command(name="reset")
+async def reset():
+    """Remove all Unity subagents and skills (restore the global library to a clean slate)."""
+    lib = library_dir()
+    if lib.exists() and not click.confirm(f"Wipe {lib} (all learned tactics/lemmas/subagents/skills)?",
+                                          default=False):
+        raise click.Abort()
+    if lib.exists():
+        shutil.rmtree(lib)
+    ensure_library()
+    click.echo(f"Library reset: {lib}")
+
+
+@click.command(name="clean")
+async def clean():
+    """Remove unused Unity subagents and skills (empty or malformed library entries)."""
+    lib = ensure_library()
+    removed = []
+
+    for md in lib.rglob("*.md"):
+        if md.stat().st_size == 0:
+            md.unlink()
+            removed.append(md)
+    # subagents need valid frontmatter with a name to be loadable
+    for md in (lib / "subagents").glob("*.md"):
+        if not _FRONTMATTER.match(md.read_text(errors="replace")):
+            md.unlink()
+            removed.append(md)
+    # skill dirs without a SKILL.md are dead weight
+    for d in (lib / "skills").iterdir():
+        if d.is_dir() and not (d / "SKILL.md").is_file():
+            shutil.rmtree(d)
+            removed.append(d)
+
+    for p in removed:
+        click.echo(f"removed {p.relative_to(lib)}")
+    click.echo(f"Cleaned {len(removed)} entr{'y' if len(removed) == 1 else 'ies'} from {lib}")
+
+
+def _solve_shared_paths(paths) -> tuple[Path, Path]:
+    """Return solve's shared forum and main root, resolving worktree links."""
+    shared_unity = paths.unity.resolve()
+    return shared_unity / "forum", shared_unity.parent
+
+
+async def _call_solve_stdio(paths, server, spec, tool, kwargs):
+    """Call the MCP server through standard input and output."""
+    return await _command_core.call_stdio(paths, server, spec, tool, kwargs)
+
+
+def _autoformalize_shared_paths(paths) -> tuple[Path, Path]:
+    """Resolve autoformalize's own forum from main or a linked agent worktree."""
+    shared_unity = paths.unity.resolve()
+    return shared_unity / "forum" / "autoformalize", shared_unity.parent
+
+
+def _formalize_shared_paths(paths) -> tuple[Path, Path]:
+    shared_unity = paths.unity.resolve()
+    return shared_unity / "forum" / "formalize", shared_unity.parent
+
+
+def _bump_shared_paths(paths) -> tuple[Path, Path]:
+    """Resolve Bump's own forum from main or a linked agent worktree."""
+    shared_unity = paths.unity.resolve()
+    pointer = shared_unity / "bump" / "active.json"
+    if pointer.exists():
+        try:
+            active = json.loads(pointer.read_text())
+            source = shared_unity.parent
+            run_id = active["run_id"]
+            if not isinstance(run_id, str) or not re.fullmatch(r"bump-[0-9a-f]{12}", run_id):
+                raise ValueError("invalid Bump workspace identity")
+            target = source / ".unity" / "bump" / run_id / "target"
+            if (active.get("project_root") != str(source)
+                    or active.get("source_root", str(source)) != str(source)
+                    or active.get("target_path") != str(target)
+                    or target.resolve() != target or (target / ".unity").is_symlink()):
+                raise ValueError("Bump pointer does not name its owned target")
+            origin = json.loads((target / ".unity" / "bump-origin.json").read_text())
+            if any(origin.get(key) != value for key, value in (
+                    ("project_root", str(source)), ("run_id", run_id), ("target_path", str(target)))):
+                raise ValueError("Bump origin does not match its active pointer")
+            shared_unity = target / ".unity"
+        except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("Bump pointer or origin is incomplete") from exc
+    return shared_unity / "forum" / "bump", shared_unity.parent
+
+
+async def _call_autoformalize_stdio(paths, server, spec, tool, kwargs):
+    """Call the MCP server through standard input and output."""
+    return await _command_core.call_stdio(paths, server, spec, tool, kwargs)
+
+
+def _tool_profile(command, state):
+    """Select the Forum server, shared paths and tool profile for an active command."""
+    if command == "bump":
+        from .forum import bump_server as service
+        shared_paths = _bump_shared_paths
+    elif command == "formalize":
+        from .forum import formalize_server as service
+        shared_paths = _formalize_shared_paths
+    elif command == "autoformalize":
+        from .forum import autoformalize_server as service
+        shared_paths = _autoformalize_shared_paths
+    else:
+        from .forum import solve_server as service
+        shared_paths = _solve_shared_paths
+
+    default = "solving" if command == "solve" else "chunking"
+    phases = service.PROFILES
+    if command == "solve":
+        phases = {"solving", "solution_review", "chunking", "formalizing", "critic", "retrospective"}
+    elif command == "autoformalize":
+        phases = {"chunking", "formalizing", "critic", "retrospective"}
+    override = os.getenv(f"UNITY_{command.upper()}_PROFILE", "").strip()
+    if override and override not in service.PROFILES:
+        raise click.ClickException(f"unknown {command} tool profile '{override}'")
+    phase = state.get("phase", default)
+    profile = phase if phase in phases else default
+    return service, shared_paths, override or profile
+
+
+@click.command(name="mcp")
+@click.argument("server")
+@click.argument("tool")
+@click.argument("args", required=False)
+@click.option("--args-file", type=click.File("r", encoding="utf-8"),
+              help="Read the JSON argument object from a UTF-8 file, or - for stdin.")
+async def mcp(server, tool, args, args_file):
+    """Call TOOL on MCP SERVER with JSON ARGS (e.g. unity mcp unity-forum forum_stats '{}')."""
+    if args is not None and args_file is not None:
+        raise click.UsageError("Pass either positional JSON args or --args-file, not both.")
+    try:
+        if args_file is not None:
+            kwargs = json.load(args_file)
+        else:
+            # Preserve the original positional interface, including empty args.
+            kwargs = json.loads(args) if args is not None and args.strip() else {}
+    except json.JSONDecodeError as e:
+        raise click.ClickException(f"args must be a JSON object: {e}")
+    except (OSError, UnicodeError) as e:
+        raise click.ClickException(f"cannot read JSON args: {e}")
+    if not isinstance(kwargs, dict):
+        raise click.ClickException("args must be a JSON object")
+
+    from .config import load_paths
+    from .orchestrator import build_mcp, build_solve_mcp
+    from fastmcp import Client
+
+    paths = load_paths()
+    try:
+        run_state = json.loads((paths.unity / "state.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        run_state = {}
+    if run_state.get("command") == "bump":
+        from .config import Paths
+        _, shared_root = _bump_shared_paths(paths)
+        if shared_root != paths.unity.resolve().parent:
+            paths = Paths.from_unity_dir(shared_root / ".unity")
+            try:
+                target_state = json.loads((paths.unity / "state.json").read_text())
+            except (OSError, json.JSONDecodeError):
+                pass
+            else:
+                if target_state.get("command") != "bump":
+                    raise click.ClickException("owned Bump target has an incompatible command state")
+                run_state = target_state
+    active = run_state.get("command") if run_state.get("phase") != "done" else None
+    # Only Bump and Formalize check the override before they check the saved phase.
+    if active not in ("bump", "formalize"):
+        hash(run_state.get("phase"))
+    active_prove = active == "prove"
+    structured = active in ("bump", "formalize", "autoformalize", "solve")
+    client = None
+    diagnostic_note = ""
+    if structured:
+        service, shared_paths, profile = _tool_profile(active, run_state)
+
+    if server in ("unity-forum", "forum") and structured:
+        shared_forum, shared_root = shared_paths(paths)
+        service.configure(shared_forum, shared_root, profile)
+        client = Client(service.build_server(profile))
+    elif server in ("unity-forum", "forum"):
+        from .forum import server as fsrv
+        fsrv.FORUM_DIR = paths.forum
+        fsrv.PROJECT_ROOT = paths.unity.resolve().parent
+        fsrv.ICRL_ENABLED = not active_prove
+        client = Client(fsrv.mcp)
+    else:
+        if not structured:
+            specs = build_mcp(paths)
+        elif active == "solve" and profile not in {
+            "chunking", "formalizing", "critic", "source_repair", "representation_review",
+        }:
+            specs = build_solve_mcp(paths, profile)
+        else:
+            from dataclasses import replace
+            if active == "bump":
+                build = bump.bump_orchestrator.build_bump_mcp
+            elif active == "formalize":
+                build = formalize.formalize_orchestrator.build_formalize_mcp
+            elif active == "autoformalize":
+                build = autoformalize.autoformalize_orchestrator.build_autoformalize_mcp
+            else:
+                build = solve.solve_formal_orchestrator.build_solve_formal_mcp
+            shared_forum, shared_root = shared_paths(paths)
+            shared = (replace(paths, forum=shared_forum) if active == "autoformalize" else
+                      replace(paths, forum=shared_forum, project_root=shared_root))
+            specs = build(shared, profile)
+        if active_prove:
+            from .prove import prove_mcp
+            # .unity may link to shared main; project_root retains the caller's checkout.
+            specs = prove_mcp.for_checkout(specs, paths.project_root)
+        if server not in specs:
+            raise click.ClickException(f"unknown server '{server}' (available: {', '.join(specs)})")
+        spec = specs[server]
+        if structured and spec.get("command"):
+            call = _call_autoformalize_stdio if active == "autoformalize" else _call_solve_stdio
+            res, diagnostic_note = await call(paths, server, spec, tool, kwargs)
+        else:
+            client = Client({"mcpServers": {server: spec}})
+
+    if client is not None:
+        async with client as c:
+            res = await c.call_tool(tool, kwargs)
+    rendered = []
+    for block in getattr(res, "content", None) or []:
+        text = getattr(block, "text", None)
+        rendered.append(text if text is not None else str(block))
+    output = "\n".join(rendered)
+    bounded_artifact_read = server in ("unity-forum", "forum") and tool in {
+        "artifact_read", "artifact_snapshot_file",
+    }
+    if (active_prove or structured) and output and not bounded_artifact_read:
+        from . import artifacts
+        compacted = artifacts.compact_text(
+            paths.artifacts,
+            output,
+            kind="mcp_output",
+            producer=os.getenv("UNITY_AGENT_NAME", ""),
+            source=f"{server}.{tool}",
+        )
+        print(artifacts.format_compacted(compacted))
+    elif output:
+        print(output)
+    if diagnostic_note:
+        print(diagnostic_note, flush=True)
 
 
 _COMMANDS = (
-    project.new, project.init, autoformalize.command, formalize.command, prove.command,
-    optimize.command, worktree.create, solve.command, worktree.verify, bump.command,
-    tools.serve, maintenance.update, tools.doctor, maintenance.help, tools.agent,
-    maintenance.version, maintenance.reset, maintenance.clean, project.complete,
-    maintenance.uninstall, project.source, tools.metric, mcp.command, tools.capture,
+    new, init, autoformalize.command, formalize.command, prove.command,
+    optimize.command, create, solve.command, verify, bump.command,
+    serve, update, doctor, help, agent,
+    version, reset, clean, complete,
+    uninstall, source, metric, mcp, capture,
 )
 
 

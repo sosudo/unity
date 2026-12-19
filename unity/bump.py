@@ -19,23 +19,22 @@ import time
 import tomllib
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import lru_cache
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from threading import Event, get_ident
-from typing import Iterator, TypedDict
+from typing import TypedDict
 
 import asyncclick as click
 from pydantic import Field
 from rich.console import Console
 
 from . import artifacts, library
-from . import orchestrator as _shared_orchestrator
 from . import worktree as _shared
 from .config import Agent, Paths, load_paths, load_roster
 from .core import command as _command_core
@@ -111,25 +110,6 @@ class Spec(spec.Spec):
     normalize_outputs = _validator.normalize_outputs
     normalize_informal_nodes = _validator.normalize_informal_nodes
 
-    def reserve_files(self, forum_dir: 'Path', author: 'str', task_id: 'str', paths: 'list[str]',
-                      *, share_with: 'list[str] | None' = None) -> 'dict':
-        """Reserve files in the bump task record."""
-        bump_scope = bump_project
-
-        return self.spec.reserve_files(
-            bump_state, bump_scope, forum_dir, author, task_id, paths, share_with=share_with,
-        )
-
-    def validate_candidate_files(self, state: 'dict', candidate: 'dict', *, changed_paths: 'list[str] | None' = None,
-                                 deleted_paths: 'list[str] | None' = None) -> 'list[dict]':
-        """Check the files that the bump candidate changes or deletes."""
-        bump_scope = bump_project
-
-        return self.spec.validate_candidate_files(
-            bump_state, bump_scope, "Bump", state, candidate,
-            changed_paths=changed_paths, deleted_paths=deleted_paths,
-        )
-
     def bump_paths(self, paths):
         """Isolate bump coordination while preserving the source tree."""
         return replace(paths, forum=paths.unity / "forum" / "bump")
@@ -170,12 +150,11 @@ class ChunkRefinement(TypedDict, total=False):
     prerequisite_resolutions: 'list[dict]'
 
 
-class State(_state_core.State):
+class State(_state_core.ProjectState):
     """Store Bump tasks, proposed changes and review decisions. Use a lock for each transaction."""
 
     PIPELINE = "bump"
-    time = time
-    uuid = uuid
+    inputs = bump_spec
     RepresentationRepairRequest = bump_spec.RepresentationRepairRequest
     SemanticReview = bump_spec.SemanticReview
     digest = staticmethod(bump_spec.digest)
@@ -185,34 +164,8 @@ class State(_state_core.State):
     normalize_requirements = bump_spec.normalize_requirements
     normalize_spec = bump_spec.normalize_spec
     task_spec_hash = staticmethod(bump_spec.task_spec_hash)
-    _adopt_repairs = staticmethod(_state_core._adopt_repairs)
-    _task_strategies = staticmethod(_state_core._task_strategies)
-    _validate_new_repair_steps = staticmethod(_state_core._validate_new_repair_steps)
-    assignment_view = staticmethod(_state_core.assignment_view)
-    formal_source = staticmethod(_state_core.formal_source)
-    strategy_is_current = staticmethod(_state_core.strategy_is_current)
     ChunkReplacement = ChunkReplacement
     ChunkRefinement = ChunkRefinement
-
-    def _source_diagnosis_current_import(self):
-        """Load the function that checks the source diagnosis."""
-        return bump_representation.source_diagnosis_current
-
-    def _current_representation_review_import(self):
-        """Get the function that reads the current representation review."""
-        return bump_representation.current_representation_review
-
-    def _adopted_output_records_import(self):
-        """Get the function that lists adopted outputs."""
-        return bump_contract.adopted_output_records
-
-    def _policy_hash_import(self):
-        """Get the function that calculates the verification policy hash."""
-        return bump_contract.policy_hash
-
-    def _queue_representation_review_import(self):
-        """Get the function that requests a representation review."""
-        return bump_representation.queue_representation_review
 
     def _require_merge_identities(self, state: 'dict') -> 'None':
         """Check the task identities before the merge."""
@@ -228,52 +181,14 @@ class State(_state_core.State):
             raise ValueError("declaration repair must explicitly retain pending native verification")
         return provisional
 
-    SCHEMA_VERSION = 7
     PHASES = {"chunking", "formalizing", "critic", "complete"}
     STRATEGY_PHASES = {"formalizing"}
     STRATEGY_STATUSES = {"registered", "claimed", "paused", "incorrect", "succeeded", "cancelled"}
     FORMAL_STATUSES = {"waiting", "active", "review", "approval_pending", "accepted"}
     _ACTIVE_STRATEGIES = {"registered", "claimed", "paused"}
-    _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-    _ARTIFACT_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-
-    def state_path(self, forum_dir: 'Path') -> 'Path':
-        return Path(forum_dir) / "bump-state.json"
-
-    def _default_state(self) -> 'dict':
-        return _state_core._default_state(self, 'bump')
-
-    _read_unlocked = _state_core._read_unlocked
 
     def load_state(self, forum_dir: 'Path') -> 'dict':
         return self._read_unlocked(Path(forum_dir))
-
-    report_source_issue = _state_core.report_source_issue
-
-    def ready_source_issues(self, state: 'dict') -> 'list[dict]':
-        source_diagnosis_current = bump_representation.source_diagnosis_current
-        return _state_core.ready_source_issues(source_diagnosis_current, state)
-
-    finish_source_repair_attempt = _state_core.finish_source_repair_attempt
-    submit_source_repair = _state_core.submit_source_repair
-
-    def initialize_source(self, forum_dir: 'Path', problem_sha256: 'str', main_sha: 'str',
-                          source: 'dict', *, reset: 'bool' = False, project_baseline: 'dict | None' = None) -> 'dict':
-        """Bind supplied documents and start at chunking, without an English review gate."""
-        return _state_core.initialize_source(
-            self, 'bump', forum_dir, problem_sha256, main_sha, source, reset=reset,
-            project_baseline=project_baseline,
-        )
-
-    register_strategy = _state_core.register_strategy
-    claim_strategy = _state_core.claim_strategy
-    assist_strategy = _state_core.assist_strategy
-    release_strategy = _state_core.release_strategy
-
-    def _invalidate_informal_tasks(self, state: 'dict', seeds: 'set[str]', *, reason: 'str') -> 'set[str]':
-        """Invalidate representations, including actual kernel meaning dependencies."""
-        invalidate_bindings = bump_contract.invalidate_bindings
-        return _state_core._invalidate_informal_tasks(self, invalidate_bindings, state, seeds, reason=reason)
 
     def _migration_task_hints_and_reservations(self, state: 'dict', previous_tasks: 'dict') -> 'None':
         """Expose bound original files without promoting repair or trust evidence."""
@@ -310,10 +225,6 @@ class State(_state_core.State):
         for key, migration in identities.items():
             state["formal_tasks"][key]["migration"] = migration
         self._migration_task_hints_and_reservations(state, previous_tasks)
-
-    def _baseline_matches_import(self):
-        """Get the function that checks the original project baseline."""
-        return bump_contract._baseline_matches
 
     def _bind_plan_tasks(self, state: 'dict', contract: 'dict', old: 'dict', compiler_metadata: 'dict | None') -> 'None':
         """Keep the original task identities when the migration plan changes."""
@@ -445,8 +356,6 @@ class State(_state_core.State):
             self, forum_dir, author, expected_revision, changes, bump=True,
         )
 
-    initialize_formal_tasks = _state_core.initialize_formal_tasks
-
     def submission_blockers(self, state: 'dict', task_id: 'str', stage: 'str' = "complete", *,
                             outputs: 'list[dict] | None' = None) -> 'list[dict]':
         """Prospective submission constraints, not general proof-search readiness.
@@ -476,13 +385,6 @@ class State(_state_core.State):
                 + prerequisite_blockers(contract, completed=completed,
                                         final=bool(tasks) and completed == set(tasks)))
 
-    _manifest_repair_context = _state_core._manifest_repair_context
-
-    def reconcile_rejected_representations(self, forum_dir: 'Path') -> 'dict':
-        """Controller-only recovery of persisted rejection; no proof or review rerun."""
-        current_representation_review = bump_representation.current_representation_review
-        return _state_core.reconcile_rejected_representations(self, current_representation_review, forum_dir)
-
     def task_ready(self, state: 'dict', task: 'dict | str') -> 'bool':
         task = state.get("formal_tasks", {}).get(task, {}) if isinstance(task, str) else task
         if (not task or task.get("status") != "pending"
@@ -507,48 +409,9 @@ class State(_state_core.State):
         return all(state["formal_tasks"].get(dep, {}).get("status") == "complete"
                    for dep in task.get("dependencies", []))
 
-    def _attempt_progress(self, state: 'dict', author: 'str', task_id: 'str') -> 'str':
-        reservations = bump_spec.reservations
-        representation_snapshot = bump_representation.snapshot
-        return _state_core._attempt_progress(
-            self, reservations, representation_snapshot, state, author, task_id,
-        )
-
     def _requires_outputs(self, task: 'dict') -> 'bool':
         """Require declaration outputs unless the task repairs a command."""
         return task.get("migration", {}).get("kind") != "command"
-
-    def submit_formal_candidate(
-        self, forum_dir: 'Path',
-        strategy_id: 'str',
-        author: 'str',
-        task_id: 'str',
-        commit_sha: 'str',
-        base_main_sha: 'str',
-        diff_sha256: 'str',
-        *,
-        notes: 'str' = "",
-        supersedes: 'str' = "",
-        stage: 'str' = "complete",
-        outputs: 'list[dict] | None' = None,
-        representation_observation: 'dict | None' = None,
-        failure_observation: 'dict | None' = None,
-        changed_paths: 'list[str] | None' = None,
-        deleted_paths: 'list[str] | None' = None,
-        obsolete_files: 'list[dict] | None' = None,
-        inventory_observation: 'dict | None' = None,
-        submission_context: 'dict | None' = None,
-    ) -> 'dict':
-        """Check and record the candidate for a Bump task."""
-        bump_files = bump_spec
-        return _state_core.submit_formal_candidate(
-            self, bump_files, 'bump',
-            forum_dir, strategy_id, author, task_id, commit_sha, base_main_sha, diff_sha256, notes=notes,
-            supersedes=supersedes, stage=stage, outputs=outputs,
-            representation_observation=representation_observation, failure_observation=failure_observation,
-            changed_paths=changed_paths, deleted_paths=deleted_paths, obsolete_files=obsolete_files,
-            inventory_observation=inventory_observation, submission_context=submission_context,
-        )
 
     def begin_formal_merge(self, forum_dir: 'Path', candidate_id: 'str') -> 'dict':
         with self.transaction(forum_dir) as state:
@@ -569,29 +432,6 @@ class State(_state_core.State):
                    task_id=candidate["task_id"])
         return {"candidate": candidate}
 
-    def finish_formal_merge(
-        self, forum_dir: 'Path',
-        candidate_id: 'str',
-        *,
-        success: 'bool',
-        main_sha: 'str' = "",
-        error: 'str' = "",
-        build: 'dict | None' = None,
-        verification: 'dict | None' = None,
-        proposed_contract: 'dict | None' = None,
-        failure_kind: 'str' = "",
-        failure_main_sha: 'str' = "",
-        blockers: 'list[dict] | None' = None,
-        failure_context: 'dict | None' = None,
-    ) -> 'dict':
-        """Check the evidence and record the result of a merge."""
-        return _state_core.finish_formal_merge(
-            self, forum_dir, candidate_id, project=True, bump=True, success=success,
-            main_sha=main_sha, error=error, build=build, verification=verification,
-            proposed_contract=proposed_contract, failure_kind=failure_kind, failure_main_sha=failure_main_sha,
-            blockers=blockers, failure_context=failure_context,
-        )
-
     def all_formal_tasks_complete(self, state: 'dict') -> 'bool':
         tasks = state.get("formal_tasks", {})
         is_migration = bump_migration.is_migration
@@ -603,19 +443,6 @@ class State(_state_core.State):
         is_migration = bump_migration.is_migration
         validate_native_snapshot = bump_migration.validate_native_snapshot
         return is_migration, validate_native_snapshot
-
-    def _validate_snapshot_binding(self, state: 'dict', report: 'dict', *, require_passed: 'bool') -> 'None':
-        """Check the review against the original project and the current declarations."""
-        policy_hash = bump_contract.policy_hash
-        representation_snapshot = bump_representation.snapshot
-        return _state_core._validate_snapshot(
-            self, policy_hash, representation_snapshot, state, report,
-            require_passed=require_passed, project=True, bump=True,
-        )
-
-    def record_review_snapshot(self, forum_dir: 'Path', report: 'dict') -> 'dict':
-        """Record controller checks; this internal API is not exposed to workers via MCP."""
-        return _state_core.project_record_review_snapshot(self, forum_dir, report)
 
     def _migration_requirement_outputs(self, state: 'dict', requirement: 'dict') -> 'set[str] | None':
         """Resolve a review row against original occurrences, not repair-queue size."""
@@ -785,356 +612,41 @@ class State(_state_core.State):
         contract["sha256"] = self._contract_digest(contract)
         return sorted({item for values in mapping.values() for item in values}), mapping
 
-    def submit_critic_verdict(
-        self, forum_dir: 'Path',
-        author: 'str',
-        verdict: 'str',
-        summary: 'str',
-        *,
-        review: 'dict',
-        reopen_tasks: 'list[str] | None' = None,
-        evidence: 'str' = "",
-        representation_repairs: 'list[dict] | None' = None,
-    ) -> 'dict':
-        verdict = verdict.strip().casefold()
-        if verdict not in {"approved", "lean_reopen"}:
-            raise ValueError("verdict must be approved or lean_reopen")
-        review = self.SemanticReview.model_validate(review).model_dump()
-        self._validate_new_repair_steps(review)
-        if representation_repairs is not None and not isinstance(representation_repairs, list):
-            raise ValueError("representation_repairs must be a list")
-        repairs = [self.RepresentationRepairRequest.model_validate(row).model_dump()
-                   for row in representation_repairs or []]
-        for repair in repairs:
-            repair["task_id"] = self._text(repair["task_id"], "repair task_id")
-            repair["reason"] = self._text(repair["reason"], "representation repair reason")
-        repairs.sort(key=lambda row: row["task_id"])
-        with self.transaction(forum_dir) as state:
-            if state["phase"] != "critic" or state["formalization"].get("status") != "review":
-                raise ValueError("critic verdicts are only accepted during critic")
-            report = self._current_snapshot(state, review["snapshot_id"], require_passed=verdict == "approved")
-            self._validate_semantic_review(state, review, approved=verdict == "approved", author=author)
-            task_ids = list(dict.fromkeys(reopen_tasks or []))
-            if repairs:
-                if verdict != "lean_reopen" or (state["formalization"].get("contract") or {}).get("version") != 3:
-                    raise ValueError("representation repairs require lean_reopen with a version 3 source contract")
-                repair_tasks = [row["task_id"] for row in repairs]
-                if len(set(repair_tasks)) != len(repair_tasks) or set(repair_tasks) - set(task_ids):
-                    raise ValueError("representation repairs require unique tasks explicitly listed in reopen_tasks")
-            if verdict == "approved" and task_ids:
-                raise ValueError("approved verdict cannot reopen formal tasks")
-            if verdict == "lean_reopen":
-                if not task_ids:
-                    raise ValueError("lean_reopen requires at least one formal task")
-                is_migration = bump_migration.is_migration
-                migration = is_migration(state["formalization"].get("contract"))
-                original = (state["formalization"]["contract"]["project_baseline"]["migration"]["original_index"]["occurrences"]
-                            if migration else {})
-                empty_module_commands = bump_planner.empty_module_commands
-                commands = (empty_module_commands(state["formalization"]["contract"]["project_baseline"]["migration"]["original_index"])
-                            if migration else {})
-                unknown = [item for item in task_ids if item not in state["formal_tasks"]
-                           and item not in original and item not in commands]
-                if unknown:
-                    raise ValueError("unknown reopen tasks: " + ", ".join(unknown))
-            item = {
-                "verdict_id": self._id("verdict"),
-                "author": self._text(author, "author", 100),
-                "verdict": verdict,
-                "summary": self._text(summary, "summary"),
-                "reopen_tasks": task_ids,
-                "evidence": self._text(evidence, "evidence", 4000, required=False),
-                "review": review,
-                "snapshot_id": report["snapshot_id"],
-                "snapshot_sha256": self._report_digest(report),
-                "requirements_sha256": self._report_digest(state["formalization"]["requirements"]),
-                "main_sha": state["formalization"].get("main_sha", ""),
-                "timestamp": time.time(),
-            }
-            state["critic_verdicts"].append(item)
-            if repairs:
-                item["representation_repairs"] = repairs
-            if verdict == "approved":
-                state["formalization"]["status"] = "approval_pending"
-                state["formalization"]["pending_verdict_id"] = item["verdict_id"]
-            elif verdict == "lean_reopen":
-                original_requests = [key for key in task_ids if key in original]
-                command_requests = [key for key in task_ids if key in commands]
-                task_ids, reopen_mapping = self._materialize_migration_reopen(state, task_ids)
-                item["reopen_tasks"] = task_ids
-                if original_requests:
-                    item["original_reopen_occurrences"] = original_requests
-                if command_requests:
-                    item["original_reopen_commands"] = command_requests
-                if repairs:
-                    repairs = [{**row, "task_id": key} for row in repairs for key in reopen_mapping[row["task_id"]]]
-                    item["representation_repairs"] = repairs
-                for entry in review["repair_reviews"]:
-                    if entry["status"] != "fail":
-                        continue
-                    repair = state["source_repairs"][entry["repair_id"]]
-                    issue = state["source_issues"][repair["issue_id"]]
-                    issue.update(status="open", owner=None, review_feedback=entry["rationale"])
-                    issue["rejected_repair_ids"] = sorted(set(issue.get("rejected_repair_ids", [])) | {entry["repair_id"]})
-                    self._event(state, "source_repair_rejected", issue_id=issue["issue_id"],
-                           repair_id=entry["repair_id"], verdict_id=item["verdict_id"])
-                reopened = set(task_ids)
-                while True:
-                    dependents = {task_id for task_id, task in state["formal_tasks"].items()
-                                  if set(task.get("dependencies", [])) & reopened}
-                    if dependents <= reopened:
-                        break
-                    reopened |= dependents
-                item["reopened_tasks"] = sorted(reopened)
-                # Identical feedback on a new snapshot is not a fresh approach.
-                # Bind only substantive review content, never verdict IDs or time.
-                feedback = {
-                    "summary": item["summary"], "evidence": item["evidence"],
-                    "reopen_tasks": sorted(task_ids), "scope_rationale": review["scope_rationale"],
-                    "requirements": sorted(review["requirements"], key=lambda row: row["requirement_id"]),
-                    "repair_reviews": sorted(review["repair_reviews"], key=lambda row: row["repair_id"]),
-                }
-                if repairs:
-                    feedback["representation_repairs"] = repairs
-                feedback_sha256 = self.digest(feedback)
-                for task_id in reopened:
-                    task = state["formal_tasks"][task_id]
-                    accepted = task.get("accepted_candidate")
-                    incremental = state["formalization"]["contract"].get("version") == 3
-                    if accepted in state["formal_candidates"] and not incremental:
-                        state["formal_candidates"][accepted]["status"] = "superseded"
-                    task["status"] = "pending"
-                    if task.get("migration"):
-                        task["migration"]["critic_reopen"] = True
-                    if not incremental:
-                        task["accepted_candidate"] = None
-                    task["faithfulness"] = {"status": "changes_requested", "verdict_id": item["verdict_id"],
-                                            "feedback_sha256": feedback_sha256}
-                for strategy in state["strategies"].values():
-                    if (strategy.get("phase") == "formalizing" and strategy.get("target") in reopened
-                            and strategy.get("status") in self._ACTIVE_STRATEGIES):
-                        strategy["status"] = "cancelled"
-                self._invalidate_review(state)
-                state["formalization"]["status"] = "active"
-                state["phase"] = "formalizing"
-                for repair in repairs:
-                    self._record_manifest_repair(state, repair["task_id"], [{
-                        "code": "critic_representation_repair", "task_ids": [repair["task_id"]],
-                        "prerequisite_id": "", "deterministic": False, "message": repair["reason"],
-                        "required_action": "Inspect the cited representation; explicitly refine it if necessary, "
-                                           "then submit retained or corrected proof code for normal verification.",
-                    }], origin="critic", kind=repair["kind"], evidence={
-                        "snapshot_id": report["snapshot_id"], "snapshot_sha256": item["snapshot_sha256"],
-                        "verdict_id": item["verdict_id"],
-                    })
-            self._event(state, "critic_verdict", verdict_id=item["verdict_id"], author=author,
-                   verdict=verdict, reopen_tasks=task_ids)
-        return {"verdict": item, "state": self.load_state(forum_dir)}
+    def _reopen_sources(self, state, task_ids):
+        """Find the original declarations and commands for this request."""
+        is_migration = bump_migration.is_migration
+        migration = is_migration(state["formalization"].get("contract"))
+        original = (state["formalization"]["contract"]["project_baseline"]["migration"]["original_index"]["occurrences"]
+                    if migration else {})
+        empty_module_commands = bump_planner.empty_module_commands
+        commands = (empty_module_commands(state["formalization"]["contract"]["project_baseline"]["migration"]["original_index"])
+                    if migration else {})
+        unknown = [item for item in task_ids if item not in state["formal_tasks"]
+                   and item not in original and item not in commands]
+        return original, commands, unknown
 
-    def critic_feedback_for_task(self, state: 'dict', task_id: 'str') -> 'dict':
-        """Return historical repair guidance, never a live failure or acceptance gate.
-
-    A mechanical merge/refinement clears task faithfulness pointers, not the
-    critic's advice. Recover it from immutable verdict/snapshot pairs instead.
-    Source identity and the plan epoch prevent feedback leaking across rechunks;
-    ordinary proof, manifest and graph refinements remain in the same epoch.
-    """
-        result = {"direct": [], "upstream": []}
-        tasks = state.get("formal_tasks", {})
-        formal = state.get("formalization", {})
-        source = self.formal_source(state)
-        if (task_id not in tasks or state.get("phase") == "chunking" or self.pending_replan(state)
-                or (state.get("replan") or {}).get("status") == "chunking"
-                or not source or formal.get("solution_candidate") != source.get("candidate_id")
-                or formal.get("solution_sha256") != source.get("sha256")):
-            return result
-        requirements = {row["id"]: row for row in formal.get("requirements", [])}
-        spec = formal.get("spec") or {}
-        frozen = formal.get("source_obligations")
-        if frozen and self._source_obligations(list(requirements.values()), spec) != frozen:
-            return result
-        retired = state.get("retired_tasks", {})
-
-        def successors(origin: 'str', visiting: 'frozenset[str]' = frozenset()) -> 'set[str]':
-            if origin in visiting:
-                return set()
-            if origin in tasks:
-                return {origin}
-            row = retired.get(origin, {})
-            children = row.get("replaced_by", [])
-            if not isinstance(children, list) or any(not isinstance(key, str) for key in children):
-                return set()
-            return {key for child in children for key in successors(child, visiting | {origin})}
-
-        dependency_cache = {}
-
-        def dependencies_of(target: 'str') -> 'set[str]':
-            if target not in dependency_cache:
-                dependencies, pending = set(), list(tasks[target].get("dependencies", []))
-                while pending:
-                    key = pending.pop()
-                    if key in dependencies or key not in tasks or key == target:
-                        continue
-                    dependencies.add(key)
-                    pending.extend(tasks[key].get("dependencies", []))
-                dependency_cache[target] = dependencies
-            return dependency_cache[target]
-
-        latest_status, decided = {}, set()
-        for verdict in reversed(state.get("critic_verdicts", [])):
-            snapshot_id = verdict.get("snapshot_id")
-            snapshot = state.get("review_snapshots", {}).get(snapshot_id)
-            if (not isinstance(snapshot, dict) or snapshot.get("snapshot_id") != snapshot_id
-                    or verdict.get("snapshot_sha256") != self._report_digest(snapshot)
-                    or verdict.get("main_sha") != snapshot.get("main_sha")
-                    or snapshot.get("solution_candidate") != source["candidate_id"]
-                    or snapshot.get("solution_sha256") != source["sha256"]
-                    or snapshot.get("formalization_revision") != formal.get("revision")
-                    or verdict.get("verdict") not in {"approved", "lean_reopen"}):
-                continue
-            try:
-                review = self.SemanticReview.model_validate(verdict.get("review")).model_dump()
-            except (TypeError, ValueError):
-                continue
-            if review["snapshot_id"] != snapshot_id:
-                continue
-            for entry in review["requirements"]:
-                requirement_id = entry["requirement_id"]
-                if requirement_id in decided or requirement_id not in requirements:
-                    continue
-                latest_status.setdefault(requirement_id, entry["status"])
-                if entry["status"] == "not_checked":
-                    continue  # Neither a partial review nor its omission resolves a prior failure.
-                decided.add(requirement_id)
-                if entry["status"] == "pass" or verdict["verdict"] != "lean_reopen":
-                    continue
-                requirement_tasks = set(requirements[requirement_id].get("tasks", []))
-                if not requirement_tasks or requirement_tasks - tasks.keys():
-                    continue
-                # A critic may explicitly reopen a provider to repair its consumer's
-                # failed requirement. Dependency reachability explains that mapping;
-                # it does not authorize assigning any non-reopened provider.
-                supporting_tasks = requirement_tasks | {
-                    key for consumer in requirement_tasks for key in dependencies_of(consumer)
-                }
-                original_targets, repair_targets = set(), set()
-                for origin in verdict.get("reopen_tasks", []):
-                    mapped = successors(origin) & supporting_tasks
-                    original_reopened = set(verdict.get("original_reopen_occurrences", []))
-                    native_originals = set(snapshot.get("migration_review", {}).get("original_occurrences", []))
-                    new_original_task = bool(original_reopened <= native_originals and any(
-                        original_reopened.intersection(tasks[key].get("migration", {}).get("original_ids", []))
-                        for key in mapped))
-                    if (origin in snapshot.get("task_statuses", {}) or new_original_task) and mapped:
-                        original_targets.add(origin)
-                        repair_targets.update(mapped)
-                if task_id in repair_targets:
-                    scope = "direct"
-                elif dependencies_of(task_id) & repair_targets:
-                    scope = "upstream"
-                else:
-                    continue  # Shared requirements alone do not reassign another task's repair.
-                result[scope].append({
-                    "task_ids": sorted(repair_targets), "origin_task_ids": sorted(original_targets),
-                    "requirement_task_ids": sorted(requirement_tasks), "requirement_id": requirement_id,
-                    "rationale": entry["rationale"], "argument_rationale": entry["argument_rationale"],
-                    "declarations": list(entry["declarations"]),
-                    "checked_anchor_ids": list(entry["checked_anchor_ids"]),
-                    "checked_prerequisite_ids": list(entry["checked_prerequisite_ids"]),
-                    "repair_steps": list(entry["repair_steps"]), "verdict_id": verdict.get("verdict_id"),
-                    "snapshot_id": snapshot_id, "reviewed_main_sha": snapshot.get("main_sha"),
-                    "latest_review_status": latest_status[requirement_id],
-                    "summary": verdict.get("summary", ""), "evidence": verdict.get("evidence", ""),
-                    "scope_rationale": review["scope_rationale"], "scope": scope, "historical": True,
-                    "mapping_changed": (verdict.get("requirements_sha256") != self._report_digest(formal.get("requirements", []))
-                                        or snapshot.get("spec_sha256") != self.digest(spec)),
-                    "shared_guidance": len(requirement_tasks) > 1 or len(repair_targets) > 1,
-                    "lineage_inherited": bool(repair_targets - original_targets),
-                    "dependency_provider_task_ids": sorted(repair_targets - requirement_tasks),
-                })
-        for rows in result.values():
-            rows.sort(key=lambda row: row["requirement_id"])
-        return deepcopy(result)
+    def _reopen_migration(self, state, task_ids, item, repairs, original, commands):
+        """Convert the requested declarations to repair tasks and record their origins."""
+        original_requests = [key for key in task_ids if key in original]
+        command_requests = [key for key in task_ids if key in commands]
+        task_ids, reopen_mapping = self._materialize_migration_reopen(state, task_ids)
+        item["reopen_tasks"] = task_ids
+        if original_requests:
+            item["original_reopen_occurrences"] = original_requests
+        if command_requests:
+            item["original_reopen_commands"] = command_requests
+        if repairs:
+            repairs = [{**row, "task_id": key} for row in repairs for key in reopen_mapping[row["task_id"]]]
+            item["representation_repairs"] = repairs
+        return task_ids, repairs
 
     def _validate_semantic_review(self, state: 'dict', review: 'dict', *, approved: 'bool', author: 'str' = "") -> 'None':
-        ledger = {item["id"]: item for item in state["formalization"]["requirements"]}
-        seen = set()
-        declarations = state["formalization"]["review_snapshot"]["declarations"]
-        for entry in review["requirements"]:
-            requirement_id = entry["requirement_id"]
-            if requirement_id not in ledger:
-                raise ValueError(f"unknown reviewed requirement '{requirement_id}'")
-            if requirement_id in seen:
-                raise ValueError(f"duplicate reviewed requirement '{requirement_id}'")
-            seen.add(requirement_id)
-            if not entry["rationale"].strip() or not entry["argument_rationale"].strip():
-                raise ValueError("requirement statement and argument review rationales are required")
-            anchors = entry["checked_anchor_ids"]
-            expected_anchors = set(ledger[requirement_id]["anchor_ids"])
-            if len(anchors) != len(set(anchors)) or set(anchors) - expected_anchors:
-                raise ValueError(
-                    f"requirement {requirement_id}: checked_anchor_ids must be unique "
-                    f"and drawn from {sorted(expected_anchors)}; received {anchors}"
-                )
-            if approved and set(anchors) != expected_anchors:
-                raise ValueError("approval requires checking every requirement source anchor")
-            spec = state["formalization"]["spec"]
-            expected_prerequisites = {
-                key for argument in spec.get("arguments", [])
-                if argument.get("requirement_id") == requirement_id
-                for key in argument.get("prerequisites", [])
-            } | {row["id"] for row in spec.get("prerequisites", [])
-                 if set(row.get("needed_by", [])) & set(ledger[requirement_id]["tasks"])}
-            checked_prerequisites = entry.get("checked_prerequisite_ids", [])
-            if (len(checked_prerequisites) != len(set(checked_prerequisites))
-                    or set(checked_prerequisites) - expected_prerequisites):
-                raise ValueError(f"requirement {requirement_id}: checked_prerequisite_ids must be unique "
-                                 f"and drawn from {sorted(expected_prerequisites)}")
-            if (approved or entry["status"] == "pass") and set(checked_prerequisites) != expected_prerequisites:
-                raise ValueError(f"requirement {requirement_id}: a passing review must check every source "
-                                 f"prerequisite {sorted(expected_prerequisites)} and explain their use "
-                                 "in argument_rationale")
-            refs = entry["declarations"]
-            if len(refs) != len(set(refs)):
-                raise ValueError("requirement review has duplicate declaration references")
-            original_outputs = self._migration_requirement_outputs(state, ledger[requirement_id])
-            for declaration in refs:
-                if original_outputs is not None:
-                    if declaration not in original_outputs:
-                        raise ValueError(f"declaration '{declaration}' is unrelated to original requirement '{requirement_id}'")
-                    continue
-                if declaration not in declarations:
-                    raise ValueError(f"unknown reviewed declaration '{declaration}'")
-                if declarations[declaration] not in ledger[requirement_id]["tasks"]:
-                    raise ValueError(f"declaration '{declaration}' is unrelated to requirement '{requirement_id}'")
-            if approved and (entry["status"] != "pass" or (not refs and original_outputs != set())):
-                raise ValueError("approval requires every requirement to pass with declaration references")
-            if approved and state["formalization"]["contract"].get("version") == 3:
-                expected_outputs = (original_outputs if original_outputs is not None else
-                                    {row["declaration"] for task_id in ledger[requirement_id]["tasks"]
-                                     for row in state["formal_tasks"][task_id].get("outputs", [])})
-                if set(refs) != expected_outputs:
-                    raise ValueError("approval must review every adopted output, including definitions, for the requirement")
-        if approved and seen != set(ledger):
-            raise ValueError("approval requires exact coverage of every requirement")
-        if not review["scope_rationale"].strip():
-            raise ValueError("review requires a rationale for source scope and exclusions")
-        adopted = {key for row in state["formalization"]["spec"]["arguments"] for key in row["repair_ids"]}
-        reviewed = set()
-        for entry in review["repair_reviews"]:
-            key = entry["repair_id"]
-            if key not in adopted or key in reviewed or not entry["rationale"].strip():
-                raise ValueError("repair review has unknown/duplicate repair or missing rationale")
-            reviewed.add(key)
-            if approved and self.author_key(state["source_repairs"][key]["author"]) == self.author_key(author):
-                raise ValueError("source repairs require an independent critic, not their proposal author")
-            if approved and entry["status"] != "pass":
-                raise ValueError("approval requires every adopted source repair to pass independent review")
-        if approved and reviewed != adopted:
-            raise ValueError("approval requires exact coverage of every adopted source repair")
+        """Include the original declarations in a migration review."""
+        _state_core._check_review(state, review, approved, author, self._migration_requirement_outputs, self.author_key)
 
 
 bump_state = State()
+Spec.state = bump_state
 
 
 class JobCancelled(ValueError):
@@ -1154,13 +666,7 @@ class Workspace(workspace.Workspace):
     time = time
     workspace = workspace
     _checked_files = staticmethod(workspace._checked_files)
-    _directory = staticmethod(workspace._directory)
-    _read = staticmethod(workspace._read)
     _report = staticmethod(workspace._report)
-    _write = staticmethod(workspace._write)
-    compiled_identity = staticmethod(workspace.compiled_identity)
-    compiled_receipt_current = staticmethod(workspace.compiled_receipt_current)
-    lookup = staticmethod(workspace.lookup)
     JobCancelled = JobCancelled
     CacheUnavailable = CacheUnavailable
 
@@ -1312,14 +818,6 @@ class Workspace(workspace.Workspace):
                 time.sleep(0.25)
         return len(signalled)
 
-    def publish(self, root: 'Path', key: 'str', report: 'dict', before: 'dict | None') -> 'dict | None':
-        """Save the bump report if the input hashes agree."""
-        return self.workspace.publish("bump", CacheUnavailable, root, key, report, before)
-
-    def compiled_receipt(self, root: 'Path', identity: 'dict | None') -> 'dict | None':
-        """Store the list of compiled inputs for bump."""
-        return self.workspace.compiled_receipt("bump", root, identity)
-
     def _toolchain_identity(self, root: 'Path', *, name: 'str', lake_args=()) -> 'dict':
         """Read the toolchain identity for this project."""
         return self.workspace.toolchain_identity(self._run_native, root, name=name, lake_args=lake_args)
@@ -1381,14 +879,8 @@ class ContractEnvironmentError(ValueError):
     """Dependency inspection failed; another chunking attempt cannot repair it."""
 
 
-class ContractInspectionError(ValueError):
-    """Kernel diagnostic with exact failed witness names, not parsed prose."""
-
-    def __init__(self, message: 'str', declaration_errors: 'list[dict] | None' = None,
-                 project_declarations: 'list[dict] | None' = None):
-        super().__init__(message)
-        self.declaration_errors = declaration_errors or []
-        self.project_declarations = project_declarations or []
+class ContractInspectionError(_contract_core.ContractInspectionError):
+    """Report the declaration errors for this pipeline."""
 
 
 class Contract(_contract_core.ProjectContract):
@@ -1403,7 +895,7 @@ class Contract(_contract_core.ProjectContract):
     inputs = bump_spec
     PIPELINE = "bump"
     __file__ = __file__
-    inspector = Path(__file__).with_name("bump_contract.lean")
+    inspector = Path(__file__).with_name("project_contract.lean")
     artifacts = artifacts
     bump_cache = bump_workspace
     jobs = bump_jobs = bump_workspace
@@ -1419,16 +911,6 @@ class Contract(_contract_core.ProjectContract):
     ContractEnvironmentError = ContractEnvironmentError
     ContractInspectionError = ContractInspectionError
 
-    def _load_pipeline_delta(self):
-        """Get the checks for changes to the original project."""
-
-        return bump_delta
-
-    def _load_project_api(self):
-        """Get the checks for the original project."""
-
-        return bump_project
-
     AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
     _EXCLUDED = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
     _CONFIGS = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
@@ -1437,7 +919,7 @@ class Contract(_contract_core.ProjectContract):
         """Bind reuse to the current bump checking implementation."""
         directory = Path(__file__).parent
         policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
-            "bump.py", "bump_contract.lean", "bump_workspace.lean", "bump_inventory.lean",
+            "bump.py", "project_contract.lean", "bump_workspace.lean", "bump_inventory.lean",
             "core/contract.py", "core/spec.py", "core/runtime.py", "core/state.py",
             "core/workspace.py", "core/project.py", "core/delta.py",
         )}
@@ -1458,43 +940,6 @@ class Contract(_contract_core.ProjectContract):
             raise ValueError("Lake module inspection returned errors")
         return data
 
-    def scoped_layout(self, root: 'Path', layout: 'dict', baseline: 'dict | None') -> 'dict':
-        """Apply only controller-sealed scope; keep full ownership discoverable."""
-        if baseline and baseline.get("policy") == "migration-v1":
-            selected = {path: module for module, path in baseline["migration"]["selected_modules"].items()}
-            if any(layout["modules"].get(path) != module for path, module in selected.items()):
-                raise ValueError("migration selected module ownership changed")
-            current = {path: module for path, module in layout["modules"].items()
-                       if path in selected or path not in baseline["files"]}
-            return {**layout, "verification_modules": current, "editable_modules": current,
-                    "project_scope": baseline["project_scope"], "scope_sha256": baseline["migration"]["scope"]["sha256"]}
-        if baseline and baseline.get("project_scope") == "changes":
-            return bump_delta.apply(root, layout, baseline)
-        if not baseline or "verification_scope" not in baseline:
-            return layout
-        bump_scope = bump_project
-        return bump_scope.apply(root, layout, baseline["verification_scope"])
-
-    def project_verification(self, root: 'Path', baseline: 'dict', *, tasks: 'list[dict] | None' = None) -> 'dict | None':
-        """Current controller-derived coverage, never an agent's coverage claim."""
-        if baseline.get("policy") == "migration-v1":
-            coverage = bump_migration.coverage
-            return coverage(baseline)
-        if baseline.get("project_scope") == "changes":
-            layout = self.workspace_layout(root)
-            if tasks:
-                layout = bump_delta.apply(root, layout, baseline, tasks=tasks)
-            else:
-                layout = self.scoped_layout(root, layout, baseline)
-            verified = self._verification_modules(layout)
-            return {"mode": "changes", "policy": "changes-v1", "inspection_policy": 2,
-                    "baseline_sha256": baseline["sha256"],
-                    "verification_modules": dict(verified),
-                    "byte_only_modules": {path: module for path, module in layout["modules"].items()
-                                          if path not in verified},
-                    "contexts": sorted(set(verified.values())), "normal_default_build": True}
-        return _contract_core.project_coverage(self, root, baseline)
-
     def build_sources(self, root: 'Path', *, full: 'bool' = False, layout: 'dict | None' = None,
                       task_id: 'str' = "contract", timings: 'dict | None' = None,
                       baseline: 'dict | None' = None, tasks: 'list[dict] | None' = None) -> 'dict':
@@ -1503,98 +948,10 @@ class Contract(_contract_core.ProjectContract):
             baseline=baseline, tasks=tasks,
         )
 
-    def freeze_formal_contract(self, paths, dag: 'dict') -> 'dict':
-        """The legacy scaffold freezer must not replace an existing project."""
-        raise ValueError("bump requires a version-3 source plan and existing-project baseline; "
-                         "scaffold creation/checkpointing is not supported")
-
-    def _baseline_matches(self, state: 'dict', contract: 'dict') -> 'bool':
-        """Bind the accepted contract to the originally captured project context.
-
-    Scope binding may add a one-time selected-target interpretation to the
-    baseline, but may never silently capture a new original project.
-    """
-
-        original = state.get("project_baseline") or {}
-        bound = contract.get("project_baseline") or {}
-        if original.get("policy") == "migration-v1" or bound.get("policy") == "migration-v1":
-            return (original == bound and bump_project.baseline_is_valid(original)
-                    and contract.get("migration_policy") == 1)
-        if original.get("version") == 2 or bound.get("version") == 2:
-            return (bump_project.baseline_is_valid(original)
-                    and bump_project.baseline_is_valid(bound)
-                    and bound.get("scope", {}).get("bound") is True
-                    and contract.get("inspection_policy") == 2
-                    and bump_delta.baseline_matches(original, bound))
-        return _contract_core.baseline_matches(bump_project, original, bound)
-
-    def _project_context_issues(self, root: 'Path', contract: 'dict', actual_tasks: 'list[dict]', *,
-                                completed: 'set[str]', final: 'bool') -> 'list[str]':
-        """Preserve unrelated existing code while allowing scoped proof progress."""
-
-        return _contract_core._project_context_issues(
-            self, bump_project, root, contract, actual_tasks, completed=completed, final=final,
-        )
-
-    def prepare_source_contract(self, paths, dag: 'dict', *, state: 'dict | None' = None,
-                                environment: 'dict | None' = None, main_sha: 'str | None' = None) -> 'dict':
-        """Pin an informal plan without generating, building, or inspecting Lean.
-
-    A plan records obligations, not trusted declarations. Only successful exact
-    candidate checks can extend ``bindings`` and ``targets`` later.
-    """
-
-        state = bump_state.load_state(paths.forum) if state is None else state
-        source = bump_state.formal_source(state)
-        if (not source or dag.get("solution_candidate") != source["candidate_id"]
-                or dag.get("solution_sha256") != source["sha256"]):
-            raise ValueError("informal plan must target the current supplied-source snapshot")
-        chunks = dag["chunks"]
-        requirements = self.normalize_requirements(dag["requirements"], chunks,
-                                             {row["ref_id"] for row in source["source_refs"]})
-        spec = self.normalize_spec(dag.get("spec"), source=source, requirements=requirements,
-                              tasks=chunks, allow_unresolved=True)
-        previous_contract = state.get("formalization", {}).get("contract") or {}
-        baseline = state.get("project_baseline") or {}
-        if baseline.get("policy") == "migration-v1":
-            prepare_contract = bump_migration.prepare_contract
-            return prepare_contract(paths, dag, state=state, environment=environment, main_sha=main_sha)
-        return _contract_core.prepare_project_contract(
-            self, bump_project, "bump", paths, dag, state, source, chunks, requirements,
-            spec, previous_contract, baseline, environment, main_sha,
-        )
-
-    def snapshot_is_current(self, paths, state: 'dict', snapshot: 'dict', *, require_complete: 'bool' = True) -> 'bool':
-        """Check the review snapshot against the current project."""
-        if (state.get("formalization", {}).get("contract") or {}).get("migration_policy") == 1:
-            migration_current = bump_migration.snapshot_is_current
-            return migration_current(paths, state, snapshot, require_complete=require_complete)
-
-        source_matches = bump_spec.source_matches
-        representation_snapshot = bump_representation.snapshot
-        repair_digest = bump_state.repair_digest
-        return _contract_core.snapshot_is_current(
-            self, self.bump_cache, source_matches, representation_snapshot, repair_digest,
-            paths, state, snapshot, require_complete=require_complete, project_api=bump_project,
-        )
-
-    def verify_final_project(self, paths, state: 'dict') -> 'dict':
-        """Verify the final project and save the evidence for review."""
-        if (state.get("formalization", {}).get("contract") or {}).get("migration_policy") == 1:
-            verify_final = bump_migration.verify_final
-            return verify_final(paths, state)
-
-        source_matches = bump_spec.source_matches
-        representation_snapshot = bump_representation.snapshot
-        interface_available = bump_state.interface_available
-        repair_digest = bump_state.repair_digest
-        return _contract_core._verify_final_project(
-            self, self, self.bump_cache, source_matches, representation_snapshot,
-            interface_available, repair_digest, "bump", paths, state, project_api=bump_project,
-        )
-
 
 bump_contract = Contract()
+State.contract = bump_contract
+Contract.state = bump_state
 
 
 class Project(_project_core.Project):
@@ -1606,137 +963,16 @@ class Project(_project_core.Project):
     _RUNTIME = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
     _KINDS = {"theorem", "def", "opaque", "inductive", "constructor", "recursor", "quot", "axiom"}
 
-    def capture_baseline(self, root: 'Path', target_scope: 'str' = "All", inspection: 'dict | None' = None,
-                         *, project_scope: 'str' = "all") -> 'dict':
-        """Build and freeze a clean, existing project before the dispatch of an agent.
-
-    The optional native receipt is an internal hook for tests and reuse. It is
-    never a tool argument from an agent. The native build and environment checks still run.
-    """
-        contract = bump_contract
-        if project_scope == "changes":
-            if inspection is not None:
-                raise ValueError("change-focused baselines do not accept a whole-project inventory")
-            return bump_delta.capture(root, target_scope)
-        return self._core.capture_baseline(self, root, target_scope, inspection, project_scope=project_scope,
-                                      contract=contract, scope_module=self)
-
-    def baseline_errors(self, baseline: 'dict') -> 'list[str]':
-        """Give the list of problems in a baseline. An empty list means no problem."""
-        if isinstance(baseline, dict) and baseline.get("policy") == "migration-v1":
-            migration_errors = bump_migration.baseline_errors
-            return migration_errors(baseline)
-        if isinstance(baseline, dict) and baseline.get("version") == 2:
-            return bump_delta.errors(baseline)
-        return self._core.baseline_errors(self, baseline, scope_module=self)
-
     def capture_migration_baseline(self, root: 'Path', *, migration: 'dict', original_index: 'dict') -> 'dict':
         """Bind the original universe and the target environment that was prepared separately."""
         capture_baseline = bump_migration.capture_baseline
         return capture_baseline(root, migration=migration, original_index=original_index)
 
-    def require_pinned_inputs(self, root: 'Path', baseline: 'dict', *, allowed_new_paths=()) -> 'None':
-        """Do a read-only check of a trusted project snapshot before Lake runs.
-
-    Examine the configuration bytes before the dependency manifest is read.
-    Examine the dependency sources before Lake configuration or elaboration runs.
-    This is a preservation check. It is not a sandbox for hostile Lean code.
-    """
-        contract = bump_contract
-        if baseline.get("policy") == "migration-v1":
-            require_inputs = bump_migration.require_inputs
-            require_inputs(root, baseline, allowed_new_paths=allowed_new_paths)
-            return
-        root, allowed, writable = self._core.require_pinned_inputs(self, root, baseline,
-                                                              allowed_new_paths=allowed_new_paths,
-                                                              contract=contract, scope_module=self)
-        if baseline.get("version") == 2:
-            self._core.require_no_new_inputs(contract, root, baseline, allowed)
-            bump_delta.require_source_edits(root, baseline, allowed_new_paths=writable)
-
-    def bind_scope(self, baseline: 'dict', dag: 'dict', *, root: 'Path | None' = None) -> 'dict':
-        """Bind a natural-language scope to the exact existing names in the plan. Do this one time.
-
-    The binding gives completion rights only to holes that existed before.
-    The independent critic still decides if those names agree with the words of the user.
-    """
-        if baseline.get("policy") == "migration-v1":
-            if self.baseline_errors(baseline):
-                raise ValueError("invalid original migration baseline")
-            return copy.deepcopy(baseline)
-        errors = self.baseline_errors(baseline)
-        if errors:
-            raise ValueError("; ".join(errors))
-        if baseline.get("version") == 2:
-            return bump_delta.bind_scope(root, baseline, dag)
-        return self._core.bind_scope(self, baseline, dag)
-
-    def validate_baseline(self, root: 'Path', baseline: 'dict', inspection: 'dict | None' = None, *,
-                          final: 'bool' = False, allowed_new_paths=(), allowed_incomplete_declarations=(),
-                          claimed_declarations=None, allowed_incomplete_files=None) -> 'list[str]':
-        """Examine the preservation of the original project. Do not change the sources or the Git state.
-
-    The caller builds fresh inputs before the inspection. The approved new paths
-    and placeholder names must come from manifests that the controller validated.
-    They must not come from unchecked text.
-    """
-        contract = bump_contract
-        errors = self.baseline_errors(baseline)
-        if errors:
-            return errors
-        root = Path(root).resolve()
-        if baseline.get("policy") == "migration-v1":
-            try:
-                bump_migration.require_inputs(root, baseline, allowed_new_paths=allowed_new_paths)
-                return []
-            except ValueError as exc:
-                return [str(exc)]
-        if baseline.get("version") == 2:
-            return bump_delta.validate(root, baseline, inspection, final=final,
-                allowed_new_paths=allowed_new_paths,
-                allowed_incomplete_declarations=allowed_incomplete_declarations,
-                claimed_declarations=claimed_declarations, allowed_incomplete_files=allowed_incomplete_files)
-        return self._core.validate_baseline(self, root, baseline, inspection, errors, final=final,
-                                       allowed_new_paths=allowed_new_paths,
-                                       allowed_incomplete_declarations=allowed_incomplete_declarations,
-                                       allowed_incomplete_files=allowed_incomplete_files,
-                                       contract=contract, scope_module=self)
-
-    def mode(self, baseline: 'dict | None') -> 'str':
-        """Give the scope mode of a baseline.
-
-    An older baseline is an all-project baseline. A policy that is present but
-    not valid causes ValueError. It never gives a lower mode.
-    """
-        if (baseline or {}).get("policy") == "migration-v1":
-            baseline_errors = bump_migration.baseline_errors
-            issues = baseline_errors(baseline)
-            if issues:
-                raise ValueError("; ".join(issues))
-            return baseline["project_scope"]
-        if self._core.changes_requested(baseline):
-            issues = bump_delta.baseline_errors(baseline)
-            if issues:
-                raise ValueError("; ".join(issues))
-            return "changes"
-        return self._core.mode(self, baseline)
-
-    def require_writable_paths(self, baseline: 'dict', paths) -> 'None':
-        """Do a pure check before application: a manifest cannot unfreeze an existing auxiliary file.
-
-    New paths still need native ownership by a selected library after application.
-    This fast check does not make ownership from directory prefixes.
-    """
-        if baseline.get("policy") == "migration-v1":
-            selected = set(baseline["migration"]["selected_modules"].values())
-            for path in paths:
-                if not self._path(path) or (path in baseline["files"] and path not in selected):
-                    raise ValueError("source is outside the original migration scope: " + str(path))
-            return
-        return self._core.require_writable_paths(self, baseline, paths)
-
 
 bump_project = Project()
+Spec.scope = bump_project
+Contract.project = bump_project
+Project.contract = bump_contract
 
 
 class Delta(_delta_core.Delta):
@@ -1749,45 +985,11 @@ environment."""
     tarfile = tarfile
     tempfile = tempfile
     _core = _delta_core
-    POLICY = "changes-v1"
-
-    def errors(self, baseline: 'dict') -> 'list[str]':
-        """Give the list of problems in a change-focused baseline. An empty list means no problem."""
-        project = bump_project
-        return self._core.errors(self, baseline, project=project)
-
-    def baseline_origin_matches(self, original: 'dict', bound: 'dict') -> 'bool':
-        """Tell if a bound baseline comes from the original baseline without other changes."""
-        return self._core.baseline_origin_matches(self, original, bound)
-
-    baseline_matches = baseline_origin_matches
-    baseline_errors = errors
-
-    def capture(self, root: 'Path', target_scope: 'str') -> 'dict':
-        """Build and seal a change-focused baseline of a clean project."""
-        contract = bump_contract
-        project = bump_project
-        bump_scope = bump_project
-        return self._core.capture(self, root, target_scope, contract=contract, project=project, scope_module=bump_scope)
-
-    def verification_modules(self, root: 'Path', baseline: 'dict', layout: 'dict', tasks=None) -> 'dict':
-        """Give the exact changed and new modules and the modules that import them.
-
-    The result does not include sibling modules.
-    """
-        contract = bump_contract
-        bump_scope = bump_project
-        return self._core.verification_modules(root, baseline, layout, tasks, contract=contract, scope_module=bump_scope)
-
-    def original_context(self, root: 'Path', baseline: 'dict', module: 'str') -> 'dict':
-        """Inspect only the immutable Git sources. Use separate root build artifacts."""
-        contract = bump_contract
-        project = bump_project
-        return self._core.original_context(self, root, baseline, module, contract=contract, project=project,
-                                      cache_name="bump-original-contexts")
+    cache_name = "bump-original-contexts"
 
 
 bump_delta = Delta()
+Project.delta = Contract.delta = bump_delta
 
 
 class DependencyError(ValueError):
@@ -3519,6 +2721,7 @@ only."""
 
 
 bump_migration = Migration()
+Project.migration = Contract.migration = bump_migration
 
 
 class Planner:
@@ -5438,21 +4641,9 @@ class _CompletionCallbackError(Exception):
 class Spawn(_spawn_core.ManagedSpawn):
     """Start and stop Bump workers and record their process identities."""
 
-    json = json
     PIPELINE = "bump"
     __file__ = __file__
     __name__ = __name__
-    asyncio = asyncio
-    os = os
-    sys = sys
-    tempfile = tempfile
-    Path = Path
-    _drain_spawn_cleanup = staticmethod(_spawn_core._drain_spawn_cleanup)
-    _idle_guard = staticmethod(_spawn_core._idle_guard)
-    _max_retries = staticmethod(_spawn_core._max_retries)
-    _record_process_group_closed = staticmethod(_spawn_core._record_process_group_closed)
-    _retry_sleep = staticmethod(_spawn_core._retry_sleep)
-    _worktree_prompt = staticmethod(_spawn_core._worktree_prompt)
     _UnsuccessfulTurnError = _UnsuccessfulTurnError
     BumpProviderCapacityError = BumpProviderCapacityError
     SpawnCleanupError = SpawnCleanupError
@@ -5532,150 +4723,60 @@ class Spawn(_spawn_core.ManagedSpawn):
         except (OSError, ValueError, IndexError):
             return False
 
-    def assert_closed(self, root: 'Path') -> 'None':
-        """Read-only conservative registry check; never kill a saved PID on resume.
-
-    Legacy and foreign-namespace registrations lack sufficient host closure
-    evidence and remain blockers for explicit audit; no saved PID is signalled.
-    Matching local identities and surviving groups are also blockers.
-    """
-        directory = self.Path(root) / ".unity" / "jobs" / "bump"
-        receipts = self.Path(root) / ".unity" / "forum" / "bump" / "processes"
-        records = [(path, False) for path in directory.glob("*.json")]
-        records.extend((path, True) for path in receipts.glob("*.json") if not path.name.endswith(".closed.json"))
-        for path, worker_receipt in records:
-            if path.is_symlink(): raise ValueError("Bump job registry contains a redirected record")
-            try:
-                content = path.read_bytes()
-                record = json.loads(content)
-                pid = int(record["pid"])
-                pgid = int(record.get("pgid") or 0)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise ValueError("cannot verify saved Bump job closure: " + path.name) from exc
-            if pid <= 0 or pgid < 0: raise ValueError("invalid Bump process registration")
-            if worker_receipt:
-                if record.get("sid") != pgid or pgid != pid or not (record.get("start_ticks") or record.get("birth")):
-                    raise ValueError("worker receipt lacks complete process birth/session identity")
-                closure_path = path.with_suffix(".closed.json")
-                if closure_path.exists():
-                    if closure_path.is_symlink(): raise ValueError("worker closure receipt is redirected")
-                    closure = json.loads(closure_path.read_text())
-                    if (closure.get("receipt_sha256") != hashlib.sha256(content).hexdigest()
-                            or closure.get("pgid") != pgid or closure.get("group_empty") is not True):
-                        raise ValueError("worker closure receipt does not bind its exact birth receipt")
-                    continue
-            else:
-                bump_jobs = bump_workspace
-                if (type(record.get("pid_namespace")) is not int or record["pid_namespace"] <= 0
-                        or type(record.get("start_ticks")) is not int or record["start_ticks"] <= 0
-                        or not isinstance(record.get("boot_id"), str) or not record["boot_id"] or pgid <= 0):
-                    raise ValueError("legacy Bump job lacks namespace and birth identity; audit required")
-                try:
-                    local_namespace = os.stat("/proc/self/ns/pid").st_ino
-                    local_boot = self.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                except OSError as exc:
-                    raise ValueError("cannot verify Bump PID namespace") from exc
-                if record["pid_namespace"] != local_namespace or record["boot_id"] != local_boot:
-                    token = record.get("worker_session")
-                    if (record["boot_id"] == local_boot and record["pid_namespace"] != local_namespace
-                            and isinstance(token, str) and token
-                            and self._closed_host_worker_session(receipts, token, local_namespace, local_boot)
-                            and self._no_nested_pid_namespaces()):
-                        continue
-                    raise ValueError("foreign Bump job needs verified namespace closure; audit required")
-                identity = bump_jobs.process_identity(pid)
-                if identity is None and self.Path(f"/proc/{pid}").exists():
-                    raise ValueError("cannot verify saved Bump process birth")
-                if identity and all(record.get(key) == value for key, value in identity.items()):
-                    raise ValueError("a registered Bump process still exists; verify closure before resuming")
-                # PID absent or reused: it is never a signal target. A surviving
-                # process group is still a blocker regardless of its provenance.
-                pid = 0
-            for target, group in ((pid, False), (pgid, True)):
-                if not target or (group and os.name != "posix"): continue
-                try:
-                    (os.killpg if group else os.kill)(target, 0)
-                except ProcessLookupError:
-                    continue
-                except PermissionError as exc:
-                    raise ValueError("cannot verify saved Bump process closure; no signal sent") from exc
-                raise ValueError("a registered Bump process or process group still exists; verify closure before resuming")
+    def _closed_job(self, record, receipts, pid, pgid):
+        """Check the namespace and identity for a saved Bump job."""
+        bump_jobs = bump_workspace
+        if (type(record.get("pid_namespace")) is not int or record["pid_namespace"] <= 0
+                or type(record.get("start_ticks")) is not int or record["start_ticks"] <= 0
+                or not isinstance(record.get("boot_id"), str) or not record["boot_id"] or pgid <= 0):
+            raise ValueError("legacy Bump job lacks namespace and birth identity; audit required")
+        try:
+            local_namespace = os.stat("/proc/self/ns/pid").st_ino
+            local_boot = self.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError as exc:
+            raise ValueError("cannot verify Bump PID namespace") from exc
+        if record["pid_namespace"] != local_namespace or record["boot_id"] != local_boot:
+            token = record.get("worker_session")
+            if (record["boot_id"] == local_boot and record["pid_namespace"] != local_namespace
+                    and isinstance(token, str) and token
+                    and self._closed_host_worker_session(receipts, token, local_namespace, local_boot)
+                    and self._no_nested_pid_namespaces()):
+                return True
+            raise ValueError("foreign Bump job needs verified namespace closure; audit required")
+        identity = bump_jobs.process_identity(pid)
+        if identity is None and self.Path(f"/proc/{pid}").exists():
+            raise ValueError("cannot verify saved Bump process birth")
+        if identity and all(record.get(key) == value for key, value in identity.items()):
+            raise ValueError("a registered Bump process still exists; verify closure before resuming")
+        return False
 
     _console = Console()
-    CompletionCallback = Callable[[str | None], Awaitable[str | None]]
-
-    # ── env (per-agent, never global) ──────────────────────────────────────────────
+    CompletionCallback = _spawn_core.CompletionCallback
 
     _BUMP_MCP_ENV_KEYS = (
-        "PATH",
-        "UNITY_REAL_LAKE",
-        "UNITY_BUMP_PROJECT_ROOT",
-        "UNITY_BUMP_TASK_ID",
-        "UNITY_BUMP_PROFILE",
-        "UNITY_BUMP_WORKFLOW",
-        "UNITY_BUMP_LAKE_ARGS",
-        "UNITY_BUMP_DRAFT_PATH",
-        "UNITY_BUMP_WORKER_SESSION",
-        "UNITY_BUMP_ASSISTANCE_REQUEST",
-        "UNITY_AGENT_NAME",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "UV_TOOL_DIR",
-        "UV_TOOL_BIN_DIR",
-        "LAKE_CACHE_DIR",
+        "PATH", "UNITY_REAL_LAKE", "UNITY_BUMP_PROJECT_ROOT", "UNITY_BUMP_TASK_ID",
+        "UNITY_BUMP_PROFILE", "UNITY_BUMP_WORKFLOW", "UNITY_BUMP_LAKE_ARGS", "UNITY_BUMP_DRAFT_PATH",
+        "UNITY_BUMP_WORKER_SESSION", "UNITY_BUMP_ASSISTANCE_REQUEST",
+        *_spawn_core.PROJECT_ENV_KEYS,
     )
 
-    _BUMP_UVX_ENV_KEYS = (
-        "PATH", "TMPDIR", "TMP", "TEMP", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR",
-    )
+    _BUMP_UVX_ENV_KEYS = _spawn_core.UVX_ENV_KEYS
 
     def bump_mcp_with_runtime_env(
         self, servers: dict, environ: Mapping[str, str],
     ) -> dict:
-        """Bind bump's local services to a worker's non-secret runtime.
-
-    Stdio SDKs may inherit the guarded PATH without its companion variables.
-    They also omit UV_TOOL_DIR, causing uvx to write to the read-only global
-    tools install. Explicitly forward worker scratch paths to both uvx services.
-    Never forward the whole worker environment (which contains credentials) or
-    alter shared mappings; retain each service's explicitly configured keys.
-    """
+        """Pass only the permitted worker variables to each local service."""
         return _spawn_core.formal_mcp_with_runtime_env(
             self._BUMP_MCP_ENV_KEYS, self._BUMP_UVX_ENV_KEYS, servers, environ,
         )
 
-    # Audited names from BUMP_{LEAN,AXLE,ARISTOTLE}_TOOLS.md. A newly installed
-    # service tool is not automatically authorized. Forum names come from its actual
-    # phase registration below, rather than a second copy of that contract.
-    _BUMP_LEAN_INSPECTION_TOOLS = (
-        "lean_goal", "lean_term_goal", "lean_diagnostic_messages", "lean_file_outline",
-        "lean_hover_info", "lean_completions", "lean_declaration_file", "lean_references",
-        "lean_local_search", "lean_leansearch", "lean_loogle", "lean_leanfinder",
-        "lean_state_search", "lean_hammer_premise", "lean_code_actions", "lean_run_code",
-        "lean_verify", "lean_minimal_hypotheses", "lean_profile_proof", "lean_get_widgets",
-        "lean_get_widget_source",
-    )
-    _BUMP_AXLE_INSPECTION_TOOLS = (
-        "check", "verify_proof", "highlight", "extract_decls", "list_environments",
-        "read_share_url", "read_docs",
-    )
-    _BUMP_AXLE_PROOF_TOOLS = (
-        "repair_proofs", "simplify_theorems", "disprove", "merge", "rename", "normalize",
-        "theorem2lemma", "theorem2sorry", "have2lemma", "have2sorry", "sorry2lemma",
-        "share_url",
-    )
-    _BUMP_ARISTOTLE_INSPECTION_TOOLS = (
-        "aristotle_status", "aristotle_wait", "aristotle_list",
-    )
+    _BUMP_LEAN_INSPECTION_TOOLS = _spawn_core.LEAN_INSPECTION_TOOLS
+    _BUMP_AXLE_INSPECTION_TOOLS = _spawn_core.AXLE_INSPECTION_TOOLS
+    _BUMP_AXLE_PROOF_TOOLS = _spawn_core.AXLE_PROOF_TOOLS
+    _BUMP_ARISTOTLE_INSPECTION_TOOLS = _spawn_core.ARISTOTLE_INSPECTION_TOOLS
 
     def _bump_codex_tool_policy(self, mcp_servers: dict, phase: str) -> dict[str, tuple[str, ...]]:
-        """Authorize only this phase's existing public tools on known transports.
-
-    Codex MCP approval is independent of shell approval_policy. Preapproval here
-    is scoped to the pipeline API already delegated to this worker, not to an
-    arbitrary server or any tools it might advertise in a future release.
-    """
+        """Check the requested command and tools against this phase."""
         forum_args = mcp_servers.get("unity-forum", {}).get("args", [])
         workflow = len(forum_args) >= 2 and forum_args[:2] == ["-m", "unity.forum.bump_workflow_server"]
         # The legacy module is also a supported state-dispatching facade. Its two
@@ -5687,329 +4788,35 @@ class Spawn(_spawn_core.ManagedSpawn):
 
         if phase not in PROFILE_TOOLS:
             raise ValueError(f"unknown bump MCP phase {phase!r}")
-        catalogs = {
-            "unity-forum": tuple(tool.__name__ for tool in PROFILE_TOOLS[phase]),
-            "lean-lsp": self._BUMP_LEAN_INSPECTION_TOOLS
-                + (("lean_multi_attempt",) if phase in {"formalizing", "repairing"} else ()),
-            "axle": self._BUMP_AXLE_INSPECTION_TOOLS
-                + (self._BUMP_AXLE_PROOF_TOOLS if phase in {"formalizing", "repairing"} else ()),
-            "aristotle": self._BUMP_ARISTOTLE_INSPECTION_TOOLS
-                + (("aristotle_submit", "aristotle_result", "aristotle_cancel")
-                   if phase in {"formalizing", "repairing"} else ()),
-        }
-        # lean_build is intentionally not authorized: workers must not initiate the
-        # controller's project-wide build through either native MCP or the bridge.
-        transports = {
-            "lean-lsp": ("uvx", ["lean-lsp-mcp"]),
-            "axle": ("uvx", ["--from", "axiom-axle-mcp", "axle-mcp-server"]),
-            "aristotle": (sys.executable, ["-m", "unity.aristotle"]),
-        }
-        result = {}
-        for name, cfg in mcp_servers.items():
-            if name not in catalogs or cfg.get("url"):
-                raise ValueError(f"unrecognized bump MCP transport {name!r}")
-            args = cfg.get("args", [])
-            if name == "unity-forum":
-                trusted = (
-                    cfg.get("command") == sys.executable
-                    and isinstance(args, list) and len(args) == 8
-                    and args[:3] == ["-m", "unity.forum.bump_workflow_server" if workflow
-                                    else "unity.forum.bump_server", "--forum-dir"]
-                    and args[4] == "--project-root" and args[6:] == ["--profile", phase]
-                )
-            else:
-                command, expected_args = transports[name]
-                trusted = cfg.get("command") == command and args == expected_args
-            if not trusted:
-                raise ValueError(f"unexpected bump MCP command/profile for {name!r}")
-            allowed = catalogs[name]
-            if "enabled_tools" in cfg:
-                allowed = tuple(tool for tool in allowed if tool in cfg["enabled_tools"])
-            disabled = cfg.get("disabled_tools", ())
-            result[name] = tuple(tool for tool in allowed if tool not in disabled)
-        return result
+        return _spawn_core.codex_tool_policy(
+            mcp_servers, "bump", phase,
+            "unity.forum.bump_workflow_server" if workflow else "unity.forum.bump_server",
+            PROFILE_TOOLS[phase], proof=phase in {"formalizing", "repairing"},
+        )
 
-    def _bump_codex_policy_overrides(
-        self, policy: dict[str, tuple[str, ...]], mcp_servers: dict,
-    ) -> tuple[str, ...]:
-        """Pin scoped approval above project config, without changing shell approvals."""
-        return _spawn_core._codex_policy_overrides(policy, mcp_servers)
+    _bump_codex_policy_overrides = staticmethod(_spawn_core._codex_policy_overrides)
 
     def _bump_codex_shell_overrides(self, environ: Mapping[str, str]) -> tuple[str, ...]:
-        """Keep every phase on its assigned runtime, including non-login shell calls."""
-        return ("allow_login_shell=false", "features.shell_snapshot=false") + tuple(
-            "shell_environment_policy.set." + key + "=" + json.dumps(environ[key])
-            for key in self._BUMP_MCP_ENV_KEYS if key in environ
-        )
+        return _spawn_core.codex_shell_overrides(self._BUMP_MCP_ENV_KEYS, environ)
 
     def _process_group_wrapper(self, executable: Path, directory: Path, label: str) -> tuple[Path, Path]:
-        """Wrap a CLI so its entire process tree has an bump-owned process group."""
-        wrapper = directory / f"{label}-group-wrapper"
-        pid_file = directory / f"{label}-group.pid"
-        wrapper.write_text(
-            f"#!{sys.executable}\n"
-            "import os, sys, json, pathlib, subprocess, time, uuid\n"
-            "os.setsid()\n"
-            f"breadcrumb = pathlib.Path({str(pid_file.with_suffix('.receipt'))!r})\n"
-            "breadcrumb.unlink(missing_ok=True)\n"
-            f"pid_path = pathlib.Path({str(pid_file)!r})\n"
-            "pid_pending = pid_path.with_suffix('.pid.tmp')\n"
-            "pid_pending.write_text(str(os.getpid()))\n"
-            "os.replace(pid_pending, pid_path)\n"
-            "receipt_dir = os.environ.get('UNITY_BUMP_PROCESS_RECEIPTS')\n"
-            "if receipt_dir:\n"
-            "    destination = pathlib.Path(receipt_dir)\n"
-            "    if not destination.is_absolute() or destination.resolve() != destination:\n"
-            "        raise RuntimeError('owned process receipts need an exact absolute directory')\n"
-            "    destination.mkdir(parents=True, exist_ok=True)\n"
-            "    pid = os.getpid()\n"
-            "    ticks = None\n"
-            "    if sys.platform.startswith('linux'):\n"
-            "        ticks = int(pathlib.Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])\n"
-            "        birth = None\n"
-            "        pid_namespace = os.stat('/proc/self/ns/pid').st_ino\n"
-            "        boot_id = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()\n"
-            "    else:\n"
-            "        birth = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, check=True).stdout.strip()\n"
-            "        pid_namespace, boot_id = None, None\n"
-            "        if not birth:\n"
-            "            raise RuntimeError('owned process birth observation unavailable')\n"
-            f"    receipt = dict(schema_version=1, pid=pid, pgid=os.getpgrp(), sid=os.getsid(0), start_ticks=ticks, birth=birth, cwd=os.getcwd(), executable={str(executable)!r}, created_at=time.time(), worker_session=os.environ.get('UNITY_BUMP_WORKER_SESSION'), pid_namespace=pid_namespace, boot_id=boot_id)\n"
-            "    receipt_path = destination / (str(pid) + '-' + uuid.uuid4().hex + '.json')\n"
-            "    with os.fdopen(os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as handle:\n"
-            "        json.dump(receipt, handle, sort_keys=True)\n"
-            "        handle.flush()\n"
-            "        os.fsync(handle.fileno())\n"
-            "    pending = breadcrumb.with_suffix('.receipt.tmp')\n"
-            "    pending.write_text(str(receipt_path))\n"
-            "    os.replace(pending, breadcrumb)\n"
-            f"os.execv({str(executable)!r}, [{str(executable)!r}, *sys.argv[1:]])\n"
-        )
-        wrapper.chmod(0o700)
-        return wrapper, pid_file
+        return self._receipt_wrapper(executable, directory, label)
 
-    _PROCESS_GROUP_CLOSE_TIMEOUT = 1.0
-    _PROCESS_GROUP_POLL_SECONDS = 0.01
-
-    async def _terminate_process_group(self, pid_file: Path | None, *, captured_births=None) -> None:
-        try:
-            await self._terminate_process_group_checked(pid_file, captured_births=captured_births)
-        except Exception as exc:
-            raise SpawnCleanupError('owned process group closure could not be verified') from exc
-
-    # ── stream helpers ──────────────────────────────────────────────────────────────
-
-    # Transient API failures are retried; the cap follows the MAX_ATTEMPTS env flag
-    # (blank/unset = retry indefinitely). Rate limits get a short backoff; other
-    # failures (overloads, dead providers) wait longer between attempts.
-
-    # Signatures of permanent failures (dead CLI, bad/exhausted credentials): retrying
-    # these forever just burns wall-clock — give up after two attempts regardless of
-    # the MAX_ATTEMPTS-driven cap for transient errors.
-
-    def _give_up(self, exc, attempt: int) -> bool:
-        return _spawn_core._give_up(self, exc, attempt)
-
-    # Last-run accounting per agent name, harvested by spawn() into .unity/logs/run.jsonl
-    # so benchmark runs can compare cost across rosters.
     _last_run_stats: dict[str, dict] = {}
-
-    # Per-agent buffer assembling streamed token deltas into whole log lines.
     _delta_buf: dict[str, str] = {}
 
-    def _stop_requested(self, cwd) -> bool:
-        """Safe stop: .unity/stop-requested asks agents to end after the current stream item."""
-        from .config import find_unity_dir
-        u = find_unity_dir(self.Path(cwd))
-        return u is not None and (u / "stop-requested").exists()
+    _socket_prefix = "ub-"
 
-    # ── backends ────────────────────────────────────────────────────────────────────
-
-    def _claude_sandbox_tmpdir(self) -> Path:
-        """Keep Claude's HTTP/SOCKS bridge sockets below Unix path limits.
-
-    Worker cache paths can be much longer than sockaddr_un.sun_path. This is
-    private, invocation-local socket scratch, not a replacement for those
-    persistent caches or for the MCP servers' explicitly configured runtime.
-    """
-        import shutil
-
-        scratch = self.Path(tempfile.mkdtemp(prefix="ub-", dir="/tmp"))
-        try:
-            scratch.chmod(0o700)
-            # Claude 2.1.105 appends a 16-hex nonce. Use the smaller macOS bound
-            # (104 bytes, including NUL), which also fits Linux's 108-byte field.
-            for root in (scratch, scratch.resolve()):
-                for bridge in ("http", "socks"):
-                    socket_path = root / f"claude-{bridge}-{'0' * 16}.sock"
-                    if len(os.fsencode(socket_path)) >= 104:
-                        raise ValueError("Claude sandbox socket path exceeds Unix socket limit")
-            return scratch
-        except BaseException:
-            shutil.rmtree(scratch)
-            raise
-
-    async def claude_spawner(self, agent: Agent, system_prompt: str, prompt: str, cwd: Path,
-                             mcp_servers: dict, *, permission: str = "bypassPermissions",
-                             idle_timeout: float = 600.0, subagents=(),
-                             env_overrides: dict[str, str] | None = None,
-                             own_process_group: bool = False,
-                             on_normal_completion: CompletionCallback | None = None) -> str | None:
-        from claude_agent_sdk import query, ClaudeAgentOptions, AgentDefinition
-        import shutil
-
-        scratch = None
-        sdk_closed = True
-        cleanup_failed = False
-        pid_file = None
-
-        def mark_sdk_closed() -> None:
-            nonlocal sdk_closed
-            sdk_closed = True
-
-        async def close_group() -> None:
-            nonlocal cleanup_failed
-            try:
-                await self._terminate_process_group(pid_file)
-            except BaseException:
-                cleanup_failed = True
-                raise
-
-        try:
-            isolation = {}
-            roots = self._worktree_write_roots(cwd)
-            if roots:
-                claude_worktree_options = bump_orchestrator.claude_worktree_options
-                scratch = self._claude_sandbox_tmpdir()
-                isolation = claude_worktree_options(cwd, (*roots, scratch))
-                system_prompt += self._worktree_prompt(cwd)
-                env_overrides = {**(env_overrides or {}),
-                                 **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(scratch))}
-
-            cli_path = None
-            if own_process_group and os.name == "posix":
-                from claude_agent_sdk._internal.transport import subprocess_cli
-                bundled = self.Path(subprocess_cli.__file__).parent.parent.parent / "_bundled" / "claude"
-                real_cli = bundled if bundled.is_file() else self.Path(shutil.which("claude") or "")
-                if real_cli.is_file():
-                    group_dir = self.Path(tempfile.mkdtemp(prefix="unity-claude-group-"))
-                    cli_path, pid_file = self._process_group_wrapper(real_cli, group_dir, "claude")
-
-            agents_def = {
-                s["name"]: AgentDefinition(description=s["description"], prompt=s["prompt"], tools=s["tools"])
-                for s in subagents
-            }
-            options = ClaudeAgentOptions(
-                system_prompt=system_prompt,
-                mcp_servers={name: ({"type": "http", **cfg} if cfg.get("url") else cfg)
-                             for name, cfg in mcp_servers.items()},
-                agents=agents_def,
-                cwd=str(cwd),
-                permission_mode=isolation.pop("permission_mode", permission),
-                model=agent.model,
-                max_budget_usd=agent.budget,
-                env=self._agent_env(agent, env_overrides=env_overrides),
-                cli_path=cli_path,
-                **isolation,
-            )
-            attempt = 0
-            while True:
-                attempt += 1
-                sdk_closed = True
-                try:
-                    if on_normal_completion is not None:
-                        sdk_closed = False
-                        return await self._claude_continuation(
-                            agent, options, prompt, cwd,
-                            on_normal_completion, idle_timeout,
-                            on_sdk_closed=mark_sdk_closed,
-                        )
-                    final = None
-                    stream = query(prompt=prompt, options=options)
-                    sdk_closed = False
-                    try:
-                        async for msg in self._idle_guard(stream, idle_timeout):
-                            self._log(agent.name, msg, cwd)
-                            if type(msg).__name__ == "ResultMessage":
-                                final = getattr(msg, "result", None)
-                                self._last_run_stats[agent.name] = {
-                                    "cost_usd": getattr(msg, "total_cost_usd", None),
-                                    "num_turns": getattr(msg, "num_turns", None),
-                                }
-                            if self._stop_requested(cwd):
-                                # Safe stop: wind down at the next stream item instead of being killed
-                                # mid-write; abandoning the iterator disconnects the SDK client cleanly.
-                                self._console.print(f"[yellow]{self._ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                                return final
-                    finally:
-                        close = getattr(stream, "aclose", None)
-                        if close is not None:
-                            await close()
-                            mark_sdk_closed()
-                    return final
-                except _CompletionCallbackError as exc:
-                    raise exc.error
-                except _UnsuccessfulTurnError:
-                    raise
-                except Exception as e:
-                    if self._give_up(e, attempt):
-                        raise
-                    wait = self._retry_sleep(e)
-                    self._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-                    await close_group()
-                    await asyncio.sleep(wait)
-                finally:
-                    cleanup_failed |= not sdk_closed
-                    await close_group()
-        finally:
-            # Never remove scratch while a failed/interrupted SDK or group cleanup
-            # could still leave an owned process using it. A retry uses the same
-            # private directory; closure failure remains sticky across attempts.
-            if scratch is not None and sdk_closed and not cleanup_failed:
-                shutil.rmtree(scratch)
+    def _claude_worktree_options_import(self):
+        """Load the settings for a Bump worktree."""
+        return bump_orchestrator.claude_worktree_options
 
     async def _claude_continuation(self, agent, options, prompt, cwd,
                                    callback, idle_timeout, *, on_sdk_closed=None):
-        """One connected SDK session; validation corrections are ordinary user turns."""
-        from claude_agent_sdk import ClaudeSDKClient
-
-        client = ClaudeSDKClient(options=options)
-        await client.connect()
-        total_turns = 0
-        response_closed = True
-        try:
-            while not self._stop_requested(cwd):
-                await client.query(prompt)
-                result = None
-                stream = client.receive_response()
-                response_closed = False
-                try:
-                    async for msg in self._idle_guard(stream, idle_timeout):
-                        self._log(agent.name, msg, cwd)
-                        if type(msg).__name__ == "ResultMessage":
-                            result = msg
-                            total_turns += getattr(msg, "num_turns", 0) or 0
-                            # The SDK reports cumulative session cost, not a per-turn delta.
-                            self._last_run_stats[agent.name] = {
-                                "cost_usd": getattr(msg, "total_cost_usd", None),
-                                "num_turns": total_turns,
-                            }
-                        if self._stop_requested(cwd):
-                            return getattr(result, "result", None)
-                finally:
-                    await stream.aclose()
-                    response_closed = True
-                if result is None or getattr(result, "is_error", True):
-                    detail = getattr(result, "subtype", "missing successful result")
-                    raise _UnsuccessfulTurnError(f"Claude turn did not complete successfully: {detail}")
-                final = getattr(result, "result", None)
-                prompt = await self._completion_feedback(callback, final, cwd)
-                if not prompt:
-                    return final
-        finally:
-            await client.disconnect()
-            if response_closed and on_sdk_closed is not None:
-                on_sdk_closed()
+        """Report closure after the last turn in the session."""
+        return await _spawn_core.continue_claude(
+            self, agent, options, prompt, cwd, callback, idle_timeout, on_sdk_closed=on_sdk_closed,
+        )
 
     def _write_codex_config(self, home: Path, agent: Agent, mcp_servers: dict,
                             writable_roots: tuple[Path, ...] = (), *,
@@ -6021,24 +4828,7 @@ class Spawn(_spawn_core.ManagedSpawn):
             self, home, agent, mcp_servers, writable_roots, project=True, policy=policy,
         )
 
-    # Some custom Responses providers do not expose native MCP. The documented
-    # shell bridge remains a transport fallback, not a way around a denied call.
-    _BUMP_CODEX_MCP_NOTE = (
-        "\n\nBUMP MCP TOOLS: Use the native tools when exposed. If this backend does not "
-        "expose native MCP tools (as with some custom providers), use the shell bridge:\n"
-        "    unity mcp <server> <tool> '<json-args>'\n"
-        "Examples:\n"
-        "    unity mcp unity-forum bump_brief '{\"author\": \"<your agent name>\"}'\n"
-        "    unity mcp unity-forum register_strategy '{\"target\": \"formal-task-id\", \"author\": \"<you>\", \"description\": \"...\", \"strategy_family\": \"core_method\"}'\n"
-        "    unity mcp unity-forum claim_strategy '{\"strategy_id\": \"strategy-...\", \"author\": \"<you>\"}'\n"
-        "    unity mcp unity-forum finalize_formalization '{\"strategy_id\": \"strategy-...\", \"task_id\": \"formal-task-id\", \"author\": \"<you>\"}'\n"
-        "    unity mcp lean-lsp lean_goal '{\"file_path\": \"...\", \"line\": 12}'\n"
-        "Servers: unity-forum (bump tools), lean-lsp, axle and aristotle when configured. "
-        "An approval denial is a configuration blocker: report it, do not bypass it with another "
-        "transport. The bump Forum contract "
-        "is not optional on this backend. Use `target`, never prove's `decl` argument, when "
-        "registering an bump strategy. Only call tools exposed for your current phase.\n"
-    )
+    _BUMP_CODEX_MCP_NOTE = _spawn_core.formal_mcp_note("bump", native=True)
 
     def _codex_mcp_note(self, profile: str, phase: str | None = None) -> str:
         if phase in {"preparing", "repairing", "critic", "retrospective"}:
@@ -6049,21 +4839,7 @@ class Spawn(_spawn_core.ManagedSpawn):
                 "Do not import Unity internals or write controller state. A transport denial is a "
                 "configuration blocker, not permission to bypass tool permissions."
             )
-        if phase == "chunking":
-            return (
-                "\n\nCHUNKING MCP TOOLS: Use only the chunking tools described in your role prompt. "
-                "If native MCP tools are unavailable, use the shell bridge:\n"
-                "    unity mcp unity-forum <tool> '<json-args>'\n"
-                "For example: unity mcp unity-forum bump_brief "
-                "'{\"author\": \"<your agent name>\"}'\n"
-                "Do not import internal Unity state helpers or modify controller state. "
-                "Use only your phase's public Forum tools and edit your draft; "
-                "the controller validates and installs it after your turn."
-            )
-        return self._BUMP_CODEX_MCP_NOTE
-
-    _CODEX_CANCELLED_CLOSE_TIMEOUT = 0.25
-    _CODEX_NOTIFICATION_DRAIN_TIMEOUT = 1.0
+        return _spawn_core._codex_mcp_note(self._BUMP_CODEX_MCP_NOTE, "bump", profile, phase)
 
     def _bump_codex_reasoning_effort(self, agent_name: str, value: str | None) -> str | None:
         """Get the Codex reasoning effort for one Bump agent."""
@@ -6094,142 +4870,13 @@ class Spawn(_spawn_core.ManagedSpawn):
                                   own_process_group: bool = False,
                                   mcp_profile: str = "bump",
                                   on_normal_completion: CompletionCallback | None = None) -> str | None:
-        """Google Antigravity backend: drives the user's installed `agy` CLI in print mode
-    (subscription auth; serves both the Gemini pool and the Claude/GPT pool). MCP tools
-    reach the model through the `unity mcp` shell bridge, like codex."""
-        import json as _json
-        import shutil as _sh
-        agy = _sh.which("agy")
-        if agy is None:
-            raise RuntimeError("antigravity backend needs the `agy` CLI installed and logged in "
-                               "(https://antigravity.google)")
-        roots = self._worktree_write_roots(cwd)
-        if roots:
-            system_prompt += self._worktree_prompt(cwd)
-        full = system_prompt + self._codex_mcp_note(
-            mcp_profile, (env_overrides or {}).get("UNITY_BUMP_PROFILE"),
-        ) + "\n\n---\n\nTASK:\n" + prompt
-        cmd = [agy, "--print", full, "--model", agent.model, "--output-format", "stream-json",
-               "--dangerously-skip-permissions", "--print-timeout", "72h"]
-        pid_file = None
-        if own_process_group and os.name == "posix":
-            group_dir = self.Path(tempfile.mkdtemp(prefix="unity-antigravity-group-"))
-            wrapped, pid_file = self._process_group_wrapper(self.Path(agy), group_dir, "antigravity")
-            cmd[0] = str(wrapped)
-        if roots:
-            # AG has no per-session editor/path hook. Its native terminal sandbox is
-            # best effort; keep headless tool approvals so shell-MCP is not soft-denied.
-            cmd += ["--sandbox"]
-            for root in roots:
-                if root == self.Path(cwd).resolve():
-                    continue
-                cmd += ["--add-dir", str(root)]
-            self._console.print(
-                f"[yellow]{agent.name}: Antigravity worktree isolation is best effort; "
-                "terminal sandbox enabled, editor writes rely on the worktree policy.[/yellow]"
-            )
-
-        attempt = 0
-        total_usage = None
-        continuation_warned = False
-        while True:
-            if self._stop_requested(cwd):
-                return None
-            attempt += 1
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL,
-                env=self._agent_env(agent, env_overrides=env_overrides),
-                start_new_session=False)  # The wrapper records birth immediately after setsid.
-
-            async def _lines():
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        return
-                    yield line
-
-            try:
-                final = None
-                usage = None
-                failed = None
-                successful = False
-                async for raw in self._idle_guard(_lines(), idle_timeout):
-                    try:
-                        e = _json.loads(raw)
-                    except _json.JSONDecodeError:
-                        continue
-                    ev = e.get("event")
-                    if ev == "step_update":
-                        su = e.get("step_update", {})
-                        st = su.get("step_type", "")
-                        if st == "agent_response" and su.get("text_delta"):
-                            self._emit_delta(agent.name, su["text_delta"])
-                        elif (su.get("state") == "DONE"
-                              and st not in ("agent_response", "checkpoint", "user_input", "unknown", "")):
-                            self._console.print(f"[dim]{self._ts()} \\[{agent.name}][/dim] [cyan]⚙ {st[:80]}[/cyan]")
-                            self._tool_log(cwd, agent.name, st)
-                    elif ev == "result":
-                        r = e.get("result", {})
-                        successful = r.get("status") == "SUCCESS"
-                        final = r.get("response") or final
-                        usage = r.get("usage")
-                        if r.get("status") not in (None, "SUCCESS"):
-                            failed = r.get("status")
-                            self._console.print(f"[red]{self._ts()} \\[{agent.name}] ✗ agy result: {failed}[/red]")
-                    if self._stop_requested(cwd):
-                        self._console.print(f"[yellow]{self._ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                        if own_process_group and os.name == "posix":
-                            os.killpg(proc.pid, signal.SIGTERM)
-                        else:
-                            proc.terminate()
-                        break
-                rc = await proc.wait()
-                if failed:
-                    failure_type = _UnsuccessfulTurnError if on_normal_completion is not None else RuntimeError
-                    raise failure_type(f"agy turn failed: {failed}")
-                if final is None and rc not in (0, -15):
-                    failure_type = _UnsuccessfulTurnError if on_normal_completion is not None else RuntimeError
-                    raise failure_type(f"agy exited with code {rc} and no response")
-                self._flush_delta(agent.name)
-                self._console.print(f"[green]{self._ts()} \\[{agent.name}] ✓ turn complete[/green]")
-                total_usage = self._sum_usage(total_usage, usage)
-                self._last_run_stats[agent.name] = {"cost_usd": None, "usage": total_usage}
-                if on_normal_completion is not None and not self._stop_requested(cwd):
-                    if not successful or rc != 0:
-                        raise _UnsuccessfulTurnError("Antigravity turn did not complete successfully")
-                    feedback = await self._completion_feedback(on_normal_completion, final, cwd)
-                    if feedback:
-                        if not continuation_warned:
-                            self._log(agent.name, "Antigravity continuation: retaining this logical attempt and draft; "
-                                 "conversation resume is unavailable, so feedback starts a new CLI session.")
-                            continuation_warned = True
-                        cmd[2] = full + "\n\nCONTROLLER VALIDATION FEEDBACK:\n" + feedback
-                        attempt -= 1  # A draft correction is not a backend failure.
-                        continue
-                return final
-            except _CompletionCallbackError as exc:
-                raise exc.error
-            except _UnsuccessfulTurnError:
-                raise
-            except Exception as e:
-                if proc.returncode is None:
-                    proc.kill()
-                if self._give_up(e, attempt):
-                    raise
-                wait = self._retry_sleep(e)
-                self._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-                await asyncio.sleep(wait)
-            finally:
-                try:
-                    if pid_file is not None:
-                        await self._drain_spawn_cleanup(self._terminate_process_group(pid_file))
-                    elif proc.returncode is None:
-                        proc.kill()
-                finally:
-                    await proc.wait()
-
-    # ── dispatch ──────────────────────────────────────────────────────────────────
+        """Run the Antigravity command with the Bump process checks."""
+        return await _spawn_core.antigravity_spawner(
+            self, 'BUMP', agent, system_prompt, prompt, cwd, mcp_servers, permission=permission,
+            idle_timeout=idle_timeout, subagents=subagents, env_overrides=env_overrides,
+            own_process_group=own_process_group, mcp_profile=mcp_profile,
+            on_normal_completion=on_normal_completion,
+        )
 
     def _bump_external_tools_prompt(self, mcp_servers: dict) -> str:
         """Describe configured formalizing tools without exposing credentials."""
@@ -6244,45 +4891,13 @@ class Spawn(_spawn_core.ManagedSpawn):
                     own_process_group: bool = False,
                     mcp_profile: str = "bump",
                     on_normal_completion: CompletionCallback | None = None) -> str | None:
-        backend = {"claude_code": self.claude_spawner, "codex": self.codex_spawner,
-                   "antigravity": self.antigravity_spawner}[agent.backend]
-        import time
-        t0 = time.monotonic()
-        cleanup_failed = False
-        try:
-            if self._stop_requested(cwd):
-                return None
-            phase = (log_context or {}).get("phase")
-            if phase and "UNITY_BUMP_PROFILE" not in (env_overrides or {}):
-                env_overrides = {**(env_overrides or {}), "UNITY_BUMP_PROFILE": phase}
-            # Other bump phases keep their own prompts, without proof-development catalogs.
-            if (mcp_profile == "bump"
-                    and (env_overrides or {}).get("UNITY_BUMP_PROFILE", phase) in {"formalizing", "repairing"}):
-                system_prompt += "\n\n" + self._bump_external_tools_prompt(mcp_servers)
-            if mcp_profile == "bump":
-                worker_env = dict(os.environ)
-                worker_env.update(self._agent_env(agent, env_overrides=env_overrides))
-                mcp_servers = self.bump_mcp_with_runtime_env(mcp_servers, worker_env)
-            kwargs = {
-                "permission": permission,
-                "idle_timeout": idle_timeout,
-                "subagents": subagents,
-                "env_overrides": env_overrides,
-                "own_process_group": own_process_group,
-                "on_normal_completion": on_normal_completion,
-            }
-            if agent.backend == "codex":
-                kwargs["interrupt_event"] = interrupt_event
-                kwargs["mcp_profile"] = mcp_profile
-            elif agent.backend == "antigravity":
-                kwargs["mcp_profile"] = mcp_profile
-            return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
-        except SpawnCleanupError:
-            cleanup_failed = True
-            raise
-        finally:
-            if not cleanup_failed:
-                self._write_run_log(agent, cwd, time.monotonic() - t0, log_context)
+        return await _spawn_core.spawn(
+            self, self._bump_external_tools_prompt, self.bump_mcp_with_runtime_env, 'bump',
+            agent, system_prompt, prompt, cwd, mcp_servers, permission=permission,
+            idle_timeout=idle_timeout, subagents=subagents, interrupt_event=interrupt_event,
+            log_context=log_context, env_overrides=env_overrides, own_process_group=own_process_group,
+            mcp_profile=mcp_profile, on_normal_completion=on_normal_completion,
+        )
 
 
 bump_spawn = Spawn()
@@ -6298,9 +4913,10 @@ class ChunkingWorkspace:
     preserve: 'bool' = False
 
 
-class Orchestrator:
+class Orchestrator(_command_core.ProjectOrchestrator):
     """Prepare worker sessions, access rules and draft plans for Bump."""
 
+    PIPELINE = "bump"
     uuid = uuid
     __file__ = __file__
     library = library
@@ -6308,19 +4924,8 @@ class Orchestrator:
     SpawnCleanupError = bump_spawn.SpawnCleanupError
     bump_mcp_with_runtime_env = bump_spawn.bump_mcp_with_runtime_env
     spawn = bump_spawn.spawn
-    draft = staticmethod(_command_core.draft)
-    load_prompt = staticmethod(_shared_orchestrator.load_prompt)
-    mark_done = staticmethod(_shared_orchestrator.mark_done)
-    mark_phase = staticmethod(_shared_orchestrator.mark_phase)
-    resume_point = staticmethod(_shared_orchestrator.resume_point)
-    stop_requested = staticmethod(_shared_orchestrator.stop_requested)
-    toposort = staticmethod(_shared_orchestrator.toposort)
     ChunkingWorkspace = ChunkingWorkspace
     _console = Console()
-
-    def load_role_prompt(self, name: str) -> str:
-        """Optional work roles are not phase transitions (nor shell-MCP profile changes)."""
-        return _command_core.load_role_prompt(self, 'bump', name)
 
     def build_bump_mcp(self, paths, profile: str) -> dict:
         """MCP servers for one ``unity bump`` phase.
@@ -6330,9 +4935,10 @@ class Orchestrator:
     """
         return _command_core.build_mcp(self.bump_mcp_with_runtime_env, 'bump', paths, profile)
 
-    def _preamble(self, agent, roster, ranking=None, *, icrl_enabled=False) -> str:
-        """Describe the roles of the workers."""
-        return _command_core._preamble(agent, roster, ranking, icrl_enabled=icrl_enabled)
+    @staticmethod
+    def _forum_server():
+        from .forum import bump_server
+        return bump_server
 
     async def dispatch(
         self, agents, roster, base_prompt, task, cwd, mcp, *,
@@ -6340,88 +4946,11 @@ class Orchestrator:
         brief_provider=None, log_context=None, mcp_profile="bump",
         on_normal_completion=None, env_overrides=None,
     ):
-        """Launch bump agents with its own backend and compact Forum state."""
-        def agent_cwd(agent):
-            return cwd[agent.name] if isinstance(cwd, dict) else cwd
-
-        any_cwd = next(iter(cwd.values())) if isinstance(cwd, dict) else cwd
-        if self.stop_requested(any_cwd):
-            self._console.print("[yellow]stop requested — skipping phase[/yellow]")
-            return []
-
-        context = self.library.library_context()
-        full = base_prompt + "\n\n" + self.load_prompt(tools_prompt)
-        if context:
-            full += "\n\n" + context
-        subagents = self.library.library_subagents()
-
-        def brief(agent):
-            if os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off":
-                return ""
-            try:
-                if brief_provider is not None:
-                    text = brief_provider(agent.name)
-                else:
-                    from .config import find_unity_dir
-                    from .forum import bump_server
-                    unity = find_unity_dir(Path(any_cwd))
-                    if unity is None:
-                        return ""
-                    bump_server.configure(
-                        unity.resolve() / "forum" / "bump", unity.resolve().parent,
-                        (log_context or {}).get("phase", "chunking"),
-                    )
-                    text = bump_server.bump_brief(agent.name)
-                return (
-                    f"\nWorkspace brief (live state — refresh anytime with bump_brief):\n{text}\n"
-                    if text else ""
-                )
-            except Exception:
-                return ""
-
-        dispatch_tasks = []
-
-        async def spawn_one(agent):
-            # Chunking/critic/retrospective workers use this dispatcher rather than
-            # the formalizing scheduler. Their uvx children need the same scoped
-            # writable tool environment; never fall back to the global tools install.
-            from .config import Paths, find_unity_dir
-            _agent_runtime_env = bump_runtime._agent_runtime_env
-            unity = find_unity_dir(Path(agent_cwd(agent)))
-            runtime_env = {}
-            if unity is not None:
-                runtime_env = _agent_runtime_env(
-                    Paths.from_unity_dir(unity.resolve()), log_context or {}, agent.name,
-                )
-            runtime_env.update(env_overrides or {})
-            try:
-                return await self.spawn(
-                    agent, self._preamble(agent, roster) + brief(agent) + full, task,
-                    agent_cwd(agent), mcp, subagents=subagents,
-                    log_context=log_context, mcp_profile=mcp_profile,
-                    on_normal_completion=on_normal_completion,
-                    env_overrides=runtime_env,
-                )
-            except SpawnCleanupError:
-                # A retained execution is fatal, not an ordinary model failure.
-                # Cancel only this dispatch's peers; gather below still drains all
-                # their owned cleanup before propagating the original failure.
-                current = asyncio.current_task()
-                for peer in dispatch_tasks:
-                    if peer is not current and not peer.done():
-                        peer.cancel()
-                raise
-
-        # Create all peer references before the first await can expose a failure.
-        dispatch_tasks = [asyncio.create_task(spawn_one(agent)) for agent in agents]
-        results = await asyncio.gather(*dispatch_tasks, return_exceptions=True)
-        for result in results:
-            if isinstance(result, self.SpawnCleanupError):
-                raise result
-        for agent, result in zip(agents, results):
-            if isinstance(result, Exception):
-                self._console.print(f"[red]agent {agent.name} failed: {result!r}[/red]")
-        return results
+        """Start the selected workers with the settings for this pipeline."""
+        return await self._dispatch(
+            agents, roster, base_prompt, task, cwd, mcp, tools_prompt, brief_provider,
+            log_context, mcp_profile, on_normal_completion, env_overrides, SpawnCleanupError,
+        )
 
     def claude_worktree_options(self, cwd: Path, writable_roots: tuple[Path, ...]) -> dict:
         """Return SDK options without changing user settings or launching a model."""
@@ -6433,18 +4962,6 @@ class Orchestrator:
     link_runtime_state = staticmethod(_shared.link_runtime_state)
     symlink_lake_cache = staticmethod(_shared.symlink_lake_cache)
 
-    def _name(self, name: str) -> str:
-        """Give the agent name with the Bump prefix."""
-        return "bump-" + name
-
-    def agent_branch(self, name: str) -> str:
-        """Give the Git branch name for the Bump agent."""
-        return self._shared.agent_branch(self._name(name))
-
-    def agent_worktree(self, project_path: Path, name: str) -> Path:
-        """Give the worktree path for the Bump agent."""
-        return self._shared.agent_worktree(project_path, self._name(name))
-
     def create_worktree(self, name: str, project_path: Path, *, base: str | None = None) -> Path:
         """Make a new private worktree and branch for the Bump agent. Start it at base, if base is given.
 
@@ -6452,29 +4969,6 @@ class Orchestrator:
     """
         return _command_core.create_worktree(self, name, project_path, base=base,
                                      error="existing Bump work must be recovered, not overwritten")
-
-    def verify_candidate_commit(self, project_path, name, commit_sha, *, allow_unchanged=False):
-        """Verify the candidate commit of the Bump agent with the shared Git mechanics."""
-        return self._shared.verify_candidate_commit(
-            project_path, self._name(name), commit_sha, allow_unchanged=allow_unchanged)
-
-    def force_sync_from_main(self, project_path, name):
-        """Force the Bump agent worktree to the main commit. Save the owned tree before you call this."""
-        # Callers must checkpoint the exact owned tree before requesting this.
-        return self._shared.force_sync_from_main(project_path, self._name(name))
-
-    def cleanup_worktree(self, name, worktree_path, project_path):
-        """Keep completed and partial private work available for inspection and continuation."""
-        if Path(worktree_path) != self.agent_worktree(project_path, name):
-            raise ValueError("not a Bump-owned worktree")
-
-    def role_view(self, project_path: Path, role: str) -> Path:
-        """Give a fresh checkout to planning or review. Do not give write access to the source tree of the user.
-
-    The caller gives trusted roles. Native backend restrictions and the final
-    context check are still necessary. A worktree alone is not a security sandbox.
-    """
-        return _command_core.role_view(self, project_path, role, error="unknown Bump view role")
 
     @asynccontextmanager
     async def chunking_workspace(self, paths, author: 'str', attempt: 'dict'):
@@ -6514,163 +5008,23 @@ class Representation(_representation_core.Representation):
 
     @lru_cache(maxsize=1)
     def _policy_hash(self) -> 'str':
-        root = Path(__file__).parent
-        files = (root / "core/representation.py", root / "core/spec.py",
-                 Path(__file__),
-                 root / "prompts/bump/REPRESENTATION_REVIEW.md",
-                 root / "prompts/BUMP_REPRESENTATION_REVIEW_TOOLS.md",
-                 root / "prompts/bump/SOURCE_REPAIR.md")
-        return self._state().digest({path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
+        return self._review_hash(Path(__file__))
 
     def current_representation_review(self, state: 'dict', task_id: 'str') -> 'dict | None':
         return _representation_core.current_representation_review(self, state, task_id)
 
     async def representation_review_turn(self, agent, roster, paths, task_id: 'str',
                                          *, interrupt_event: 'asyncio.Event | None' = None) -> 'dict':
-        """One fresh review context using existing workers, worktrees and telemetry."""
-        from . import artifacts as review_artifacts
-        review_worktree = bump_orchestrator
-        review_preamble = bump_orchestrator._preamble
-        review_build_bump_mcp = bump_orchestrator.build_bump_mcp
-        review_stop_requested = bump_orchestrator.stop_requested
-        _agent_runtime_env = bump_runtime._agent_runtime_env
-        _formal_worktree = bump_runtime._formal_worktree
-        SpawnCleanupError = bump_spawn.SpawnCleanupError
-        review_spawn = bump_spawn.spawn
-
-        if review_stop_requested(paths.project_root):
-            return {"status": "stopped"}
-        claim = self.claim_representation_review(paths.forum, task_id, agent.name)
-        if claim["status"] != "claimed":
-            return claim
-        record = claim["review"]
-        error = ""
-        interrupted = False
-        try:
-            state = self._state().load_state(paths.forum)
-            current = self.representation_review_input(state, task_id)
-            if not current or current["input_sha256"] != record["input_sha256"]:
-                return {"status": "stale"}
-            tree = _formal_worktree(paths.project_root, agent.name)
-            review_worktree.link_runtime_state(tree, paths.project_root)
-            review_worktree.symlink_lake_cache(tree, paths.project_root)
-            contract = state["formalization"]["contract"]
-            material = {"input": record["input"], "main_sha": record["main_sha"],
-                        "declarations": {name: contract["targets"][name] for name in record["input"]["targets"]},
-                        "repairs": {key: state["source_repairs"][key] for key in record["input"]["repairs"]},
-                        "source_diagnosis": record.get("source_diagnosis")}
-            artifact = review_artifacts.store_text(paths.project_root / ".unity" / "artifacts",
-                json.dumps(material, sort_keys=True), kind="bump_representation_review",
-                producer="Unity", source=record["input_sha256"])
-            prompt_dir = Path(__file__).parent / "prompts"
-            system = (review_preamble(agent, roster, icrl_enabled=False)
-                      + "\n" + (prompt_dir / "bump/REPRESENTATION_REVIEW.md").read_text()
-                      + "\n" + (prompt_dir / "BUMP_REPRESENTATION_REVIEW_TOOLS.md").read_text())
-            env = _agent_runtime_env(paths, state, agent.name, task_id=task_id)
-            env["UNITY_BUMP_PROFILE"] = "representation_review"
-            result = await review_spawn(agent, system,
-                f"Review task {task_id}, input {record['input_sha256']}. Exact review artifact: {artifact['artifact_id']}. "
-                "Read it with artifact_read. Your own worktree can contain unrelated private work; preserve it. "
-                "Inspect the bound accepted revision, not your worktree's current files. Submit the structured review.",
-                tree, review_build_bump_mcp(paths, "representation_review"),
-                interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
-                mcp_profile="bump", log_context={"command": "bump", "run_id": state.get("run_id"),
-                    "phase": "formalizing", "role": "representation_review", "task_id": task_id,
-                    "input_sha256": record["input_sha256"]})
-            if isinstance(result, BaseException):
-                error = f"{type(result).__name__}: {result}"
-        except asyncio.CancelledError:
-            error = "representation review interrupted"
-            interrupted = True
-            raise
-        except SpawnCleanupError as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            raise
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        finally:
-            record = self.finish_representation_attempt(paths.forum, record["input_sha256"], agent.name,
-                [row.name for row in roster.agents], error,
-                interrupted=interrupted or bool(interrupt_event and interrupt_event.is_set()))
-        return {"status": "attempted", "review": record, "error": error}
+        """Use the current worker settings for one review."""
+        return await self._review_turn(
+            agent, roster, paths, task_id, interrupt_event,
+            orchestrator=bump_orchestrator, build_mcp=bump_orchestrator.build_bump_mcp,
+            runtime=bump_runtime, workers=bump_spawn, worktree=bump_orchestrator,
+            cleanup_error=bump_spawn.SpawnCleanupError,
+        )
 
     def _project_verification(self, state: 'dict', snapshot: 'dict', *, accepted: 'bool' = False) -> 'dict':
-        """State the frozen boundary without turning byte preservation into proof."""
-        baseline = ((state.get("formalization", {}).get("contract") or {}).get("project_baseline")
-                    or state.get("project_baseline") or {})
-        mode = self.bump_scope.mode(baseline)
-        if baseline.get("policy") == "migration-v1":
-            if accepted:
-                bump_migration.validate_native_snapshot(state, snapshot)
-            return {**bump_migration.coverage(baseline),
-                "current_snapshot_coverage": snapshot.get("project_verification"),
-                "native_review": snapshot.get("migration_review"),
-                "qualification": (
-                    "All selected original declaration occurrences are checked against the immutable original "
-                    "Lean project, with explicit refinement correspondences and per-declaration no-new-trust. "
-                    "Compatible upgraded imports are assumed, not recursively proven equivalent. Excluded "
-                    "original files are byte-preserved, not claimed compiled or migrated. Individual compiler "
-                    "repairs are provisional; final native evidence and independent semantic review are separate."
-                )}
-        if mode == "changes":
-            current = snapshot.get("project_verification")
-            if accepted and (
-                    not isinstance(current, dict) or current.get("mode") != "changes"
-                    or current.get("policy") != "changes-v1"
-                    or current.get("inspection_policy") != 2
-                    or current.get("baseline_sha256") != baseline.get("sha256")
-                    or current.get("normal_default_build") is not True):
-                raise ValueError("accepted change-focused report requires matching current preservation coverage")
-            return {
-                "mode": mode, "policy": "changes-v1", "baseline_sha256": baseline.get("sha256"),
-                "original_files": sorted(baseline.get("files", {})),
-                "current_snapshot_coverage": current,
-                "qualification": (
-                    "Change-focused preservation, not whole-project kernel verification. Original files, "
-                    "configuration and dependencies are frozen; submitted outputs and affected existing "
-                    "modules in the normal build or submitted import closure are inspected in their actual "
-                    "import contexts. Original declaration evidence "
-                    "is captured on demand from the immutable baseline. Untouched unrelated modules are "
-                    "preserved byte-for-byte, not claimed semantically audited. The normal project build "
-                    "and exact merged changes are checked separately from the critic's faithfulness judgment."
-                ),
-            }
-        policy = baseline.get("verification_scope") or {}
-        original = policy.get("original_modules", baseline.get("layout", {}).get("modules", {}))
-        verified = policy.get("verification_modules", original)
-        editable = policy.get("editable_modules", verified)
-        readonly_verified = {path: module for path, module in verified.items() if path not in editable}
-        byte_only = {path: module for path, module in original.items() if path not in verified}
-        byte_only_files = sorted(path for path in baseline.get("files", {})
-                                 if path.endswith(".lean") and path not in verified)
-        current = snapshot.get("project_verification")
-        if accepted and mode == "libraries" and (
-                not isinstance(current, dict) or current.get("mode") != mode
-                or current.get("scope_sha256") != policy.get("sha256")
-                or current.get("selected_libraries") != policy.get("selected_libraries")):
-            raise ValueError("accepted library report requires matching current project verification coverage")
-        return {
-            "mode": mode,
-            "policy_sha256": policy.get("sha256"),
-            "selected_libraries": policy.get("selected_libraries", []),
-            "original_verification_modules": verified,
-            "original_editable_modules": editable,
-            "original_readonly_verified_modules": readonly_verified,
-            "original_byte_only_auxiliary_modules": byte_only,
-            "original_byte_only_auxiliary_files": byte_only_files,
-            "current_snapshot_coverage": current,
-            "qualification": (
-                "Library-scoped verification, not whole-project verification. Machine-check coverage "
-                "is limited to the selected libraries and their recorded project import closure; imported auxiliary "
-                "modules remain read-only. Excluded auxiliary sources are preserved byte-for-byte, "
-                "not claimed compiled or kernel-verified. New modules must remain inside the selected "
-                "libraries; imports cannot expand the frozen original verification boundary. The "
-                "recorded machine review separately states the checked revision and outcome."
-                if mode == "libraries" else
-                "All-project verification scope. Original modules are listed here; the exact current "
-                "revision and verification outcome are recorded separately in machine_review."
-            ),
-        }
+        return self._project_coverage(self.bump_scope, bump_migration, state, snapshot, accepted=accepted)
 
     def completion_report(self, state: 'dict', *, accepted: 'bool' = True) -> 'dict':
         """Describe exact recorded coverage; accepted reports require valid gate evidence."""
@@ -6691,6 +5045,7 @@ class Representation(_representation_core.Representation):
 
 
 bump_representation = Representation()
+State.reviews = Contract.reviews = bump_representation
 
 
 class Bootstrap:
@@ -9711,129 +8066,7 @@ class Runtime(_runtime_core.ProjectRuntime):
     _console = Console()
     PIPELINE = "bump"
 
-    def configure_forum(self, paths, profile: 'str') -> 'None':
-        self.bump_server.configure(paths.forum, paths.project_root, profile)
-
-    def forum_brief(self, paths, profile: 'str', author: 'str', task_id: 'str' = "") -> 'str':
-        if os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off":
-            return ""
-        self.configure_forum(paths, profile)
-        try:
-            return self.bump_server.bump_brief(author, task_id=task_id)
-        except Exception:
-            return ""
-
-    async def _cancel(
-        self, agent,
-        task: 'asyncio.Task',
-        interrupt: 'asyncio.Event',
-        reason: 'str',
-        project_root: 'Path | None' = None,
-    ) -> 'None':
-        return await _runtime_core._cancel(self, self.bump_jobs, agent, task, interrupt, reason, project_root)
-
-    def write_formalization_plan(self, paths, candidate: 'dict') -> 'Path':
-        """Mechanically scaffold the source identities the semantic DAG must cover."""
-        source_refs = candidate["source_refs"]
-        plan = {
-            "solution_candidate": candidate["candidate_id"],
-            "solution_sha256": candidate["sha256"],
-            "source_refs": source_refs,
-        }
-        state = self.bump_state.load_state(paths.forum)
-        baseline = ((state["formalization"].get("contract") or {}).get("project_baseline")
-                    or state.get("project_baseline"))
-        is_migration = bump_migration.is_migration
-
-        if baseline and is_migration(baseline):
-            migration = baseline["migration"]
-            plan["project_baseline"] = {
-                key: deepcopy(baseline[key])
-                for key in (
-                    "sha256", "version", "policy", "project_scope",
-                    "branch", "head", "target_scope", "scope",
-                )
-                if key in baseline
-            }
-            plan["project_baseline"]["migration"] = {
-                **{
-                    key: deepcopy(migration[key])
-                    for key in (
-                        "version", "policy", "run_id",
-                        "source_root", "original_root", "target_root",
-                        "original_commit", "target_version",
-                        "dependency_pins", "scope", "selected_modules",
-                        "excluded_files", "index_ref",
-                    )
-                    if key in migration
-                },
-                "original_index": deepcopy(migration["original_index"]),
-            }
-            plan["project_baseline"]["protected_modules"] = sorted(
-                set(baseline["layout"]["modules"].values())
-            )
-        elif baseline:
-            # Full expression/proof-body evidence remains in controller state. The
-            # chunker needs the target signatures, not every existing proof AST.
-            available = set(baseline["scope"]["existing_targets"])
-            if not baseline["scope"].get("bound"):
-                available = set(baseline["project_axioms"]) | set(baseline["project_sorries"])
-            if "verification_scope" in baseline:
-                editable = set(baseline["verification_scope"]["editable_modules"].values())
-                available = {name for name in available
-                             if baseline["declarations"][name]["module"] in editable}
-            plan["project_baseline"] = {
-                key: deepcopy(baseline[key]) for key in (
-                    "sha256", "version", "policy", "project_scope", "branch", "head",
-                    "target_scope", "scope", "verification_scope") if key in baseline}
-            plan["project_baseline"]["existing_incomplete_declarations"] = {
-                name: {key: deepcopy(baseline["declarations"][name].get(key))
-                       for key in ("module", "target_kind", "type", "level_params")}
-                for name in sorted(available)}
-            plan["project_baseline"]["protected_modules"] = sorted(set(baseline["layout"]["modules"].values()))
-            if baseline.get("policy") == "changes-v1":
-                plan["project_baseline"]["preservation_policy"] = (
-                    "Original files/configuration/dependencies are frozen. No whole-project native inventory "
-                    "was taken: an empty existing_incomplete_declarations map is not evidence of no holes. "
-                    "Read relevant source files, propose exact existing targets and output modules, and let "
-                    "the controller inspect original target contexts on demand. Unrelated old holes and "
-                    "optional sibling libraries are not task obligations. New results must not rely on "
-                    "unproved assumptions. Preserve existing commands outside authorized edits."
-                )
-        replan = state.get("replan") or {}
-        if replan:
-            previous = replan.get("previous_formalization") or {}
-            plan["replan"] = {
-                "request": replan.get("request"), "previous_tasks": replan.get("previous_tasks", {}),
-                "previous_formalization": {"spec": previous.get("spec"),
-                                           "requirements": previous.get("requirements", [])},
-            }
-        plan["source_issues"] = {
-            key: {field: row.get(field) for field in (
-                "issue_id", "anchor_ids", "task_ids", "description", "status", "repair_ids",
-                "source_candidate", "source_sha256", "reason",
-            )}
-            for key, row in state.get("source_issues", {}).items()
-        }
-        plan["source_repairs"] = state.get("source_repairs", {})
-        path = paths.forum / "formalization-plan.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
-        return path
-
-    def validate_formalization_dag(self, paths, expected_solution_sha: 'str') -> 'dict':
-        """Validate the semantic chunker's DAG and its binding to supplied source bytes."""
-        dag_path = paths.forum / "dag.json"
-        try:
-            dag = json.loads(dag_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError("chunking did not produce a readable Bump dag.json") from exc
-        return self.normalize_chunking_dag(dag, plan=self._read_chunking_plan(paths),
-                                      expected_solution_sha=expected_solution_sha)
-
-    MAX_CHUNKING_DRAFT_BYTES = 4 * 1024 * 1024
-    _tracked_tree_matches = _runtime_core._tracked_tree_matches
-    _owned_application = _runtime_core._owned_application
+    migration = bump_migration
 
     def _use_provisional_review(self, contract: 'dict') -> 'bool':
         """Permit a provisional review only for a migration."""
@@ -9857,134 +8090,27 @@ class Runtime(_runtime_core.ProjectRuntime):
         require_task_identities = bump_migration.require_task_identities
         require_task_identities(current)
 
-    def _apply_formal_candidate(self, paths, candidate: 'dict', task: 'dict', *, timings: 'dict | None' = None,
-                                rollback_receipt: 'dict | None' = None) -> 'dict':
-        """Check the candidate and commit only a verified change to the project."""
-        return _runtime_core._apply_candidate(
-            self, self.bump_contract, self.bump_files, self.bump_jobs, self.bump_state,
-            "bump", paths, candidate, task, timings=timings, project=True, rollback_receipt=rollback_receipt,
-            use_provisional_review=self._use_provisional_review,
-        )
-
-    def _integrate_checked(self, paths, candidate: 'dict', task: 'dict') -> 'dict':
-        """Integrate a candidate and record the elapsed time."""
-        return _runtime_core._integrate_candidate(
-            self, self.bump_contract, self.bump_jobs, self.bump_state,
-            "bump", paths, candidate, task, project=True, check_state=self._check_task_identities,
-        )
-
     def _integrate_and_record(self, paths, candidate: 'dict', task: 'dict', cancel_event: 'Event | None' = None) -> 'dict':
-        """Serialize Git integration AND state publication under the same lock."""
-        def record(result: 'dict') -> 'dict':
-            migration_build = result.pop("_migration_build", None)
-            if result.get("cancelled") and self.bump_state.pending_replan(self.bump_state.load_state(paths.forum)):
-                self.bump_state.defer_formal_merge(paths.forum, candidate["candidate_id"], reason=result["error"])
-                return {**result, "deferred": True}
-            self.bump_state.finish_formal_merge(
-                paths.forum, candidate["candidate_id"], success=bool(result.get("ok")),
-                main_sha=result.get("main_sha", ""), error=result.get("error", ""),
-                build=result.get("build"), verification=result.get("verification"),
-                failure_kind=result.get("failure_kind", ""),
-                failure_main_sha=result.get("failure_main_sha", ""),
-                blockers=result.get("blockers"), failure_context=result.get("failure_context"),
-            )
-            if result.get("ok"):
-                is_migration = bump_migration.is_migration
-                current = self.bump_state.load_state(paths.forum)
-                if is_migration(current["formalization"].get("contract") or {}):
-                    refresh = bump_bootstrap.refresh
-                    refresh(paths, build=migration_build)
-            return result
+        """Refresh migration data after a successful merge."""
+        def refresh(build):
+            current = self.bump_state.load_state(paths.forum)
+            if bump_migration.is_migration(current["formalization"].get("contract") or {}):
+                bump_bootstrap.refresh(paths, build=build)
 
-        with self.bump_jobs.cancellation_scope(cancel_event):
-            try:
-                with self._merge_lock(paths.project_root):
-                    try:
-                        result = self._integrate_checked(paths, candidate, task)
-                    except self.bump_jobs.JobCancelled as exc:
-                        result = {"ok": False, "cancelled": True, "error": str(exc)}
-                    return record(result)
-            except self.bump_jobs.JobCancelled as exc:
-                # Cancellation before acquiring the lock made no source mutation.
-                return record({"ok": False, "cancelled": True, "error": str(exc)})
-
-    def _critic_repair_prompt(self, paths, state: 'dict', task_id: 'str', *, feedback: 'dict | None' = None) -> 'str':
-        """Deliver exact historical semantic feedback independently of the bounded brief."""
-        return _runtime_core._critic_repair_prompt(
-            self, self.bump_state, 'bump', paths, state, task_id, feedback=feedback,
-        )
-
-    def _formal_launch_retry_key(self, state: 'dict', author: 'str', task_id: 'str', previous_task: 'str') -> 'str':
-        """Retry preserved work only when its task, assignment, or accepted base changes."""
-        return _runtime_core._formal_launch_retry_key(
-            self.bump_server, self.bump_state, state, author, task_id, previous_task,
+        return _runtime_core._record_merge(
+            self, self.bump_jobs, self.bump_state, paths, candidate, task, cancel_event, migration_update=refresh,
         )
 
     async def run_formalizing_runtime(self, roster, paths, mcp: 'dict', base_prompt: 'str') -> 'dict':
         """Start workers for available tasks. Use Forum events to check their submissions."""
-        if self.stop_requested(paths.project_root):
-            return self.bump_state.load_state(paths.forum)
-        state = self.bump_state.load_state(paths.forum)
-        require_task_identities = bump_migration.require_task_identities
-        require_task_identities(state)
-        self.require_source_matches(paths, state)
-        self.configure_forum(paths, "formalizing")
-        workers = FormalWorkers(
-            self, "bump", self.bump_state, self.bump_server, self.bump_representation,
-            roster, paths, mcp, base_prompt,
-        )
-        tasks = workers.tasks
-
-        def collect_finished() -> 'None':
-            """Check each worker result and report its exit to the controller."""
-            for name, running in list(tasks.items()):
-                if not running.done() or name in workers.stopping:
-                    continue
-                result = None
-                ended_normally = False
-                try:
-                    result = running.result()
-                    ended_normally = True
-                except asyncio.CancelledError:
-                    pass
-                except SpawnCleanupError:
-                    # Unclosed execution is infrastructure failure, not ordinary
-                    # provider exhaustion or a mathematical repair rejection.
-                    raise
-                except Exception as exc:
-                    self._console.print(f"[red]worker {name} failed: {exc!r}[/red]")
-                workers.finish_worker(name, result, ended_normally)
-
-        def retire_siblings(finished: 'dict') -> 'None':
-            """Stop work on other declarations that the same migration repair completed."""
-            current = self.bump_state.load_state(paths.forum)
-            is_migration = bump_migration.is_migration
-            if is_migration(current["formalization"].get("contract") or {}):
-                # A repair can also clear a sibling's diagnostic. Use
-                # the same inherited stop-and-preserve handoff for its
-                # worker; do not let it submit obsolete private work.
-                for task_id, task in current["formal_tasks"].items():
-                    if task_id != finished["task_id"] and task.get("status") == "complete":
-                        workers.retire_completed_task(task_id)
-
-        return await workers.run_round(
-            collect_finished, self.bump_jobs, retire_siblings=retire_siblings, cleanup_error_type=self.SpawnCleanupError,
-        )
-
-    def checkpoint_replan_worktrees(self, paths, assignments: 'dict', affected: 'set[str]') -> 'dict':
-        """Preserve known obsolete work by commit/ref before a controller may refresh it."""
-        return _runtime_core.checkpoint_replan_worktrees(
-            self, self.bump_server, 'bump', paths, assignments, affected,
-        )
-
-    def refresh_replanned_worktrees(self, paths, assignments: 'dict', state: 'dict') -> 'dict':
-        """Refresh only stopped, explicitly known assignments whose task revision changed."""
-        return _runtime_core.refresh_replanned_worktrees(
-            self, self.bump_server, self.bump_state, paths, assignments, state,
+        return await self._run_workers(
+            FormalWorkers, roster, paths, mcp, base_prompt,
+            migration=bump_migration, cleanup_error=SpawnCleanupError,
         )
 
 
 bump_runtime = Runtime()
+Orchestrator.runtime = bump_runtime
 
 
 bump_jobs = bump_workspace
@@ -10017,15 +8143,12 @@ PIPELINE = "bump"
 
 
 def _formal_round_attempted(state: dict, previous_round: str | None) -> bool:
-    """An empty scheduler pass is a blocker, not a spent proof attempt."""
-    return _command_core._formal_round_attempted(
-        'bump',
-        state, previous_round,
-    )
+    """Check if the scheduler completed an attempt."""
+    return _command_core._formal_round_attempted(PIPELINE, state, previous_round)
 
 
 async def _run_retrospective(roster, paths) -> dict:
-    """Run one retrospective and report its outcome independently of proof acceptance."""
+    """Record the result of the retrospective for this run."""
     return await _command_core._run_retrospective(
         _hooks, build_bump_mcp, bump_state, 'bump', roster, paths,
     )
@@ -10035,43 +8158,26 @@ def _brief_provider(paths, profile: str):
     return lambda author: forum_brief(paths, profile, author)
 
 
-def _prepare_bump_environment(
-    root, *, validate_project: bool = True, baseline: dict | None = None,
-) -> None:
-    """Build the existing pinned project; never bootstrap or update its packages."""
-    bump_jobs.terminate(root)
-    if validate_project:
-        click.echo("Validating Lean project...")
-        scope_options = {"baseline": baseline} if baseline is not None else {}
-        result = bump_contract.build_sources(
-            root, full=True, task_id="resume-preflight", **scope_options)
-        if result["returncode"]:
-            raise ValueError("existing project failed validation: " + result["output"][-3000:])
+def _prepare_bump_environment(root, *, validate_project: bool = True, baseline: dict | None = None) -> None:
+    """Check the project with its pinned packages."""
+    _command_core.prepare_project(bump_jobs, bump_contract, root, validate_project, baseline)
 
 
 async def _chunk_source(roster, paths, max_attempts: int | float) -> None:
-    """Rotate failed executions; correct proposals inside their existing session."""
-    from . import artifacts
-    chunking_workspace = bump_orchestrator.chunking_workspace
-    store_bytes = bump_spec.store_bytes
-    read_chunking_draft = bump_runtime.read_chunking_draft
-    prepare_chunking_draft = bump_runtime.prepare_chunking_draft
-    seed_chunking_draft = bump_runtime.seed_chunking_draft
-    chunking_diagnostic = bump_runtime.chunking_diagnostic
-    return await _command_core._chunk_source(
-        _hooks, artifacts, chunking_workspace, store_bytes, read_chunking_draft, prepare_chunking_draft,
-        seed_chunking_draft, chunking_diagnostic, bump_contract, bump_state, 'bump', roster, paths,
-        max_attempts,
+    """Use this pipeline to prepare the formal tasks."""
+    return await _command_core.chunk_sources(
+        _hooks, bump_orchestrator, bump_spec, bump_runtime,
+        bump_contract, bump_state, roster, paths, max_attempts,
     )
 
 
 def _prepare_critic_snapshot(paths) -> bool:
-    """Cache exact mechanical evidence for final or diagnostic critic retries."""
+    """Check the current verification record before the critic starts."""
     return _command_core._prepare_critic_snapshot(_hooks, bump_contract, bump_state, paths)
 
 
 def _accept_current_critic(paths) -> bool:
-    """An LLM verdict is not authority to accept stale or edited sources."""
+    """Check that the approval still applies to the sources."""
     return _command_core._accept_current_critic(_hooks, bump_contract, bump_state, paths)
 
 
@@ -10083,7 +8189,7 @@ async def _run_critic(roster, paths, *, critic, attempt: int = 1) -> None:
 
 
 async def _run_critics(roster, paths, max_attempts: int | float) -> None:
-    """Rotate critics, each with its own attempt budget for the current gate."""
+    """Run the critics in sequence. Keep a separate attempt limit for each critic."""
     return await _command_core._run_critics(_hooks, bump_state, roster, paths, max_attempts)
 
 
@@ -10180,84 +8286,21 @@ async def _run_bump(source_paths, continue_, version=None, dependency_pins=None,
 
 
 async def _run_migration_loop(roster, paths, max_attempts):
-    """Keep the copied Formalize phase/retry loop after compiler task discovery."""
+    """Run the formalization phases after the compiler identifies the tasks."""
     root = paths.project_root
     try:
-        attempts = 0
-        while not stop_requested(root):
-            state = bump_state.load_state(paths.forum)
-            require_source_matches(paths, state)
-            phase = state["phase"]
-            if phase == "complete":
-                break
-            # Critic tools only queue changes. No integration workers remain here,
-            # so the command can safely dispatch repairs or enter replanning.
-            if phase == "critic":
-                if bump_state.ready_source_issues(state):
-                    state = await run_source_repairs(roster, paths, max_attempts)
-                request = bump_state.pending_replan(state)
-                if request:
-                    with _merge_lock(root):
-                        bump_state.begin_replan(paths.forum, request["request_id"])
-                    continue
-                if bump_state.open_source_issues(state):
-                    raise click.ClickException("Source issues remain unresolved after repair attempts; review is incomplete")
-            if phase == "chunking":
-                await _chunk_source(roster, paths, max_attempts)
-            elif phase == "formalizing":
-                if attempts >= max_attempts:
-                    raise click.ClickException(
-                        f"bump exhausted MAX_ATTEMPTS={max_attempts} before formalization acceptance"
-                    )
-                before_round = (state["formalization"].get("last_round") or {}).get("round_id")
-                state = await run_formalizing_runtime(
-                    roster, paths, build_bump_mcp(paths, "formalizing"),
-                    load_prompt("bump/FORMALIZING"),
-                )
-                # Replans/cancellation interrupt a round; they do not complete
-                # one. The drained runtime is the authority on round endings.
-                if (not stop_requested(root) and state.get("phase") == "formalizing"
-                        and _formal_round_attempted(state, before_round)):
-                    attempts += 1
-                if (not stop_requested(root) and state.get("phase") == "formalizing"
-                        and not bump_state.pending_replan(state)
-                        and not bump_state.open_source_issues(state)):
-                    _prepare_critic_snapshot(paths)
-            elif phase == "critic":
-                await _run_critics(roster, paths, max_attempts)
-            else:
-                raise click.ClickException(f"unknown bump phase '{phase}'")
+        await _command_core.run_source_phases(
+            _hooks, bump_state, build_bump_mcp, roster, paths, root, max_attempts,
+        )
     except (OSError, ValueError, click.ClickException) as exc:
         _save_incomplete_report(paths)
         if isinstance(exc, click.ClickException):
             raise
         raise click.ClickException(str(exc)) from exc
 
-    if stop_requested(root):
-        _save_incomplete_report(paths)
-        click.echo("bump stopped safely; rerun with --continue to resume")
-        return
-    try:
-        persist_report(paths, accepted=True)
-    except (OSError, ValueError) as exc:
-        _save_incomplete_report(paths)
-        raise click.ClickException(f"Could not publish the accepted snapshot report: {exc}") from exc
-    if _retrospective_enabled():
-        await _run_retrospective(roster, paths)
-        # A retrospective is not permission to change the verified project.
-        # Rebind the final handoff after that optional worker has finished.
-        try:
-            persist_report(paths, accepted=True)
-        except (OSError, ValueError) as exc:
-            _save_incomplete_report(paths)
-            raise click.ClickException(f"Project changed after acceptance; evidence preserved: {exc}") from exc
-    mark_done(paths, "bump")
-    click.echo("bump complete: selected original Lean declarations preserved and migration accepted")
+    await _command_core.finish_source_run(_hooks, roster, paths, root)
 command = bump
 
 
 def _save_incomplete_report(paths) -> None:
-    try:
-        persist_report(paths, accepted=False)
-    except (OSError, ValueError) as exc:
-        click.echo(f"Warning: could not persist incomplete formalization report: {exc}")
+    _command_core.save_incomplete_report(_hooks, paths, "formalization")

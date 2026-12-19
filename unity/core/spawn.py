@@ -306,125 +306,209 @@ async def claude_spawner(hooks, agent: Agent, system_prompt: str, prompt: str, c
                          own_process_group: bool = False,
                          on_normal_completion: CompletionCallback | None = None) -> str | None:
     """Run a Claude Code agent with the given prompt and options."""
+    return await run_claude(
+        hooks, agent, system_prompt, prompt, cwd, mcp_servers,
+        permission=permission, idle_timeout=idle_timeout, subagents=subagents,
+        env_overrides=env_overrides, own_process_group=own_process_group,
+        on_normal_completion=on_normal_completion, callback_error=hooks._CompletionCallbackError,
+        unsuccessful_error=hooks._UnsuccessfulTurnError, formal=True,
+    )
+
+
+async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *, permission,
+                     idle_timeout, subagents, env_overrides, own_process_group, on_normal_completion,
+                     callback_error, unsuccessful_error, formal=False, execution_policy=None, display=None):
+    """Start the SDK. Close each stream and process group before removal of its files."""
     from claude_agent_sdk import query, ClaudeAgentOptions, AgentDefinition
     import shutil
 
-    isolation = {}
-    roots = hooks._worktree_write_roots(cwd)
-    if roots:
-        claude_worktree_options = hooks._claude_worktree_options_import()
-        isolation = claude_worktree_options(cwd, roots)
-        system_prompt += _worktree_prompt(cwd)
-
-    cli_path = None
+    bump = formal and runtime.PIPELINE == "bump"
+    if display is None:
+        display = runtime
+    clock = _ts if formal and not bump else display._ts
+    scratch = None
+    sdk_closed = True
+    cleanup_failed = False
     pid_file = None
-    if own_process_group and os.name == "posix":
-        from claude_agent_sdk._internal.transport import subprocess_cli
-        bundled = Path(subprocess_cli.__file__).parent.parent.parent / "_bundled" / "claude"
-        real_cli = bundled if bundled.is_file() else Path(shutil.which("claude") or "")
-        if real_cli.is_file():
-            group_dir = Path(tempfile.mkdtemp(prefix="unity-claude-group-"))
-            cli_path, pid_file = hooks._process_group_wrapper(real_cli, group_dir, "claude")
 
-    agents_def = {
-        s["name"]: AgentDefinition(description=s["description"], prompt=s["prompt"], tools=s["tools"])
-        for s in subagents
-    }
-    options = ClaudeAgentOptions(
-        system_prompt=system_prompt,
-        mcp_servers={name: ({"type": "http", **cfg} if cfg.get("url") else cfg)
-                     for name, cfg in mcp_servers.items()},
-        agents=agents_def,
-        cwd=str(cwd),
-        permission_mode=isolation.pop("permission_mode", permission),
-        model=agent.model,
-        max_budget_usd=agent.budget,
-        env=hooks._agent_env(agent, env_overrides=env_overrides),
-        cli_path=cli_path,
-        **isolation,
-    )
-    attempt = 0
-    while True:
-        attempt += 1
+    def mark_sdk_closed() -> None:
+        nonlocal sdk_closed
+        sdk_closed = True
+
+    async def close_group() -> None:
+        nonlocal cleanup_failed
         try:
-            if on_normal_completion is not None:
-                return await hooks._claude_continuation(
-                    agent, options, prompt, cwd,
-                    on_normal_completion, idle_timeout,
-                )
-            final = None
-            stream = query(prompt=prompt, options=options)
-            try:
-                async for msg in hooks._idle_guard(stream, idle_timeout):
-                    hooks._log(agent.name, msg, cwd)
-                    if type(msg).__name__ == "ResultMessage":
-                        final = getattr(msg, "result", None)
-                        hooks._last_run_stats[agent.name] = {
-                            "cost_usd": getattr(msg, "total_cost_usd", None),
-                            "num_turns": getattr(msg, "num_turns", None),
-                        }
-                    if hooks._stop_requested(cwd):
-                        # Safe stop: wind down at the next stream item instead of being killed
-                        # mid-write; abandoning the iterator disconnects the SDK client cleanly.
-                        hooks._console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                        return final
-            finally:
-                close = getattr(stream, "aclose", None)
-                if close is not None:
-                    await close()
-            return final
-        except hooks._CompletionCallbackError as exc:
-            raise exc.error
-        except hooks._UnsuccessfulTurnError:
+            await runtime._terminate_process_group(pid_file)
+        except BaseException:
+            cleanup_failed = True
             raise
-        except Exception as e:
-            if hooks._give_up(e, attempt):
+
+    try:
+        isolation = {}
+        sdk_cwd = cwd
+        if execution_policy is not None:
+            prepared = execution_policy.claude_options(cwd, system_prompt, mcp_servers, permission, env_overrides)
+            system_prompt = prepared["system_prompt"]
+            mcp_servers = prepared["mcp_servers"]
+            env_overrides = prepared["env_overrides"]
+            isolation = prepared["options"]
+            scratch = prepared["scratch"]
+            # Only the SDK process changes directory. Lifecycle hooks, source
+            # bindings and completion callbacks continue to use the caller cwd.
+            sdk_cwd = prepared.get("sdk_cwd", cwd)
+
+        elif formal:
+            roots = runtime._worktree_write_roots(cwd)
+            if roots:
+                worktree_options = runtime._claude_worktree_options_import()
+                if bump:
+                    scratch = runtime._claude_sandbox_tmpdir()
+                    isolation = worktree_options(cwd, (*roots, scratch))
+                    system_prompt += runtime._worktree_prompt(cwd)
+                    env_overrides = {**(env_overrides or {}),
+                                     **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(scratch))}
+                else:
+                    isolation = worktree_options(cwd, roots)
+                    system_prompt += _worktree_prompt(cwd)
+
+        cli_path = None
+        if own_process_group and os.name == "posix":
+            from claude_agent_sdk._internal.transport import subprocess_cli
+            path = runtime.Path if bump else display.Path if not formal else Path
+            bundled = path(subprocess_cli.__file__).parent.parent.parent / "_bundled" / "claude"
+            real_cli = bundled if bundled.is_file() else path(shutil.which("claude") or "")
+            if real_cli.is_file():
+                group_dir = path(tempfile.mkdtemp(prefix="unity-claude-group-"))
+                cli_path, pid_file = runtime._process_group_wrapper(real_cli, group_dir, "claude")
+
+        agents_def = {
+            s["name"]: AgentDefinition(description=s["description"], prompt=s["prompt"], tools=s["tools"])
+            for s in subagents
+        }
+        options = ClaudeAgentOptions(
+            system_prompt=system_prompt,
+            mcp_servers=({name: ({"type": "http", **cfg} if cfg.get("url") else cfg)
+                          for name, cfg in mcp_servers.items()} if formal else mcp_servers),
+            agents=agents_def,
+            cwd=str(sdk_cwd),
+            permission_mode=isolation.pop("permission_mode", permission),
+            model=agent.model,
+            max_budget_usd=agent.budget,
+            env=runtime._agent_env(agent, env_overrides=env_overrides),
+            cli_path=cli_path,
+            **isolation,
+        )
+        attempt = 0
+        while True:
+            attempt += 1
+            sdk_closed = True
+            try:
+                if on_normal_completion is not None:
+                    sdk_closed = False
+                    options_for_close = {}
+                    if bump or execution_policy is not None:
+                        options_for_close["on_sdk_closed"] = mark_sdk_closed
+                    if execution_policy is not None:
+                        options_for_close["execution_policy"] = execution_policy
+                    return await display._claude_continuation(
+                        agent, options, prompt, cwd, on_normal_completion, idle_timeout, **options_for_close,
+                    )
+                final = None
+                stream = query(prompt=prompt, options=options)
+                sdk_closed = False
+                try:
+                    async for msg in runtime._idle_guard(stream, idle_timeout):
+                        runtime._log(agent.name, msg, cwd)
+                        if type(msg).__name__ == "ResultMessage":
+                            final = getattr(msg, "result", None)
+                            runtime._last_run_stats[agent.name] = {
+                                "cost_usd": getattr(msg, "total_cost_usd", None),
+                                "num_turns": getattr(msg, "num_turns", None),
+                            }
+                        if runtime._stop_requested(cwd):
+                            # Safe stop: wind down at the next stream item instead of being killed
+                            # mid-write; abandoning the iterator disconnects the SDK client cleanly.
+                            display._console.print(f"[yellow]{clock()} \\[{agent.name}] safe stop — ending turn[/yellow]")
+                            return final
+                finally:
+                    close = getattr(stream, "aclose", None)
+                    if close is not None:
+                        await close()
+                        mark_sdk_closed()
+                return final
+            except callback_error as exc:
+                raise exc.error
+            except unsuccessful_error:
                 raise
-            wait = hooks._retry_sleep(e)
-            hooks._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-            await hooks._terminate_process_group(pid_file)
-            await asyncio.sleep(wait)
-        finally:
-            await hooks._terminate_process_group(pid_file)
+            except Exception as e:
+                if runtime._give_up(e, attempt):
+                    raise
+                wait = runtime._retry_sleep(e)
+                runtime._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
+                await close_group()
+                await asyncio.sleep(wait)
+            finally:
+                cleanup_failed |= not sdk_closed
+                await close_group()
+    finally:
+        # Never remove scratch while a failed/interrupted SDK or group cleanup
+        # could still leave an owned process using it. A retry uses the same
+        # private directory; closure failure remains sticky across attempts.
+        if execution_policy is not None:
+            execution_policy.finish_claude(scratch, sdk_closed, cleanup_failed)
+        elif scratch is not None and sdk_closed and not cleanup_failed:
+            shutil.rmtree(scratch)
 
 
 async def _claude_continuation(hooks, agent, options, prompt, cwd,
                                callback, idle_timeout):
-    """Run turns in one connected Claude session."""
+    """Run the next turn in the same session."""
+    return await continue_claude(hooks, agent, options, prompt, cwd, callback, idle_timeout)
+
+
+async def continue_claude(runtime, agent, options, prompt, cwd, callback, idle_timeout,
+                          *, on_sdk_closed=None, policy=None):
+    """Read each correction in the same session. Confirm closure only after disconnection."""
     from claude_agent_sdk import ClaudeSDKClient
 
     client = ClaudeSDKClient(options=options)
     await client.connect()
     total_turns = 0
+    response_closed = True
     try:
-        while not hooks._stop_requested(cwd):
+        while not runtime._stop_requested(cwd):
             await client.query(prompt)
             result = None
             stream = client.receive_response()
+            response_closed = False
             try:
-                async for msg in hooks._idle_guard(stream, idle_timeout):
-                    hooks._log(agent.name, msg, cwd)
+                async for msg in runtime._idle_guard(stream, idle_timeout):
+                    runtime._log(agent.name, msg, cwd)
                     if type(msg).__name__ == "ResultMessage":
                         result = msg
                         total_turns += getattr(msg, "num_turns", 0) or 0
                         # The SDK reports cumulative session cost, not a per-turn delta.
-                        hooks._last_run_stats[agent.name] = {
+                        runtime._last_run_stats[agent.name] = {
                             "cost_usd": getattr(msg, "total_cost_usd", None),
                             "num_turns": total_turns,
                         }
-                    if hooks._stop_requested(cwd):
+                    if runtime._stop_requested(cwd):
                         return getattr(result, "result", None)
             finally:
                 await stream.aclose()
+                response_closed = True
             if result is None or getattr(result, "is_error", True):
                 detail = getattr(result, "subtype", "missing successful result")
-                raise hooks._UnsuccessfulTurnError(f"Claude turn did not complete successfully: {detail}")
+                error = policy.unsuccessful_error if policy is not None else runtime._UnsuccessfulTurnError
+                raise error(f"Claude turn did not complete successfully: {detail}")
             final = getattr(result, "result", None)
-            prompt = await hooks._completion_feedback(callback, final, cwd)
+            prompt = await runtime._completion_feedback(callback, final, cwd)
             if not prompt:
                 return final
     finally:
         await client.disconnect()
+        if response_closed and on_sdk_closed is not None:
+            on_sdk_closed()
 
 
 def _source_write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
@@ -436,7 +520,12 @@ def _source_write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
 
 
 def _write_codex_config(runtime, home, agent, mcp_servers, writable_roots, *, project, policy):
-    """Write the sandbox, provider, server and tool settings in the agent directory."""
+    """Write the settings for a worker with one or more permitted roots."""
+    return write_codex_config(runtime, home, agent, mcp_servers, writable_roots, project=project, policy=policy)
+
+
+def write_codex_config(runtime, home, agent, mcp_servers, writable_roots, *, project=False, policy=None, single=False):
+    """Write the provider, workspace and MCP settings for the selected command."""
     home.mkdir(parents=True, exist_ok=True)
     # Without an API key, copy the login file to the agent directory.
     if not agent.api_key:
@@ -447,7 +536,10 @@ def _write_codex_config(runtime, home, agent, mcp_servers, writable_roots, *, pr
     lines: list[str] = []
     # Keep network access for tools, without granting the main source checkout.
     lines += ["[sandbox_workspace_write]", "network_access = true"]
-    if writable_roots:
+    if single:
+        if writable_roots is not None:
+            lines.append(f'writable_roots = ["{writable_roots}"]')
+    elif writable_roots:
         lines.append("writable_roots = " + runtime.json.dumps([str(path) for path in writable_roots]))
         lines += ["exclude_slash_tmp = true", "exclude_tmpdir_env_var = true"]
     lines.append("")
@@ -476,6 +568,8 @@ def _write_codex_config(runtime, home, agent, mcp_servers, writable_roots, *, pr
                 if cfg.get("args"):
                     args = ", ".join(f'"{a}"' for a in cfg["args"])
                     lines.append(f"args = [{args}]")
+        elif single and cfg.get("url"):
+            lines.append(f'url = "{cfg["url"]}"')
         elif cfg.get("url"):
             lines.append("url = " + runtime.json.dumps(cfg["url"]))
             headers = cfg.get("http_headers") or cfg.get("headers")
@@ -514,6 +608,41 @@ def _write_codex_agents(home: Path, subagents) -> None:
             f'developer_instructions = """\n{body}\n"""\n'
         )
         (adir / f'{s["name"]}.toml').write_text(toml)
+
+
+def formal_mcp_note(pipeline, *, native, phased=True):
+    """Give the worker the instructions for the available MCP transport."""
+    if native:
+        intro = (
+            f"\n\n{pipeline.upper()} MCP TOOLS: Use the native tools when exposed. If this backend does not "
+            "expose native MCP tools (as with some custom providers), use the shell bridge:\n"
+        )
+        instruction = (
+            "An approval denial is a configuration blocker: report it, do not bypass it with another "
+            "transport. "
+        )
+    else:
+        intro = (
+            f"\n\nIMPORTANT — {pipeline} MCP tools on this backend: your model does NOT receive MCP tools "
+            f"natively. Every {pipeline} Forum, Lean, Axle, and Aristotle tool in this prompt is called "
+            "through the shell:\n"
+        )
+        instruction = "Read every tool instruction in this prompt as 'run it via unity mcp'. "
+    strategy = ("an " if phased else "a ") + pipeline
+    limit = " Only call tools exposed for your current phase." if phased else ""
+    return (
+        intro + "    unity mcp <server> <tool> '<json-args>'\n"
+        "Examples:\n"
+        f"    unity mcp unity-forum {pipeline}_brief '{{\"author\": \"<your agent name>\"}}'\n"
+        "    unity mcp unity-forum register_strategy '{\"target\": \"formal-task-id\", \"author\": \"<you>\", \"description\": \"...\", \"strategy_family\": \"core_method\"}'\n"
+        "    unity mcp unity-forum claim_strategy '{\"strategy_id\": \"strategy-...\", \"author\": \"<you>\"}'\n"
+        "    unity mcp unity-forum finalize_formalization '{\"strategy_id\": \"strategy-...\", \"task_id\": \"formal-task-id\", \"author\": \"<you>\"}'\n"
+        "    unity mcp lean-lsp lean_goal '{\"file_path\": \"...\", \"line\": 12}'\n"
+        f"Servers: unity-forum ({pipeline} tools), lean-lsp, axle and aristotle when configured. "
+        f"{instruction}The {pipeline} Forum contract "
+        "is not optional on this backend. Use `target`, never prove's `decl` argument, when "
+        f"registering {strategy} strategy.{limit}\n"
+    )
 
 
 def _codex_mcp_note(_PIPELINE_CODEX_MCP_NOTE, pipeline, profile: str, phase: str | None = None) -> str:
@@ -653,6 +782,26 @@ async def codex_spawner(hooks, pipeline, agent: Agent, system_prompt: str, promp
     )
 
 
+def codex_command(hooks, runtime, home, own_process_group):
+    """Select the Codex command. Start a separate process group when requested."""
+    # Prefer the user's installed codex CLI (kept current by its own updater) over the
+    # SDK's pinned bundled binary — newest models often require a newer runtime.
+    import shutil as _sh
+    codex_bin = _sh.which("codex")
+    pid_file = None
+    if own_process_group and runtime.os.name == "posix":
+        if codex_bin is None:
+            try:
+                from codex_cli_bin import bundled_codex_path
+                codex_bin = str(bundled_codex_path())
+            except ImportError:
+                pass
+        if codex_bin:
+            wrapped, pid_file = hooks._process_group_wrapper(runtime.Path(codex_bin), home, "codex")
+            codex_bin = str(wrapped)
+    return codex_bin, pid_file
+
+
 async def _run_codex(
     hooks, runtime, pipeline, agent: Agent, system_prompt: str, prompt: str, cwd: Path, mcp_servers: dict,
     *, project: bool, permission: str, idle_timeout: float, subagents, interrupt_event: asyncio.Event | None,
@@ -707,21 +856,7 @@ async def _run_codex(
     sandbox = (Sandbox.workspace_write if roots or permission != "bypassPermissions"
                else Sandbox.full_access)
 
-    # Prefer the user's installed codex CLI (kept current by its own updater) over the
-    # SDK's pinned bundled binary — newest models often require a newer runtime.
-    import shutil as _sh
-    codex_bin = _sh.which("codex")
-    pid_file = None
-    if own_process_group and runtime.os.name == "posix":
-        if codex_bin is None:
-            try:
-                from codex_cli_bin import bundled_codex_path
-                codex_bin = str(bundled_codex_path())
-            except ImportError:
-                pass
-        if codex_bin:
-            wrapped, pid_file = hooks._process_group_wrapper(runtime.Path(codex_bin), home, "codex")
-            codex_bin = str(wrapped)
+    codex_bin, pid_file = codex_command(hooks, runtime, home, own_process_group)
     attempt = 0
     while True:
         attempt += 1
@@ -938,26 +1073,31 @@ async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt
                               mcp_profile: str = "autoformalize",
                               on_normal_completion: CompletionCallback | None = None) -> str | None:
     """Run the agy CLI in print mode with the full prompt."""
-    import json as _json
     import shutil as _sh
     agy = _sh.which("agy")
     if agy is None:
         raise RuntimeError("antigravity backend needs the `agy` CLI installed and logged in "
                            "(https://antigravity.google)")
+    bump = pipeline_upper == "BUMP"
     roots = hooks._worktree_write_roots(cwd)
     if roots:
-        system_prompt += _worktree_prompt(cwd)
+        system_prompt += hooks._worktree_prompt(cwd) if bump else _worktree_prompt(cwd)
     full = system_prompt + hooks._codex_mcp_note(
         mcp_profile, (env_overrides or {}).get(f'UNITY_{pipeline_upper}_PROFILE'),
     ) + "\n\n---\n\nTASK:\n" + prompt
     cmd = [agy, "--print", full, "--model", agent.model, "--output-format", "stream-json",
            "--dangerously-skip-permissions", "--print-timeout", "72h"]
+    pid_file = None
+    if bump and own_process_group and os.name == "posix":
+        group_dir = hooks.Path(tempfile.mkdtemp(prefix="unity-antigravity-group-"))
+        wrapped, pid_file = hooks._process_group_wrapper(hooks.Path(agy), group_dir, "antigravity")
+        cmd[0] = str(wrapped)
     if roots:
         # AG has no per-session editor/path hook. Its native terminal sandbox is
         # best effort; keep headless tool approvals so shell-MCP is not soft-denied.
         cmd += ["--sandbox"]
         for root in roots:
-            if root == Path(cwd).resolve():
+            if root == (hooks.Path if bump else Path)(cwd).resolve():
                 continue
             cmd += ["--add-dir", str(root)]
         hooks._console.print(
@@ -965,18 +1105,32 @@ async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt
             "terminal sandbox enabled, editor writes rely on the worktree policy.[/yellow]"
         )
 
+    return await run_antigravity(
+        hooks, agent, cwd, cmd, full, pid_file, env_overrides=env_overrides,
+        idle_timeout=idle_timeout, own_process_group=own_process_group,
+        on_normal_completion=on_normal_completion, callback_error=hooks._CompletionCallbackError,
+        unsuccessful_error=hooks._UnsuccessfulTurnError, display=hooks, clock=hooks._ts if bump else _ts,
+        managed=bump, tracked=True,
+    )
+
+
+async def run_antigravity(hooks, agent, cwd, cmd, full, pid_file, *, env_overrides,
+                          idle_timeout, own_process_group, on_normal_completion,
+                          callback_error, unsuccessful_error, display, clock, managed, tracked, policy=None):
+    """Read worker events. Use the process and accounting rules of the calling pipeline."""
+
     attempt = 0
     total_usage = None
     continuation_warned = False
     while True:
-        if hooks._stop_requested(cwd):
+        if tracked and hooks._stop_requested(cwd):
             return None
         attempt += 1
         proc = await asyncio.create_subprocess_exec(
             *cmd, cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL,
             env=hooks._agent_env(agent, env_overrides=env_overrides),
-            start_new_session=own_process_group and os.name == "posix")
+            start_new_session=not managed and own_process_group and os.name == "posix")
 
         async def _lines():
             while True:
@@ -992,8 +1146,8 @@ async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt
             successful = False
             async for raw in hooks._idle_guard(_lines(), idle_timeout):
                 try:
-                    e = _json.loads(raw)
-                except _json.JSONDecodeError:
+                    e = json.loads(raw)
+                except json.JSONDecodeError:
                     continue
                 ev = e.get("event")
                 if ev == "step_update":
@@ -1003,7 +1157,7 @@ async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt
                         hooks._emit_delta(agent.name, su["text_delta"])
                     elif (su.get("state") == "DONE"
                           and st not in ("agent_response", "checkpoint", "user_input", "unknown", "")):
-                        hooks._console.print(f"[dim]{_ts()} \\[{agent.name}][/dim] [cyan]⚙ {st[:80]}[/cyan]")
+                        display._console.print(f"[dim]{clock()} \\[{agent.name}][/dim] [cyan]⚙ {st[:80]}[/cyan]")
                         hooks._tool_log(cwd, agent.name, st)
                 elif ev == "result":
                     r = e.get("result", {})
@@ -1012,28 +1166,30 @@ async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt
                     usage = r.get("usage")
                     if r.get("status") not in (None, "SUCCESS"):
                         failed = r.get("status")
-                        hooks._console.print(f"[red]{_ts()} \\[{agent.name}] ✗ agy result: {failed}[/red]")
+                        display._console.print(f"[red]{clock()} \\[{agent.name}] ✗ agy result: {failed}[/red]")
                 if hooks._stop_requested(cwd):
-                    hooks._console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                    if own_process_group and os.name == "posix":
+                    display._console.print(f"[yellow]{clock()} \\[{agent.name}] safe stop — ending turn[/yellow]")
+                    if policy is not None and pid_file is not None:
+                        await hooks._drain_spawn_cleanup(hooks._terminate_process_group(pid_file))
+                    elif own_process_group and os.name == "posix":
                         os.killpg(proc.pid, signal.SIGTERM)
                     else:
                         proc.terminate()
                     break
             rc = await proc.wait()
             if failed:
-                failure_type = hooks._UnsuccessfulTurnError if on_normal_completion is not None else RuntimeError
+                failure_type = unsuccessful_error if on_normal_completion is not None else RuntimeError
                 raise failure_type(f"agy turn failed: {failed}")
             if final is None and rc not in (0, -15):
-                failure_type = hooks._UnsuccessfulTurnError if on_normal_completion is not None else RuntimeError
+                failure_type = unsuccessful_error if on_normal_completion is not None else RuntimeError
                 raise failure_type(f"agy exited with code {rc} and no response")
             hooks._flush_delta(agent.name)
-            hooks._console.print(f"[green]{_ts()} \\[{agent.name}] ✓ turn complete[/green]")
-            total_usage = hooks._sum_usage(total_usage, usage)
+            display._console.print(f"[green]{clock()} \\[{agent.name}] ✓ turn complete[/green]")
+            total_usage = hooks._sum_usage(total_usage, usage) if tracked else usage
             hooks._last_run_stats[agent.name] = {"cost_usd": None, "usage": total_usage}
             if on_normal_completion is not None and not hooks._stop_requested(cwd):
                 if not successful or rc != 0:
-                    raise hooks._UnsuccessfulTurnError("Antigravity turn did not complete successfully")
+                    raise unsuccessful_error("Antigravity turn did not complete successfully")
                 feedback = await hooks._completion_feedback(on_normal_completion, final, cwd)
                 if feedback:
                     if not continuation_warned:
@@ -1044,9 +1200,9 @@ async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt
                     attempt -= 1  # A draft correction is not a backend failure.
                     continue
             return final
-        except hooks._CompletionCallbackError as exc:
+        except callback_error as exc:
             raise exc.error
-        except hooks._UnsuccessfulTurnError:
+        except unsuccessful_error:
             raise
         except Exception as e:
             if proc.returncode is None:
@@ -1057,7 +1213,15 @@ async def antigravity_spawner(hooks, pipeline_upper, agent: Agent, system_prompt
             hooks._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
             await asyncio.sleep(wait)
         finally:
-            if proc.returncode is None:
+            if managed:
+                try:
+                    if pid_file is not None:
+                        await hooks._drain_spawn_cleanup(hooks._terminate_process_group(pid_file))
+                    elif proc.returncode is None:
+                        proc.kill()
+                finally:
+                    await proc.wait()
+            elif proc.returncode is None:
                 if own_process_group and os.name == "posix":
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
@@ -1147,17 +1311,19 @@ async def spawn(hooks, _pipeline_external_tools_prompt, bind_runtime_env, pipeli
                "antigravity": hooks.antigravity_spawner}[agent.backend]
     import time
     t0 = time.monotonic()
+    bump = pipeline == "bump"
+    cleanup_failed = False
     try:
         if hooks._stop_requested(cwd):
             return None
         phase = (log_context or {}).get("phase")
         if phase and f'UNITY_{pipeline.upper()}_PROFILE' not in (env_overrides or {}):
             env_overrides = {**(env_overrides or {}), f'UNITY_{pipeline.upper()}_PROFILE': phase}
-        # Other autoformalize phases keep their own prompts, without proof-development catalogs.
-        if (mcp_profile == pipeline
-                and (env_overrides or {}).get(f'UNITY_{pipeline.upper()}_PROFILE', phase) == "formalizing"):
-            system_prompt += "\n\n" + _pipeline_external_tools_prompt(mcp_servers)
         if mcp_profile == pipeline:
+            profile = (env_overrides or {}).get(f"UNITY_{pipeline.upper()}_PROFILE", phase)
+            proof = profile in {"formalizing", "repairing"} if bump else profile == "formalizing"
+            if proof:
+                system_prompt += "\n\n" + _pipeline_external_tools_prompt(mcp_servers)
             worker_env = dict(os.environ)
             worker_env.update(hooks._agent_env(agent, env_overrides=env_overrides))
             mcp_servers = bind_runtime_env(mcp_servers, worker_env)
@@ -1175,8 +1341,12 @@ async def spawn(hooks, _pipeline_external_tools_prompt, bind_runtime_env, pipeli
         elif agent.backend == "antigravity":
             kwargs["mcp_profile"] = mcp_profile
         return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
+    except (hooks.SpawnCleanupError if bump else ()):
+        cleanup_failed = True
+        raise
     finally:
-        hooks._write_run_log(agent, cwd, time.monotonic() - t0, log_context)
+        if not cleanup_failed:
+            hooks._write_run_log(agent, cwd, time.monotonic() - t0, log_context)
 
 
 def formal_mcp_with_runtime_env(
@@ -1184,12 +1354,22 @@ def formal_mcp_with_runtime_env(
     servers: dict, environ: Mapping[str, str],
 ) -> dict:
     """Return MCP server settings with selected worker environment keys."""
-    result = servers
-    for name, env_keys in (
+    return _service_env(servers, environ, (
         ("lean-lsp", _PIPELINE_MCP_ENV_KEYS),
         ("axle", _PIPELINE_UVX_ENV_KEYS),
         ("unity-forum", _PIPELINE_MCP_ENV_KEYS),
-    ):
+    ))
+
+
+def lean_mcp_env(keys, servers, environ):
+    """Copy only the Lean server settings and the permitted worker variables."""
+    return _service_env(servers, environ, (("lean-lsp", keys),))
+
+
+def _service_env(servers, environ, bindings):
+    """Replace the selected environment variables for each local service."""
+    result = servers
+    for name, env_keys in bindings:
         server = servers.get(name)
         if not server or not server.get("command"):
             continue
@@ -1200,6 +1380,80 @@ def formal_mcp_with_runtime_env(
         server_env.update({key: environ[key] for key in env_keys if key in environ})
         result = {**result, name: {**server, "env": server_env}}
     return result
+
+
+# These are the approved tools. Do not add tools discovered on a running server.
+WORKER_ENV_KEYS = ("UNITY_AGENT_NAME", "TMPDIR", "TMP", "TEMP")
+PROJECT_ENV_KEYS = (*WORKER_ENV_KEYS, "UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "LAKE_CACHE_DIR")
+UVX_ENV_KEYS = ("PATH", "TMPDIR", "TMP", "TEMP", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR")
+LEAN_INSPECTION_TOOLS = (
+    "lean_goal", "lean_term_goal", "lean_diagnostic_messages", "lean_file_outline",
+    "lean_hover_info", "lean_completions", "lean_declaration_file", "lean_references",
+    "lean_local_search", "lean_leansearch", "lean_loogle", "lean_leanfinder",
+    "lean_state_search", "lean_hammer_premise", "lean_code_actions", "lean_run_code",
+    "lean_verify", "lean_minimal_hypotheses", "lean_profile_proof", "lean_get_widgets",
+    "lean_get_widget_source",
+)
+AXLE_INSPECTION_TOOLS = (
+    "check", "verify_proof", "highlight", "extract_decls", "list_environments",
+    "read_share_url", "read_docs",
+)
+AXLE_PROOF_TOOLS = (
+    "repair_proofs", "simplify_theorems", "disprove", "merge", "rename", "normalize",
+    "theorem2lemma", "theorem2sorry", "have2lemma", "have2sorry", "sorry2lemma",
+    "share_url",
+)
+ARISTOTLE_INSPECTION_TOOLS = (
+    "aristotle_status", "aristotle_wait", "aristotle_list",
+)
+
+
+def codex_tool_policy(servers, pipeline, phase, forum_module, forum_tools, *, proof, allow_author=False):
+    """Check each transport and restrict it to the tools for the current phase."""
+    catalogs = {
+        "unity-forum": tuple(tool.__name__ for tool in forum_tools),
+        "lean-lsp": LEAN_INSPECTION_TOOLS + (("lean_multi_attempt",) if proof else ()),
+        "axle": AXLE_INSPECTION_TOOLS + (AXLE_PROOF_TOOLS if proof else ()),
+        "aristotle": ARISTOTLE_INSPECTION_TOOLS
+            + (("aristotle_submit", "aristotle_result", "aristotle_cancel") if proof else ()),
+    }
+    transports = {
+        "lean-lsp": ("uvx", ["lean-lsp-mcp"]),
+        "axle": ("uvx", ["--from", "axiom-axle-mcp", "axle-mcp-server"]),
+        "aristotle": (sys.executable, ["-m", "unity.aristotle"]),
+    }
+    result = {}
+    for name, cfg in servers.items():
+        if name not in catalogs or cfg.get("url"):
+            raise ValueError(f"unrecognized {pipeline} MCP transport {name!r}")
+        args = cfg.get("args", [])
+        if name == "unity-forum":
+            trusted = (
+                cfg.get("command") == sys.executable
+                and isinstance(args, list) and (len(args) == 8 or (allow_author and len(args) == 10))
+                and args[:3] == ["-m", forum_module, "--forum-dir"]
+                and args[4] == "--project-root" and args[6:8] == ["--profile", phase]
+                and (len(args) == 8 or (args[8] == "--author" and isinstance(args[9], str)))
+            )
+        else:
+            command, expected_args = transports[name]
+            trusted = cfg.get("command") == command and args == expected_args
+        if not trusted:
+            raise ValueError(f"unexpected {pipeline} MCP command/profile for {name!r}")
+        allowed = catalogs[name]
+        if "enabled_tools" in cfg:
+            allowed = tuple(tool for tool in allowed if tool in cfg["enabled_tools"])
+        disabled = cfg.get("disabled_tools", ())
+        result[name] = tuple(tool for tool in allowed if tool not in disabled)
+    return result
+
+
+def codex_shell_overrides(keys, environ):
+    """Keep each shell in the assigned worker environment."""
+    return ("allow_login_shell=false", "features.shell_snapshot=false") + tuple(
+        "shell_environment_policy.set." + key + "=" + json.dumps(environ[key])
+        for key in keys if key in environ
+    )
 
 
 def _codex_policy_overrides(
@@ -1392,6 +1646,24 @@ async def _cleanup_codex_attempt(hooks, codex, interrupt_task, pid_file) -> None
 class Spawn:
     """Start workers and record the result of each call."""
 
+    json = json
+    asyncio = asyncio
+    os = os
+    sys = sys
+    tempfile = tempfile
+    Path = Path
+    _idle_guard = staticmethod(_idle_guard)
+    _max_retries = staticmethod(_max_retries)
+    _retry_sleep = staticmethod(_retry_sleep)
+    _worktree_prompt = staticmethod(_worktree_prompt)
+    _give_up = _give_up
+
+    def _stop_requested(self, cwd) -> bool:
+        """Check for the stop request after each stream item."""
+        from ..config import find_unity_dir
+        directory = find_unity_dir(self.Path(cwd))
+        return directory is not None and (directory / "stop-requested").exists()
+
     _agent_env = staticmethod(_agent_env)
     _sum_usage = staticmethod(_sum_usage)
     _ts = staticmethod(_ts)
@@ -1441,12 +1713,141 @@ class Spawn:
 class FormalSpawn(Spawn):
     """Start a worker for formalization."""
 
+    _process_group_wrapper = staticmethod(_process_group_wrapper)
     _claude_continuation = _claude_continuation
 
 
 class ManagedSpawn(Spawn):
     """Track worker processes until they stop."""
 
+    def assert_closed(self, root: 'Path') -> 'None':
+        """Check the saved process records before a restart. Do not stop a saved process."""
+        label = self.PIPELINE.title()
+        directory = self.Path(root) / ".unity" / "jobs" / self.PIPELINE
+        receipts = self.Path(root) / ".unity" / "forum" / self.PIPELINE / "processes"
+        records = [(path, False) for path in directory.glob("*.json")]
+        records.extend((path, True) for path in receipts.glob("*.json") if not path.name.endswith(".closed.json"))
+        for path, worker_receipt in records:
+            if path.is_symlink(): raise ValueError(f"{label} job registry contains a redirected record")
+            try:
+                content = path.read_bytes()
+                record = json.loads(content)
+                pid = int(record["pid"])
+                pgid = int(record.get("pgid") or 0)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ValueError(f"cannot verify saved {label} job closure: " + path.name) from exc
+            if pid <= 0 or pgid < 0: raise ValueError(f"invalid {label} process registration")
+            if worker_receipt:
+                if record.get("sid") != pgid or pgid != pid or not (record.get("start_ticks") or record.get("birth")):
+                    raise ValueError("worker receipt lacks complete process birth/session identity")
+                closure_path = path.with_suffix(".closed.json")
+                if closure_path.exists():
+                    if closure_path.is_symlink(): raise ValueError("worker closure receipt is redirected")
+                    closure = json.loads(closure_path.read_text())
+                    if (closure.get("receipt_sha256") != hashlib.sha256(content).hexdigest()
+                            or closure.get("pgid") != pgid or closure.get("group_empty") is not True):
+                        raise ValueError("worker closure receipt does not bind its exact birth receipt")
+                    continue
+            elif self.PIPELINE == "bump":
+                if self._closed_job(record, receipts, pid, pgid):
+                    continue
+                # The original PID is absent or has another owner. Check only the group.
+                pid = 0
+            for target, group in ((pid, False), (pgid, True)):
+                if not target or (group and os.name != "posix"): continue
+                try:
+                    (os.killpg if group else os.kill)(target, 0)
+                except ProcessLookupError:
+                    continue
+                except PermissionError as exc:
+                    raise ValueError(f"cannot verify saved {label} process closure; no signal sent") from exc
+                raise ValueError(f"a registered {label} process or process group still exists; verify closure before resuming")
+
+    def _receipt_wrapper(self, executable: Path, directory: Path, label: str, *, isolated=False) -> tuple[Path, Path]:
+        """Start a process group and save the process identity before the command starts."""
+        bump = self.PIPELINE == "bump"
+        namespace = (
+            "        pid_namespace = os.stat('/proc/self/ns/pid').st_ino\n"
+            "        boot_id = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()\n"
+        ) if bump else ""
+        fallback = "        pid_namespace, boot_id = None, None\n" if bump else ""
+        session = (
+            ", worker_session=os.environ.get('UNITY_BUMP_WORKER_SESSION'), "
+            "pid_namespace=pid_namespace, boot_id=boot_id"
+        ) if bump else ""
+        wrapper = directory / f"{label}-group-wrapper"
+        pid_file = directory / f"{label}-group.pid"
+        wrapper.write_text(
+            f"#!{sys.executable}{' -I' if isolated else ''}\n"
+            "import os, sys, json, pathlib, subprocess, time, uuid\n"
+            "os.setsid()\n"
+            f"breadcrumb = pathlib.Path({str(pid_file.with_suffix('.receipt'))!r})\n"
+            "breadcrumb.unlink(missing_ok=True)\n"
+            f"pid_path = pathlib.Path({str(pid_file)!r})\n"
+            "pid_pending = pid_path.with_suffix('.pid.tmp')\n"
+            "pid_pending.write_text(str(os.getpid()))\n"
+            "os.replace(pid_pending, pid_path)\n"
+            f"receipt_dir = os.environ.get('UNITY_{self.PIPELINE.upper()}_PROCESS_RECEIPTS')\n"
+            "if receipt_dir:\n"
+            "    destination = pathlib.Path(receipt_dir)\n"
+            "    if not destination.is_absolute() or destination.resolve() != destination:\n"
+            "        raise RuntimeError('owned process receipts need an exact absolute directory')\n"
+            "    destination.mkdir(parents=True, exist_ok=True)\n"
+            "    pid = os.getpid()\n"
+            "    ticks = None\n"
+            "    if sys.platform.startswith('linux'):\n"
+            "        ticks = int(pathlib.Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])\n"
+            "        birth = None\n"
+            f"{namespace}    else:\n"
+            "        birth = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, check=True).stdout.strip()\n"
+            f"{fallback}        if not birth:\n"
+            "            raise RuntimeError('owned process birth observation unavailable')\n"
+            f"    receipt = dict(schema_version=1, pid=pid, pgid=os.getpgrp(), sid=os.getsid(0), start_ticks=ticks, birth=birth, cwd=os.getcwd(), executable={str(executable)!r}, created_at=time.time(){session})\n"
+            "    receipt_path = destination / (str(pid) + '-' + uuid.uuid4().hex + '.json')\n"
+            "    with os.fdopen(os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as handle:\n"
+            "        json.dump(receipt, handle, sort_keys=True)\n"
+            "        handle.flush()\n"
+            "        os.fsync(handle.fileno())\n"
+            "    pending = breadcrumb.with_suffix('.receipt.tmp')\n"
+            "    pending.write_text(str(receipt_path))\n"
+            "    os.replace(pending, breadcrumb)\n"
+            f"os.execv({str(executable)!r}, [{str(executable)!r}, *sys.argv[1:]])\n"
+        )
+        wrapper.chmod(0o700)
+        return wrapper, pid_file
+
+    _PROCESS_GROUP_CLOSE_TIMEOUT = 1.0
+    _PROCESS_GROUP_POLL_SECONDS = 0.01
+
+    async def _terminate_process_group(self, pid_file: Path | None, *, captured_births=None) -> None:
+        try:
+            await self._terminate_process_group_checked(pid_file, captured_births=captured_births)
+        except Exception as exc:
+            raise self.SpawnCleanupError('owned process group closure could not be verified') from exc
+
+    def _claude_sandbox_tmpdir(self) -> Path:
+        """Use a short path for the Claude socket. Check the length before use."""
+        import shutil
+
+        scratch = self.Path(tempfile.mkdtemp(prefix=self._socket_prefix, dir="/tmp"))
+        try:
+            scratch.chmod(0o700)
+            # Claude 2.1.105 appends a 16-hex nonce. Use the smaller macOS bound
+            # (104 bytes, including NUL), which also fits Linux's 108-byte field.
+            for root in (scratch, scratch.resolve()):
+                for bridge in ("http", "socks"):
+                    socket_path = root / f"claude-{bridge}-{'0' * 16}.sock"
+                    if len(os.fsencode(socket_path)) >= 104:
+                        raise ValueError("Claude sandbox socket path exceeds Unix socket limit")
+            return scratch
+        except BaseException:
+            shutil.rmtree(scratch)
+            raise
+
+    _CODEX_CANCELLED_CLOSE_TIMEOUT = 0.25
+    _CODEX_NOTIFICATION_DRAIN_TIMEOUT = 1.0
+    _drain_spawn_cleanup = staticmethod(_drain_spawn_cleanup)
+    _record_process_group_closed = staticmethod(_record_process_group_closed)
     _process_group_alive = _process_group_alive
     _process_group_births = _process_group_births
     _capture_process_group_births = _capture_process_group_births

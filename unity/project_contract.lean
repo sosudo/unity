@@ -1,42 +1,22 @@
 /-
-SOLVE-only kernel contract and axiom extractor. This is deliberately independent of
-the human-readable blueprint extractor, and never applies its name/noise filters.
+Extract the kernel contract and axiom dependencies for Formalize and Bump.
 
-After building all project modules, Unity runs the cached native inspector:
-  lake env <cache>/contract Module.One Module.Two -- Target.one Target.two
-The same helper can be interpreted with lean --run for equivalence tests.
+Load the selected roots. Use --owned to supply the complete set of project
+modules. For example, run
 
-The module arguments define project ownership; callers MUST separately pin/audit
-all external dependencies and the toolchain. Output is a JSON object containing
-`targets` (keyed by exact declaration name), `issues`, and whole-project
-`project_axioms`/`project_sorries` lists, plus `project_used_axioms` containing
-the transitive axiom dependencies of every project-owned declaration.
-The project_sorries list records direct sorryAx
-uses in any project declaration's type or value, so even unused private proof
-holes are visible. The direct axiom and placeholder lists are final-completion
-checks; transitive native-evaluation dependencies are checked at every merge.
-None of these proof-dependent lists is a frozen meaning.
-A target has `name`,
-`target_kind`, `module`, `level_params`, structural `type`, project-owned
-`meanings`, and full-environment `axioms`. Only `axioms` is proof-dependent.
-The caller hashes the other fields, not the entire record including `axioms`.
+  lake env <cache>/contract Module.One -- Target.one --owned Module.One Module.Two
 
-Expressions, names, and universe levels use tagged structural JSON for identity,
-never pretty printing. External signatures also have a display-only rendering,
-excluded from semantic fingerprints. Non-kernel Expr.mdata annotations are erased; all other constructors,
-binders, indices, and levels are preserved. Meanings follow types and definition
-values (including opaque values), inductive constructors and recursor rules, but
-never theorem proof bodies. A def/opaque target's own value is protected too.
-The separate axiom traversal DOES follow every proof body, including external,
-generated, and private declarations loaded with importAll. Dependency edges are
-memoized across targets; visited sets make recursive inductive graphs finite.
-Missing targets/constants, bad arguments, and import failures fail closed.
+The caller checks the toolchain and external dependencies separately. Use
+structural JSON for the target identity. Exclude the proof-dependent axioms,
+display text and timing data. Follow types and definition values for meanings.
+Traverse proof bodies for the axiom checks. With --inventory-only, also record
+the original proofs to detect changes to declarations outside the task.
 -/
 import Lean
 
 open Lean
 
-namespace UnitySolveContract
+namespace UnityProjectContract
 
 private def tag (s : String) (xs : Array Json := #[]) : Json :=
   Json.arr (#[Json.str s] ++ xs)
@@ -212,26 +192,44 @@ private partial def collectMeanings (env : Environment) (projects : NameSet)
   modify fun s => { s with records := (n.toString, meaningJson env ci) :: s.records }
   for dep in meaningDeps env ci do collectMeanings env projects dep
 
-private def extract (modules targets externals witnesses : List String) : IO (Json × UInt32) := do
+private def extract (modules targets externals witnesses owned : List String)
+    (inventoryOnly : Bool := false) (optionalEvidence : Bool := false) : IO (Json × UInt32) := do
   let started ← IO.monoMsNow
   initSearchPath (← findSysroot)
   let mods := modules.toArray.map fun a => ({ module := a.toName, importAll := true } : Import)
   let env ← importModules mods {} 0
   let imported ← IO.monoMsNow
-  let projects : NameSet := modules.foldl (fun s a => s.insert a.toName) {}
+  -- Ownership and import roots are different. A single module context may use
+  -- local helpers transitively without importing incompatible sibling roots.
+  let projects : NameSet := (if owned.isEmpty then modules else owned).foldl
+    (fun s a => s.insert a.toName) {}
+  let inventoryModules : NameSet := modules.foldl (fun s a => s.insert a.toName) {}
   let mut projectAxioms : List String := []
   let mut projectSorries : List String := []
   let mut projectRoots : Array Name := #[]
   let mut inventory : Array Json := #[]
+  let mut projectRecords : List (String × Json) := []
   for (n, ci) in env.constants.toList do
-    unless (moduleOf env n).any projects.contains do continue
+    unless (moduleOf env n).any inventoryModules.contains do continue
     projectRoots := projectRoots.push n
     inventory := inventory.push (Json.mkObj [
       ("name", Json.str n.toString), ("module", Json.str (((moduleOf env n).getD .anonymous).toString)),
       ("kind", Json.str (kindOf ci))])
-    if let .axiomInfo _ := ci then projectAxioms := n.toString :: projectAxioms
     let direct := usedConstants ci.type ++
       ((ci.value? (allowOpaque := true)).map usedConstants).getD #[]
+    if inventoryOnly then
+      -- Existing-project preservation is stricter than target statement
+      -- identity: unrelated theorem proof bodies must not be rewritten either.
+      -- These records stay outside the ordinary target semantic fingerprint.
+      projectRecords := (n.toString, Json.mkObj [
+        ("name", Json.str n.toString), ("target_kind", Json.str (kindOf ci)),
+        ("module", Json.str (((moduleOf env n).getD .anonymous).toString)),
+        ("level_params", namesJson ci.levelParams), ("type", exprJson ci.type),
+        ("is_internal_detail", toJson n.isInternalDetail),
+        ("direct_dependencies", toJson (direct.toList.map Name.toString |>.mergeSort (· ≤ ·))),
+        ("declaration_meaning", meaningJson env ci),
+        ("proof_body", (ci.value? (allowOpaque := true)).map exprJson |>.getD Json.null)]) :: projectRecords
+    if let .axiomInfo _ := ci then projectAxioms := n.toString :: projectAxioms
     if direct.contains ``sorryAx then projectSorries := n.toString :: projectSorries
   let enumerated ← IO.monoMsNow
   let mut records : List (String × Json) := []
@@ -279,9 +277,10 @@ private def extract (modules targets externals witnesses : List String) : IO (Js
   for target in externals do
     let n := target.toName
     let some ci := env.checked.get.find? n | do
-      issues := issues.push s!"external declaration {target} was not found in the imported kernel"
-      declarationErrors := declarationErrors.push (Json.mkObj [
-        ("declaration", Json.str target), ("code", Json.str "not_found")])
+      unless optionalEvidence do
+        issues := issues.push s!"external declaration {target} was not found in the imported kernel"
+        declarationErrors := declarationErrors.push (Json.mkObj [
+          ("declaration", Json.str target), ("code", Json.str "not_found")])
       continue
     if (moduleOf env n).any projects.contains then
       issues := issues.push s!"external declaration {target} is project-owned; use declaration evidence for this local witness"
@@ -309,9 +308,10 @@ private def extract (modules targets externals witnesses : List String) : IO (Js
   for target in witnesses do
     let n := target.toName
     let some ci := env.checked.get.find? n | do
-      issues := issues.push s!"prerequisite declaration {target} was not found in the imported kernel"
-      declarationErrors := declarationErrors.push (Json.mkObj [
-        ("declaration", Json.str target), ("code", Json.str "not_found")])
+      unless optionalEvidence do
+        issues := issues.push s!"prerequisite declaration {target} was not found in the imported kernel"
+        declarationErrors := declarationErrors.push (Json.mkObj [
+          ("declaration", Json.str target), ("code", Json.str "not_found")])
       continue
     let roots := match ci with
       | .thmInfo _ => usedConstants ci.type
@@ -338,7 +338,9 @@ private def extract (modules targets externals witnesses : List String) : IO (Js
     return (← findOLean n).toString
   return (Json.mkObj [("targets", Json.mkObj records),
     ("project_declarations", Json.arr inventory),
+    ("project_records", Json.mkObj projectRecords),
     ("compiled_modules", toJson compiledModules),
+    ("imported_modules", toJson (env.header.moduleNames.toList.map Name.toString)),
     ("external_declarations", Json.mkObj externalRecords),
     ("prerequisite_declarations", Json.mkObj witnessRecords),
     ("declaration_errors", Json.arr declarationErrors),
@@ -353,21 +355,26 @@ private def extract (modules targets externals witnesses : List String) : IO (Js
       ("project_audit", toJson (audited - targetsChecked))]),
     ("issues", Json.arr (issues.map Json.str))], if issues.isEmpty then 0 else 1)
 
-end UnitySolveContract
+end UnityProjectContract
 
 def main (args : List String) : IO UInt32 := do
-  let modules := args.takeWhile (· != "--")
-  let rest := args.dropWhile (· != "--")
+  let inventoryOnly := args.contains "--inventory-only"
+  let optionalEvidence := args.contains "--optional-evidence"
+  let filtered := args.filter fun a => a != "--inventory-only" && a != "--optional-evidence"
+  let modules := filtered.takeWhile (· != "--")
+  let rest := filtered.dropWhile (· != "--")
   let requested := rest.drop 1
-  let targets := requested.takeWhile fun a => a != "--external" && a != "--prerequisite"
-  let externals := ((requested.dropWhile (· != "--external")).drop 1).takeWhile (· != "--prerequisite")
-  let witnesses := (requested.dropWhile (· != "--prerequisite")).drop 1
-  if modules.isEmpty || targets.isEmpty then
+  let isValue := fun (a : String) => !a.startsWith "--"
+  let targets := requested.takeWhile isValue
+  let externals := ((requested.dropWhile (· != "--external")).drop 1).takeWhile isValue
+  let witnesses := ((requested.dropWhile (· != "--prerequisite")).drop 1).takeWhile isValue
+  let owned := ((requested.dropWhile (· != "--owned")).drop 1).takeWhile isValue
+  if modules.isEmpty || (targets.isEmpty && !inventoryOnly) then
     IO.println (Json.mkObj [("targets", Json.mkObj []), ("issues", toJson [
-      "usage: lake env <contract-executable> Module... -- Target... [--external Declaration...] [--prerequisite Declaration...]"])]).compress
+      "usage: lake env <contract-executable> Module... -- Target... [--external Declaration...] [--prerequisite Declaration...] [--inventory-only]"])]).compress
     return 1
   try
-    let (result, code) ← UnitySolveContract.extract modules targets externals witnesses
+    let (result, code) ← UnityProjectContract.extract modules targets externals witnesses owned inventoryOnly optionalEvidence
     IO.println result.compress
     return code
   catch e =>

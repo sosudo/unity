@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from asyncclick.testing import CliRunner
 
-from unity.commands import mcp as mcp_module
+from unity import cli as mcp_module
 from unity.config import Paths
 
 
@@ -31,7 +31,7 @@ class McpJsonArgsTests(unittest.IsolatedAsyncioTestCase):
              patch("unity.orchestrator.build_mcp", return_value={"axle": {}}) as build_mcp, \
              patch("unity.orchestrator.build_solve_mcp") as build_solve_mcp, \
              patch("fastmcp.Client", return_value=client) as factory:
-            result = await CliRunner().invoke(mcp_module.command, ["axle", "check", *args], input=input)
+            result = await CliRunner().invoke(mcp_module.mcp, ["axle", "check", *args], input=input)
         return result, client, load_paths, build_mcp, build_solve_mcp, factory
 
     async def assert_delivered(self, args, expected, *, input=None):

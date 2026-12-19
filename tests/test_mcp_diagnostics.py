@@ -14,7 +14,7 @@ import asyncclick as click
 from asyncclick.testing import CliRunner
 
 from unity import artifacts
-from unity.commands import mcp as mcp_module
+from unity import cli as mcp_module
 from unity.config import Paths
 
 
@@ -114,7 +114,7 @@ class McpDiagnosticTests(unittest.IsolatedAsyncioTestCase):
              patch("unity.config.load_paths", return_value=self.paths), \
              patch("unity.solve.solve_formal_orchestrator.build_solve_formal_mcp", return_value={"axle": self.spec}):
             return await CliRunner().invoke(
-                mcp_module.command, ["axle", "check", *(args or ["{}"])],
+                mcp_module.mcp, ["axle", "check", *(args or ["{}"])],
             )
 
     async def test_helper_preserves_result_and_exact_stderr_through_shutdown(self):
@@ -258,7 +258,7 @@ class McpDiagnosticTests(unittest.IsolatedAsyncioTestCase):
                      patch("unity.solve.solve_formal_orchestrator.build_solve_formal_mcp", return_value={"axle": spec}), \
                      patch.object(mcp_module, "_call_solve_stdio", new_callable=AsyncMock) as helper, \
                      patch("fastmcp.Client", return_value=client) as factory:
-                    result = await CliRunner().invoke(mcp_module.command, ["axle", "check", "{}"])
+                    result = await CliRunner().invoke(mcp_module.mcp, ["axle", "check", "{}"])
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual(result.output, "existing path\n")
                 factory.assert_called_once_with({"mcpServers": {"axle": spec}})
@@ -280,7 +280,7 @@ class McpDiagnosticTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(solve_server, "build_server", return_value=server), \
                      patch.object(mcp_module, "_call_solve_stdio", new_callable=AsyncMock) as helper, \
                      patch("fastmcp.Client", return_value=client) as factory:
-                    result = await CliRunner().invoke(mcp_module.command, [name, "solve_brief", "{}"])
+                    result = await CliRunner().invoke(mcp_module.mcp, [name, "solve_brief", "{}"])
                 self.assertEqual(result.exit_code, 0, result.output)
                 self.assertEqual(result.output, "forum result\n")
                 helper.assert_not_awaited()

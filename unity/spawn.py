@@ -29,57 +29,27 @@ class _PolicyCallbackError(Exception):
 _console = Console()
 
 
-# ── env (per-agent, never global) ──────────────────────────────────────────────
-
 _SOLVE_MCP_ENV_KEYS = (
     "PATH",
     "UNITY_REAL_LAKE",
     "UNITY_SOLVE_PROJECT_ROOT",
     "UNITY_SOLVE_TASK_ID",
-    "UNITY_AGENT_NAME",
-    "TMPDIR",
-    "TMP",
-    "TEMP",
+    *_spawn_core.WORKER_ENV_KEYS,
 )
 
 
 def solve_mcp_with_runtime_env(
     servers: dict, environ: Mapping[str, str],
 ) -> dict:
-    """Bind solve's local Lean MCP server to a worker's non-secret runtime.
-
-    Stdio SDKs may inherit the guarded PATH without its companion variables.
-    Copy only the local server mapping and its env; never forward the whole
-    worker environment (which contains credentials) or alter shared mappings.
-    """
-    lean = servers.get("lean-lsp")
-    if not lean or not lean.get("command"):
-        return servers
-    server_env = {
-        key: value for key, value in (lean.get("env") or {}).items()
-        if key not in _SOLVE_MCP_ENV_KEYS
-    }
-    server_env.update({key: environ[key] for key in _SOLVE_MCP_ENV_KEYS if key in environ})
-    return {**servers, "lean-lsp": {**lean, "env": server_env}}
+    """Pass only the permitted worker variables to the local Lean server."""
+    return _spawn_core.lean_mcp_env(_SOLVE_MCP_ENV_KEYS, servers, environ)
 
 
 async def _terminate_process_group(pid_file: Path | None) -> None:
     return await _spawn_core._formal_terminate_process_group(pid_file)
 
 
-# ── stream helpers ──────────────────────────────────────────────────────────────
-
-
-# Transient API failures are retried; the cap follows the MAX_ATTEMPTS env flag
-# (blank/unset = retry indefinitely). Rate limits get a short backoff; other
-# failures (overloads, dead providers) wait longer between attempts.
-
-
-# Signatures of permanent failures (dead CLI, bad/exhausted credentials): retrying
-# these forever just burns wall-clock — give up after two attempts regardless of
-# the MAX_ATTEMPTS-driven cap for transient errors.
-_PERMANENT = ("exit code 1", "usage limit", "upgrade to", "authentication", "unauthorized",
-              "401", "invalid api key", "login", "requires a newer version")
+_PERMANENT = _spawn_core.Spawn._PERMANENT
 
 
 def _give_up(exc, attempt: int) -> bool:
@@ -118,229 +88,38 @@ def _log(name: str, msg, cwd=None) -> None:
     return _spawn_core._formal_log(_hooks, name, msg, cwd)
 
 
-# ── backends ────────────────────────────────────────────────────────────────────
-
 async def claude_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path,
                          mcp_servers: dict, *, permission: str = "bypassPermissions",
                          idle_timeout: float = 600.0, subagents=(),
                          env_overrides: dict[str, str] | None = None,
                          own_process_group: bool = False,
                          execution_policy: ExecutionPolicy | None = None) -> str | None:
-    from claude_agent_sdk import query, ClaudeAgentOptions, AgentDefinition
-    import shutil
-
-    runtime = execution_policy.hooks if execution_policy else sys.modules[__name__]
-    on_normal_completion = execution_policy.on_normal_completion if execution_policy else None
-    CallbackError = execution_policy.callback_error if execution_policy else _PolicyCallbackError
-    UnsuccessfulTurnError = execution_policy.unsuccessful_error if execution_policy else _PolicyCallbackError
-    scratch = None
-    sdk_closed = True
-    cleanup_failed = False
-    pid_file = None
-
-    def mark_sdk_closed() -> None:
-        nonlocal sdk_closed
-        sdk_closed = True
-
-    async def close_group() -> None:
-        nonlocal cleanup_failed
-        try:
-            await runtime._terminate_process_group(pid_file)
-        except BaseException:
-            cleanup_failed = True
-            raise
-
-    try:
-        isolation = {}
-        sdk_cwd = cwd
-        if execution_policy is not None:
-            prepared = execution_policy.claude_options(cwd, system_prompt, mcp_servers, permission, env_overrides)
-            system_prompt = prepared["system_prompt"]
-            mcp_servers = prepared["mcp_servers"]
-            env_overrides = prepared["env_overrides"]
-            isolation = prepared["options"]
-            scratch = prepared["scratch"]
-            # Only the SDK process changes directory. Lifecycle hooks, source
-            # bindings and completion callbacks continue to use the caller cwd.
-            sdk_cwd = prepared.get("sdk_cwd", cwd)
-
-        cli_path = None
-        if own_process_group and os.name == "posix":
-            from claude_agent_sdk._internal.transport import subprocess_cli
-            bundled = Path(subprocess_cli.__file__).parent.parent.parent / "_bundled" / "claude"
-            real_cli = bundled if bundled.is_file() else Path(shutil.which("claude") or "")
-            if real_cli.is_file():
-                group_dir = Path(tempfile.mkdtemp(prefix="unity-claude-group-"))
-                cli_path, pid_file = runtime._process_group_wrapper(real_cli, group_dir, "claude")
-
-        agents_def = {
-            s["name"]: AgentDefinition(description=s["description"], prompt=s["prompt"], tools=s["tools"])
-            for s in subagents
-        }
-        options = ClaudeAgentOptions(
-            system_prompt=system_prompt,
-            mcp_servers=mcp_servers,
-            agents=agents_def,
-            cwd=str(sdk_cwd),
-            permission_mode=isolation.pop("permission_mode", permission),
-            model=agent.model,
-            max_budget_usd=agent.budget,
-            env=runtime._agent_env(agent, env_overrides=env_overrides),
-            cli_path=cli_path,
-            **isolation,
-        )
-        attempt = 0
-        while True:
-            attempt += 1
-            sdk_closed = True
-            try:
-                if on_normal_completion is not None:
-                    sdk_closed = False
-                    return await _claude_continuation(
-                        agent, options, prompt, cwd,
-                        on_normal_completion, idle_timeout,
-                        on_sdk_closed=mark_sdk_closed, execution_policy=execution_policy,
-                    )
-                final = None
-                stream = query(prompt=prompt, options=options)
-                sdk_closed = False
-                try:
-                    async for msg in runtime._idle_guard(stream, idle_timeout):
-                        runtime._log(agent.name, msg, cwd)
-                        if type(msg).__name__ == "ResultMessage":
-                            final = getattr(msg, "result", None)
-                            runtime._last_run_stats[agent.name] = {
-                                "cost_usd": getattr(msg, "total_cost_usd", None),
-                                "num_turns": getattr(msg, "num_turns", None),
-                            }
-                        if runtime._stop_requested(cwd):
-                            # Safe stop: wind down at the next stream item instead of being killed
-                            # mid-write; abandoning the iterator disconnects the SDK client cleanly.
-                            _console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                            return final
-                finally:
-                    close = getattr(stream, "aclose", None)
-                    if close is not None:
-                        await close()
-                        mark_sdk_closed()
-                return final
-            except CallbackError as exc:
-                raise exc.error
-            except UnsuccessfulTurnError:
-                raise
-            except Exception as e:
-                if runtime._give_up(e, attempt):
-                    raise
-                wait = runtime._retry_sleep(e)
-                runtime._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-                await close_group()
-                await asyncio.sleep(wait)
-            finally:
-                cleanup_failed |= not sdk_closed
-                await close_group()
-    finally:
-        # Never remove scratch while a failed/interrupted SDK or group cleanup
-        # could still leave an owned process using it. A retry uses the same
-        # private directory; closure failure remains sticky across attempts.
-        if execution_policy is not None:
-            execution_policy.finish_claude(scratch, sdk_closed, cleanup_failed)
+    """Run Claude with the settings and cleanup rules of the caller."""
+    return await _spawn_core.run_claude(
+        execution_policy.hooks if execution_policy else _hooks,
+        agent, system_prompt, prompt, cwd, mcp_servers,
+        permission=permission, idle_timeout=idle_timeout, subagents=subagents,
+        env_overrides=env_overrides, own_process_group=own_process_group,
+        on_normal_completion=execution_policy.on_normal_completion if execution_policy else None,
+        callback_error=execution_policy.callback_error if execution_policy else _PolicyCallbackError,
+        unsuccessful_error=execution_policy.unsuccessful_error if execution_policy else _PolicyCallbackError,
+        execution_policy=execution_policy, display=_hooks,
+    )
 
 
 async def _claude_continuation(agent, options, prompt, cwd,
                                callback, idle_timeout, *, on_sdk_closed=None, execution_policy):
-    """One connected SDK session; validation corrections are ordinary user turns."""
-    from claude_agent_sdk import ClaudeSDKClient
-
-    runtime = execution_policy.hooks
-    client = ClaudeSDKClient(options=options)
-    await client.connect()
-    total_turns = 0
-    response_closed = True
-    try:
-        while not runtime._stop_requested(cwd):
-            await client.query(prompt)
-            result = None
-            stream = client.receive_response()
-            response_closed = False
-            try:
-                async for msg in runtime._idle_guard(stream, idle_timeout):
-                    runtime._log(agent.name, msg, cwd)
-                    if type(msg).__name__ == "ResultMessage":
-                        result = msg
-                        total_turns += getattr(msg, "num_turns", 0) or 0
-                        # The SDK reports cumulative session cost, not a per-turn delta.
-                        runtime._last_run_stats[agent.name] = {
-                            "cost_usd": getattr(msg, "total_cost_usd", None),
-                            "num_turns": total_turns,
-                        }
-                    if runtime._stop_requested(cwd):
-                        return getattr(result, "result", None)
-            finally:
-                await stream.aclose()
-                response_closed = True
-            if result is None or getattr(result, "is_error", True):
-                detail = getattr(result, "subtype", "missing successful result")
-                raise execution_policy.unsuccessful_error(f"Claude turn did not complete successfully: {detail}")
-            final = getattr(result, "result", None)
-            prompt = await runtime._completion_feedback(callback, final, cwd)
-            if not prompt:
-                return final
-    finally:
-        await client.disconnect()
-        if response_closed and on_sdk_closed is not None:
-            on_sdk_closed()
+    """Run the next turn with the active worker settings."""
+    return await _spawn_core.continue_claude(
+        execution_policy.hooks, agent, options, prompt, cwd, callback, idle_timeout,
+        on_sdk_closed=on_sdk_closed, policy=execution_policy,
+    )
 
 
 def _write_codex_config(home: Path, agent: Agent, mcp_servers: dict,
                         writable_root: Path | None = None) -> str | None:
-    """Seed CODEX_HOME/config.toml with a custom provider (if base_url), MCP servers,
-    and workspace-write sandbox tuning. Returns the provider id to pass as
-    model_provider, or None for the default openai provider."""
-    home.mkdir(parents=True, exist_ok=True)
-    # No api_key -> ride the user's Codex subscription: copy their login into this
-    # agent's isolated CODEX_HOME.
-    if not agent.api_key:
-        user_auth = Path.home() / ".codex" / "auth.json"
-        if user_auth.exists():
-            import shutil
-            shutil.copy2(user_auth, home / "auth.json")
-    lines: list[str] = []
-    # Unity agents run under workspace_write: they need network (lake, arXiv, MCP)
-    # and, from a worktree cwd, write access to the main project (.unity/dag.json).
-    lines += ["[sandbox_workspace_write]", "network_access = true"]
-    if writable_root is not None:
-        lines.append(f'writable_roots = ["{writable_root}"]')
-    lines.append("")
-    provider = None
-    if agent.base_url:
-        provider = "unity"
-        lines += [
-            "[model_providers.unity]",
-            'name = "unity"',
-            f'base_url = "{agent.base_url}"',
-            'env_key = "CODEX_API_KEY"',
-            # codex-cli >= 0.132 dropped wire_api="chat"; providers must speak the
-            # OpenAI Responses API (vLLM and FreeInference both serve /v1/responses).
-            'wire_api = "responses"',
-            "",
-        ]
-    for name, cfg in (mcp_servers or {}).items():
-        lines.append(f"[mcp_servers.{name}]")
-        if cfg.get("command"):
-            lines.append(f'command = "{cfg["command"]}"')
-            if cfg.get("args"):
-                args = ", ".join(f'"{a}"' for a in cfg["args"])
-                lines.append(f"args = [{args}]")
-        elif cfg.get("url"):
-            lines.append(f'url = "{cfg["url"]}"')
-        lines.append("")
-        if cfg.get("env"):
-            lines.append(f"[mcp_servers.{name}.env]")
-            for k, v in cfg["env"].items():
-                lines.append(f'{k} = {json.dumps(str(v), ensure_ascii=False)}')
-            lines.append("")
-    (home / "config.toml").write_text("\n".join(lines))
-    return provider
+    """Write the settings for the original single-root commands."""
+    return _spawn_core.write_codex_config(_hooks, home, agent, mcp_servers, writable_root, single=True)
 
 
 # codex >=0.117 does not expose MCP tools to custom Responses-API providers
@@ -359,22 +138,7 @@ _CODEX_MCP_NOTE = (
     "configured. Read every forum/tool instruction in this prompt as 'run it via unity mcp'. "
     "The forum contract is not optional on this backend — use it through this command.\n")
 
-_SOLVE_CODEX_MCP_NOTE = (
-    "\n\nIMPORTANT — solve MCP tools on this backend: your model does NOT receive MCP tools "
-    "natively. Every solve Forum, Lean, Axle, and Aristotle tool in this prompt is called "
-    "through the shell:\n"
-    "    unity mcp <server> <tool> '<json-args>'\n"
-    "Examples:\n"
-    "    unity mcp unity-forum solve_brief '{\"author\": \"<your agent name>\"}'\n"
-    "    unity mcp unity-forum register_strategy '{\"target\": \"formal-task-id\", \"author\": \"<you>\", \"description\": \"...\", \"strategy_family\": \"core_method\"}'\n"
-    "    unity mcp unity-forum claim_strategy '{\"strategy_id\": \"strategy-...\", \"author\": \"<you>\"}'\n"
-    "    unity mcp unity-forum finalize_formalization '{\"strategy_id\": \"strategy-...\", \"task_id\": \"formal-task-id\", \"author\": \"<you>\"}'\n"
-    "    unity mcp lean-lsp lean_goal '{\"file_path\": \"...\", \"line\": 12}'\n"
-    "Servers: unity-forum (solve tools), lean-lsp, axle and aristotle when configured. Read "
-    "every tool instruction in this prompt as 'run it via unity mcp'. The solve Forum contract "
-    "is not optional on this backend. Use `target`, never prove's `decl` argument, when "
-    "registering a solve strategy.\n"
-)
+_SOLVE_CODEX_MCP_NOTE = _spawn_core.formal_mcp_note("solve", native=False, phased=False)
 
 
 def _codex_mcp_note(profile: str) -> str:
@@ -430,21 +194,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
         system_prompt, provider, sandbox = (prepared[name] for name in ("system_prompt", "provider", "sandbox"))
         runtime._write_codex_agents(home, subagents)
 
-    # Prefer the user's installed codex CLI (kept current by its own updater) over the
-    # SDK's pinned bundled binary — newest models often require a newer runtime.
-    import shutil as _sh
-    codex_bin = _sh.which("codex")
-    pid_file = None
-    if own_process_group and os.name == "posix":
-        if codex_bin is None:
-            try:
-                from codex_cli_bin import bundled_codex_path
-                codex_bin = str(bundled_codex_path())
-            except ImportError:
-                pass
-        if codex_bin:
-            wrapped, pid_file = runtime._process_group_wrapper(Path(codex_bin), home, "codex")
-            codex_bin = str(wrapped)
+    codex_bin, pid_file = _spawn_core.codex_command(runtime, _hooks, home, own_process_group)
     attempt = 0
     while True:
         attempt += 1
@@ -633,10 +383,7 @@ async def antigravity_spawner(agent: Agent, system_prompt: str, prompt: str, cwd
                               own_process_group: bool = False,
                               mcp_profile: str = "prove",
                               execution_policy: ExecutionPolicy | None = None) -> str | None:
-    """Google Antigravity backend: drives the user's installed `agy` CLI in print mode
-    (subscription auth; serves both the Gemini pool and the Claude/GPT pool). MCP tools
-    reach the model through the `unity mcp` shell bridge, like codex."""
-    import json as _json
+    """Prepare the Antigravity command and use the shared event loop."""
     import shutil as _sh
     agy = _sh.which("agy")
     if agy is None:
@@ -660,123 +407,14 @@ async def antigravity_spawner(agent: Agent, system_prompt: str, prompt: str, cwd
                                                           env_overrides, own_process_group, mcp_profile)
         full, cmd, pid_file = (prepared[name] for name in ("full", "cmd", "pid_file"))
 
-    attempt = 0
-    total_usage = None
-    continuation_warned = False
-    while True:
-        if execution_policy is not None and runtime._stop_requested(cwd):
-            return None
-        attempt += 1
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, cwd=str(cwd), stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL,
-            env=runtime._agent_env(agent, env_overrides=env_overrides),
-            start_new_session=execution_policy is None and own_process_group and os.name == "posix")
+    return await _spawn_core.run_antigravity(
+        runtime, agent, cwd, cmd, full, pid_file, env_overrides=env_overrides,
+        idle_timeout=idle_timeout, own_process_group=own_process_group,
+        on_normal_completion=on_normal_completion, callback_error=CallbackError,
+        unsuccessful_error=UnsuccessfulTurnError, display=_hooks, clock=_ts, policy=execution_policy,
+        managed=execution_policy is not None, tracked=execution_policy is not None,
+    )
 
-        async def _lines():
-            while True:
-                line = await proc.stdout.readline()
-                if not line:
-                    return
-                yield line
-
-        try:
-            final = None
-            usage = None
-            failed = None
-            successful = False
-            async for raw in runtime._idle_guard(_lines(), idle_timeout):
-                try:
-                    e = _json.loads(raw)
-                except _json.JSONDecodeError:
-                    continue
-                ev = e.get("event")
-                if ev == "step_update":
-                    su = e.get("step_update", {})
-                    st = su.get("step_type", "")
-                    if st == "agent_response" and su.get("text_delta"):
-                        runtime._emit_delta(agent.name, su["text_delta"])
-                    elif (su.get("state") == "DONE"
-                          and st not in ("agent_response", "checkpoint", "user_input", "unknown", "")):
-                        _console.print(f"[dim]{_ts()} \\[{agent.name}][/dim] [cyan]⚙ {st[:80]}[/cyan]")
-                        runtime._tool_log(cwd, agent.name, st)
-                elif ev == "result":
-                    r = e.get("result", {})
-                    successful = r.get("status") == "SUCCESS"
-                    final = r.get("response") or final
-                    usage = r.get("usage")
-                    if r.get("status") not in (None, "SUCCESS"):
-                        failed = r.get("status")
-                        _console.print(f"[red]{_ts()} \\[{agent.name}] ✗ agy result: {failed}[/red]")
-                if runtime._stop_requested(cwd):
-                    _console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
-                    if execution_policy is not None and pid_file is not None:
-                        # Keep safe stop on the policy's existing receipt-based
-                        # cleanup path instead of signalling a raw wrapper PID.
-                        await runtime._drain_spawn_cleanup(runtime._terminate_process_group(pid_file))
-                    elif own_process_group and os.name == "posix":
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                    break
-            rc = await proc.wait()
-            if failed:
-                failure_type = UnsuccessfulTurnError if on_normal_completion is not None else RuntimeError
-                raise failure_type(f"agy turn failed: {failed}")
-            if final is None and rc not in (0, -15):
-                failure_type = UnsuccessfulTurnError if on_normal_completion is not None else RuntimeError
-                raise failure_type(f"agy exited with code {rc} and no response")
-            runtime._flush_delta(agent.name)
-            _console.print(f"[green]{_ts()} \\[{agent.name}] ✓ turn complete[/green]")
-            total_usage = runtime._sum_usage(total_usage, usage) if execution_policy else usage
-            runtime._last_run_stats[agent.name] = {"cost_usd": None, "usage": total_usage}
-            if on_normal_completion is not None and not runtime._stop_requested(cwd):
-                if not successful or rc != 0:
-                    raise UnsuccessfulTurnError("Antigravity turn did not complete successfully")
-                feedback = await runtime._completion_feedback(on_normal_completion, final, cwd)
-                if feedback:
-                    if not continuation_warned:
-                        runtime._log(agent.name, "Antigravity continuation: retaining this logical attempt and draft; "
-                             "conversation resume is unavailable, so feedback starts a new CLI session.")
-                        continuation_warned = True
-                    cmd[2] = full + "\n\nCONTROLLER VALIDATION FEEDBACK:\n" + feedback
-                    attempt -= 1  # A draft correction is not a backend failure.
-                    continue
-            return final
-        except CallbackError as exc:
-            raise exc.error
-        except UnsuccessfulTurnError:
-            raise
-        except Exception as e:
-            if proc.returncode is None:
-                proc.kill()
-            if runtime._give_up(e, attempt):
-                raise
-            wait = runtime._retry_sleep(e)
-            runtime._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
-            await asyncio.sleep(wait)
-        finally:
-            if execution_policy is not None:
-                try:
-                    if pid_file is not None:
-                        await runtime._drain_spawn_cleanup(runtime._terminate_process_group(pid_file))
-                    elif proc.returncode is None:
-                        proc.kill()
-                finally:
-                    await proc.wait()
-            else:
-                if proc.returncode is None:
-                    if own_process_group and os.name == "posix":
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    else:
-                        proc.kill()
-                    await proc.wait()
-
-
-# ── dispatch ──────────────────────────────────────────────────────────────────
 
 def _write_run_log(
     agent: Agent,
@@ -790,26 +428,8 @@ def _write_run_log(
 
 
 def _solve_external_tools_prompt(mcp_servers: dict) -> str:
-    """Describe configured formalizing tools without exposing credentials."""
-    prompt_dir = Path(__file__).parent / "prompts"
-    enabled = [
-        name for name in ("axle", "aristotle")
-        if name in mcp_servers
-    ]
-    sections = [
-        "External services enabled for this run: "
-        + (", ".join(enabled) or "none")
-        + ".",
-        "Tool availability does not change your phase's permissions "
-        "or Unity's verification requirements.",
-    ]
-    if "lean-lsp" in mcp_servers:
-        sections.append((prompt_dir / "SOLVE_LEAN_TOOLS.md").read_text())
-    for name in enabled:
-        sections.append(
-            (prompt_dir / f"SOLVE_{name.upper()}_TOOLS.md").read_text()
-        )
-    return "\n\n".join(sections)
+    """List the active services for Solve."""
+    return _spawn_core._external_tools_prompt(_hooks, "SOLVE", mcp_servers)
 
 
 async def spawn(agent: Agent, system_prompt: str, prompt: str, cwd: Path,

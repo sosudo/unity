@@ -1,20 +1,16 @@
 """Find an informal solution and review it before you verify it in Lean."""
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
-import signal
-import stat
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -22,7 +18,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from threading import Event
-from typing import Iterator, TypedDict
+from typing import TypedDict
 
 import asyncclick as click
 from pydantic import Field
@@ -101,6 +97,7 @@ class Spec(spec.Spec):
     RepresentationRepairRequest = RepresentationRepairRequest
     RepresentationReview = RepresentationReview
     SourceDiagnosis = SourceDiagnosis
+    PIPELINE = "solve"
     _validator = spec.SpecValidator("solve", PlanValidationError)
     _refs = _validator._refs
     _object = _validator._object
@@ -108,23 +105,6 @@ class Spec(spec.Spec):
     normalize_spec = _validator.normalize_spec
     normalize_outputs = _validator.normalize_outputs
     normalize_informal_nodes = _validator.normalize_informal_nodes
-
-    def reserve_files(self, forum_dir: 'Path', author: 'str', task_id: 'str', paths: 'list[str]',
-                      *, share_with: 'list[str] | None' = None) -> 'dict':
-        """Reserve files in the solve task record."""
-
-        return self.spec.reserve_files(
-            solve_state, None, forum_dir, author, task_id, paths, share_with=share_with,
-        )
-
-    def validate_candidate_files(self, state: 'dict', candidate: 'dict', *, changed_paths: 'list[str] | None' = None,
-                                 deleted_paths: 'list[str] | None' = None) -> 'list[dict]':
-        """Check the files that the solve candidate changes or deletes."""
-
-        return self.spec.validate_candidate_files(
-            solve_state, None, "Solve", state, candidate,
-            changed_paths=changed_paths, deleted_paths=deleted_paths,
-        )
 
     def solve_paths(self, paths):
         """Solving and formalizing share solve's existing Forum and source tree."""
@@ -193,8 +173,7 @@ class State(_state_core.State):
 Lean proof."""
 
     PIPELINE = "solve"
-    time = time
-    uuid = uuid
+    inputs = solve_spec
     RepresentationRepairRequest = solve_spec.RepresentationRepairRequest
     SemanticReview = solve_spec.SemanticReview
     digest = staticmethod(solve_spec.digest)
@@ -204,22 +183,8 @@ Lean proof."""
     normalize_requirements = solve_spec.normalize_requirements
     normalize_spec = solve_spec.normalize_spec
     task_spec_hash = staticmethod(solve_spec.task_spec_hash)
-    _validate_semantic_review = staticmethod(_state_core._validate_semantic_review)
-    all_formal_tasks_complete = staticmethod(_state_core.all_formal_tasks_complete)
     ChunkReplacement = ChunkReplacement
     ChunkRefinement = ChunkRefinement
-
-    def _current_representation_review_import(self):
-        """Get the function that reads the current representation review."""
-        return solve_representation.current_representation_review
-
-    def _policy_hash_import(self):
-        """Get the function that calculates the verification policy hash."""
-        return solve_contract.policy_hash
-
-    def _queue_representation_review_import(self):
-        """Get the function that requests a representation review."""
-        return solve_representation.queue_representation_review
 
     SCHEMA_VERSION = 6
     PHASES = {"solving", "solution_review", "chunking", "formalizing", "critic", "complete"}
@@ -230,135 +195,6 @@ Lean proof."""
     SOLUTION_STATUSES = {"open", "review", "accepted"}
     FORMAL_STATUSES = {"waiting", "active", "review", "approval_pending", "accepted"}
     _ACTIVE_STRATEGIES = {"registered", "claimed", "paused"}
-    _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-    _ARTIFACT_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
-
-    def state_path(self, forum_dir: 'Path') -> 'Path':
-        return Path(forum_dir) / "solve-state.json"
-
-    def _default_state(self) -> 'dict':
-        return {
-            "schema_version": self.SCHEMA_VERSION,
-            "revision": 0,
-            "run_id": "",
-            "pipeline": "solve",
-            "phase": "solving",
-            "problem_sha256": "",
-            "solution": {
-                "revision": 1,
-                "status": "open",
-                "current_candidate": None,
-                "accepted_candidate": None,
-                "previous_candidate": None,
-                "reopen_reason": "",
-            },
-            "formalization": {
-                "revision": 0,
-                "status": "waiting",
-                "solution_candidate": None,
-                "solution_sha256": "",
-                "main_sha": "",
-                "contract": None,
-                "requirements": [],
-                "review_snapshot": None,
-                "pending_verdict_id": None,
-                "last_round": None,
-            },
-            "informal_tasks": {},
-            "informal_results": {},
-            "review_issues": {},
-            "strategies": {},
-            "findings": {},
-            "obstacles": {},
-            "questions": {},
-            "solution_candidates": {},
-            "formal_tasks": {},
-            "task_yields": {},
-            "worker_tasks": {},
-            "worktree_checkpoints": {},
-            "retired_tasks": {},
-            "refinements": [],
-            "representation_reviews": {},
-            "file_reservations": {},
-            "source_issues": {},
-            "source_repairs": {},
-            "replan_requests": {},
-            "replan": None,
-            "formalization_history": [],
-            "formal_candidates": {},
-            "manifest_repairs": {},
-            "chunking_attempts": [],
-            "critic_verdicts": [],
-            "review_snapshots": {},
-            "events": [],
-        }
-
-    def _read_unlocked(self, forum_dir: 'Path') -> 'dict':
-        path = self.state_path(forum_dir)
-        if not path.exists():
-            return self._default_state()
-        try:
-            state = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            return self._default_state()
-        base = self._default_state()
-        base.update(state)
-        for key in (
-            "informal_tasks", "informal_results", "review_issues",
-            "strategies", "findings", "obstacles", "questions",
-            "solution_candidates", "formal_tasks", "formal_candidates",
-            "review_snapshots", "representation_reviews", "file_reservations",
-            "source_issues", "source_repairs", "replan_requests", "retired_tasks",
-            "task_yields", "worker_tasks", "worktree_checkpoints", "manifest_repairs",
-        ):
-            if not isinstance(base.get(key), dict):
-                base[key] = {}
-        # Early solve-runtime states called these records subgoals. They become
-        # generalized informal tasks on first read without affecting prove state.
-        for task_id, item in (state.get("subgoals") or {}).items():
-            migrated = dict(item)
-            migrated.setdefault("task_id", migrated.pop("subgoal_id", task_id))
-            migrated.setdefault("kind", "subgoal")
-            migrated.setdefault("status", "open")
-            migrated.setdefault("resolved_result", None)
-            base["informal_tasks"].setdefault(task_id, migrated)
-        if not isinstance(base.get("events"), list):
-            base["events"] = []
-        if not isinstance(base.get("chunking_attempts"), list):
-            base["chunking_attempts"] = []
-        if not isinstance(base.get("critic_verdicts"), list):
-            base["critic_verdicts"] = []
-        for key in ("refinements", "formalization_history"):
-            if not isinstance(base.get(key), list):
-                base[key] = []
-        base["task_yields"] = {
-            author: {task_id: record for task_id, record in rows.items() if isinstance(record, dict)}
-            for author, rows in base["task_yields"].items() if isinstance(rows, dict)
-        }
-        base["worktree_checkpoints"] = {
-            self.author_key(author): {task_id: manifest for task_id, manifest in rows.items()
-                                 if isinstance(manifest, dict)}
-            for author, rows in base["worktree_checkpoints"].items()
-            if self.author_key(author) and isinstance(rows, dict)
-        }
-        solution = self._default_state()["solution"]
-        solution.update(base.get("solution") or {})
-        base["solution"] = solution
-        formalization = self._default_state()["formalization"]
-        formalization.update(base.get("formalization") or {})
-        base["formalization"] = formalization
-        for task in base["formal_tasks"].values():
-            candidate_id = task.get("accepted_candidate")
-            candidate = base["formal_candidates"].get(candidate_id, {})
-            merged = candidate.get("status") == "merged"
-            task.setdefault("outputs", ([{"declaration": task["lean_decl"], "file": task["lean_file"]}]
-                                        if task.get("lean_decl") and task.get("lean_file") else []))
-            task.setdefault("representation", {"status": "adopted" if task.get("lean_decl") else "missing",
-                                                "candidate_id": candidate_id if merged else None})
-            task.setdefault("verification", {"status": "verified" if merged and task.get("status") == "complete" else "pending",
-                                              "candidate_id": candidate_id if merged else None})
-            task.setdefault("faithfulness", {"status": "unreviewed", "verdict_id": None})
-        return base
 
     def load_state(self, forum_dir: 'Path') -> 'dict':
         return self._read_unlocked(Path(forum_dir))
@@ -407,102 +243,6 @@ Lean proof."""
         task = state.get("formal_tasks", {}).get(target, {})
         return bool(task and type(task.get("revision")) is int and task["revision"] > 0
                     and strategy.get("task_revision") == task["revision"])
-
-    def report_source_issue(self, forum_dir: 'Path', author: 'str', anchor_ids: 'list[str]',
-                            description: 'str', task_ids: 'list[str] | None' = None) -> 'dict':
-        anchors = self._reference_list(anchor_ids, "anchor_ids")
-        description = self._text(description, "description")
-        with self.transaction(forum_dir) as state:
-            if state["phase"] not in {"chunking", "formalizing", "critic"}:
-                raise ValueError("source issues require an active solve formalization")
-            if set(anchors) - self._known_anchors(state):
-                raise ValueError("unknown source anchors; before freezing use supplied source reference IDs")
-            targets = list(dict.fromkeys(task_ids or []))
-            if set(targets) - state["formal_tasks"].keys():
-                raise ValueError("source issue has unknown formal tasks")
-            for issue in state["source_issues"].values():
-                if (set(issue["anchor_ids"]) == set(anchors)
-                        and issue["description"].casefold() == description.casefold()):
-                    return deepcopy(issue)
-            source = self.formal_source(state)
-            identifier = self._id("source-issue")
-            issue = {"issue_id": identifier, "author": self._text(author, "author", 100),
-                     "anchor_ids": anchors, "task_ids": targets, "description": description,
-                     "source_candidate": source["candidate_id"], "source_sha256": source["sha256"],
-                     "status": "open", "owner": None, "attempts": [], "repair_ids": [],
-                     "created_at": time.time()}
-            state["source_issues"][identifier] = issue
-            self._invalidate_review(state)
-            self._event(state, "source_issue_reported", issue_id=identifier, author=author, task_ids=targets)
-        return deepcopy(issue)
-
-    def ready_source_issues(self, state: 'dict') -> 'list[dict]':
-        source_diagnosis_current = solve_representation.source_diagnosis_current
-        return _state_core.ready_source_issues(source_diagnosis_current, state)
-
-    def finish_source_repair_attempt(self, forum_dir: 'Path', issue_id: 'str', author: 'str',
-                                     attempt_id: 'str', *, error: 'str' = "") -> 'dict':
-        with self.transaction(forum_dir) as state:
-            issue = state["source_issues"].get(issue_id)
-            if not issue:
-                # A concurrent corrected-paper submission can retire this exact
-                # worker between its final existence check and this transaction.
-                # Preserve the archived evidence; never resurrect the old issue.
-                for previous in reversed(state.get("formalization_history", [])):
-                    archived = (previous.get("source_issues") or {}).get(issue_id)
-                    if archived and any(
-                        row.get("attempt_id") == attempt_id
-                        and self.author_key(row.get("author")) == self.author_key(author)
-                        for row in archived.get("attempts", [])
-                    ):
-                        return {**deepcopy(archived), "status": "superseded", "owner": None}
-                raise ValueError("unknown source issue")
-            attempt = next((row for row in issue["attempts"] if row["attempt_id"] == attempt_id), None)
-            if not attempt or self.author_key(attempt["author"]) != self.author_key(author):
-                raise ValueError("unknown source repair attempt/owner")
-            if attempt["status"] != "active":
-                return deepcopy(issue)
-            attempt.update(status="resolved" if issue.get("status") == "resolved" else
-                           "proposed" if self._live_repair_ids(issue) else "failed",
-                           error=self._text(error, "error", required=False), finished_at=time.time())
-            if issue.get("status") not in {"resolved", "unresolved"} and self.author_key(issue.get("owner")) == self.author_key(author):
-                issue.update(status="proposed" if self._live_repair_ids(issue) else "open", owner=None)
-            self._event(state, "source_repair_attempt_finished", issue_id=issue_id, attempt_id=attempt_id,
-                   status=attempt["status"])
-        return deepcopy(issue)
-
-    def submit_source_repair(self, forum_dir: 'Path', author: 'str', issue_id: 'str',
-                             explanation: 'str', evidence: 'str', replacement: 'str' = "",
-                             artifact_id: 'str' = "") -> 'dict':
-        with self.transaction(forum_dir) as state:
-            issue = state["source_issues"].get(issue_id)
-            if not issue or issue["status"] == "resolved":
-                raise ValueError("source issue is unknown or already resolved")
-            if issue.get("owner") and self.author_key(issue["owner"]) != self.author_key(author):
-                raise ValueError(f"source issue is owned by {issue['owner']}")
-            source = self.formal_source(state)
-            body = {"issue_id": issue_id, "author": self._text(author, "author", 100),
-                    "explanation": self._text(explanation, "explanation", 16000),
-                    "evidence": self._text(evidence, "evidence", 16000),
-                    "replacement": self._text(replacement, "replacement", 16000, required=False),
-                    "source_candidate": source["candidate_id"], "source_sha256": source["sha256"]}
-            sha = self.digest(body)
-            existing = next((item for item in state["source_repairs"].values() if item["sha256"] == sha), None)
-            if existing:
-                if existing["repair_id"] in issue.get("rejected_repair_ids", []):
-                    raise ValueError("critic rejected this repair; submit revised evidence or a corrected proposal")
-                return deepcopy(existing)
-            repair = {**body, "repair_id": self._id("source-repair"), "sha256": sha,
-                      "artifact_id": artifact_id, "created_at": time.time()}
-            state["source_repairs"][repair["repair_id"]] = repair
-            issue["repair_ids"].append(repair["repair_id"])
-            issue["status"] = "proposed"
-            self._invalidate_review(state)
-            self._event(state, "source_repair_proposed", issue_id=issue_id, repair_id=repair["repair_id"], author=author)
-            # Evidence is not authority to amend accepted mathematics. A corrected
-            # paper must enter propose_source_fix and the independent solution gate.
-            repair["status"] = "proposal_only"
-        return deepcopy(repair)
 
     def initialize(self, forum_dir: 'Path', problem_sha256: 'str', main_sha: 'str', *, reset: 'bool' = False) -> 'dict':
         if not self._ARTIFACT_SHA_RE.fullmatch(problem_sha256):
@@ -1390,41 +1130,8 @@ Lean proof."""
         return self.load_state(forum_dir)
 
     def _invalidate_formal_tasks(self, state: 'dict', seeds: 'set[str]', *, reason: 'str') -> 'set[str]':
-        """Invalidate representations, including actual kernel meaning dependencies."""
-        invalidate_bindings = solve_contract.invalidate_bindings
-
-        tasks = state["formal_tasks"]
-        affected = self._dependent_closure(tasks, seeds)
-        contract = state["formalization"]["contract"]
-        while True:
-            contract, kernel_affected = invalidate_bindings(contract, affected)
-            expanded = self._dependent_closure(tasks, affected | set(kernel_affected))
-            if expanded == affected:
-                break
-            affected = expanded
-        state["formalization"]["contract"] = contract
-        for task_id in affected & tasks.keys():
-            task = tasks[task_id]
-            self._clear_manifest_repairs(state, task_id, status="superseded")
-            task.setdefault("history", []).append({"revision": task.get("revision", 1),
-                "reason": reason, "timestamp": time.time(), "outputs": deepcopy(task.get("outputs", [])),
-                "representation": deepcopy(task.get("representation")),
-                "verification": deepcopy(task.get("verification")), "faithfulness": deepcopy(task.get("faithfulness")),
-                "accepted_candidate": task.get("accepted_candidate")})
-            task.update(revision=task.get("revision", 1) + 1, status="pending", accepted_candidate=None,
-                        outputs=[], lean_decl="", lean_file="")
-            task["representation"] = {"status": "stale", "candidate_id": None}
-            task["verification"] = {"status": "stale", "candidate_id": None}
-            task["faithfulness"] = {"status": "stale", "verdict_id": None}
-        for candidate in state["formal_candidates"].values():
-            if candidate.get("task_id") in affected and candidate.get("status") in {"submitted", "merging"}:
-                candidate.update(status="superseded", supersession_reason=reason)
-        for strategy in state["strategies"].values():
-            if (strategy.get("phase") == "formalizing" and strategy.get("target") in affected
-                    and strategy.get("status") in self._ACTIVE_STRATEGIES):
-                strategy.update(status="cancelled", cancellation_reason=reason)
-        self._invalidate_review(state)
-        return affected
+        """Invalidate the formal tasks that depend on the selected tasks."""
+        return _state_core._invalidate_informal_tasks(self, solve_contract.invalidate_bindings, state, seeds, reason=reason)
 
     def _adopt_repairs(self, state, spec) -> 'None':
         adopted = {key for row in spec["arguments"] for key in row["repair_ids"]}
@@ -1446,186 +1153,7 @@ Lean proof."""
             self, forum_dir, author, expected_revision, changes, solve=True,
         )
 
-    def initialize_formal_tasks(
-        self, forum_dir: 'Path',
-        chunks: 'list[dict]',
-        *,
-        solution_candidate: 'str',
-        solution_sha256: 'str',
-        main_sha: 'str',
-        requirements: 'list[dict]',
-        contract: 'dict',
-        revalidation: 'dict | None' = None,
-    ) -> 'dict':
-        with self.transaction(forum_dir) as state:
-            if state["phase"] != "chunking":
-                raise ValueError("formal tasks can only be initialized during chunking")
-            source = self.formal_source(state)
-            if source.get("candidate_id") != solution_candidate:
-                raise ValueError("formal task graph does not target the bound formalization source")
-            if source.get("sha256") != solution_sha256:
-                raise ValueError("formal task graph does not match the bound source SHA-256")
-            if not self._FULL_SHA_RE.fullmatch(main_sha):
-                raise ValueError("formalization requires a full main commit")
-            if not chunks:
-                raise ValueError("formalization DAG contains no chunks")
-            ids = [str(chunk.get("id") or "").strip() for chunk in chunks]
-            if any(not item for item in ids) or len(set(ids)) != len(ids):
-                raise ValueError("formalization chunks require unique nonempty ids")
-            tasks = {}
-            declarations = set()
-            refs = self.source_refs(state)
-            for chunk in chunks:
-                task_id = str(chunk["id"])
-                dependencies = [str(item) for item in chunk.get("dependencies", [])]
-                unknown = [item for item in dependencies if item not in ids]
-                if unknown:
-                    raise ValueError(f"task {task_id} has unknown dependencies: {', '.join(unknown)}")
-                lean_decl = str(chunk.get("lean_decl") or "").strip()
-                if not lean_decl:
-                    raise ValueError(f"task {task_id} is missing lean_decl")
-                if lean_decl in declarations:
-                    raise ValueError("formalization chunks require unique lean_decl values")
-                declarations.add(lean_decl)
-                sources = self._reference_list(chunk.get("source_components"), "source_components")
-                if set(sources) - refs:
-                    raise ValueError(f"task {task_id} has unknown source components")
-                tasks[task_id] = {
-                    "task_id": task_id,
-                    "title": str(chunk.get("title") or task_id),
-                    "description": str(chunk.get("summary") or chunk.get("description") or ""),
-                    "lean_decl": lean_decl,
-                    "lean_file": str(chunk.get("lean_file") or ""),
-                    "dependencies": dependencies,
-                    "source_components": sources,
-                    "status": "pending",
-                    "accepted_candidate": None,
-                }
-            remaining = set(tasks)
-            while remaining:
-                ready = {task_id for task_id in remaining
-                         if not (set(tasks[task_id]["dependencies"]) & remaining)}
-                if not ready:
-                    raise ValueError("formalization DAG contains a dependency cycle")
-                remaining -= ready
-            requirements = self._validate_requirements(requirements, tasks, refs)
-            if not isinstance(contract, dict) or not self._ARTIFACT_SHA_RE.fullmatch(str(contract.get("sha256") or "")):
-                raise ValueError("formalization requires a controller-built contract SHA-256")
-            if (contract.get("solution_candidate") != source["candidate_id"]
-                    or contract.get("solution_sha256") != source["sha256"]):
-                raise ValueError("formalization contract does not match the bound supplied source")
-            if not isinstance(contract.get("targets"), dict) or set(contract["targets"]) != declarations:
-                raise ValueError("formalization contract targets must exactly match chunk declarations")
-            if not isinstance(contract.get("environment"), dict):
-                raise ValueError("formalization contract requires its build environment")
-            if "requirements" in contract and self._validate_requirements(contract["requirements"], tasks, refs) != requirements:
-                raise ValueError("requirements ledger differs from the frozen formalization contract")
-            spec = self.normalize_spec(contract.get("spec"), source=source, requirements=requirements, tasks=tasks)
-            if contract.get("spec_sha256") != self.digest(spec):
-                raise ValueError("source specification differs from its frozen digest")
-            self._adopt_repairs(state, spec)
-            old_tasks = state["formal_tasks"]
-            replan = state.get("replan") or {}
-            affected = set(replan.get("request", {}).get("task_ids", []))
-            if replan and not affected:
-                affected = set(old_tasks) | set(tasks)
-            for task_id, task in tasks.items():
-                task["spec_sha256"] = self.task_spec_hash(task, requirements, spec, contract)
-                if task["spec_sha256"] != old_tasks.get(task_id, {}).get("spec_sha256"):
-                    affected.add(task_id)
-            affected |= old_tasks.keys() - tasks.keys()
-            while True:
-                expanded = self._dependent_closure(tasks, affected) | self._dependent_closure(old_tasks, affected)
-                if expanded == affected:
-                    break
-                affected = expanded
-            receipt = revalidation or {}
-            carried = []
-            for task_id, task in tasks.items():
-                old = old_tasks.get(task_id)
-                unchanged = old and task_id not in affected
-                if unchanged and old.get("status") == "complete":
-                    unchanged = (receipt.get("status") == "passed"
-                                 and receipt.get("contract_sha256") == contract["sha256"]
-                                 and receipt.get("main_sha") == main_sha
-                                 and task_id in receipt.get("task_ids", []))
-                if unchanged:
-                    for field in ("revision", "status", "accepted_candidate"):
-                        task[field] = old[field]
-                    if old.get("status") == "complete":
-                        task["revalidation"] = deepcopy(receipt)
-                        carried.append(task_id)
-                else:
-                    affected.add(task_id)
-                    task["revision"] = int((old or {}).get("revision", 0)) + 1
-            # A failed carry-forward invalidates dependents too; no old active branch
-            # may remain current merely because its own declaration text is unchanged.
-            affected = self._dependent_closure(tasks, affected)
-            for task_id in affected & tasks.keys():
-                task = tasks[task_id]
-                task.update(revision=int(old_tasks.get(task_id, {}).get("revision", 0)) + 1,
-                            status="pending", accepted_candidate=None)
-                task.pop("revalidation", None)
-            carried = [task_id for task_id in carried if task_id not in affected]
-            revision = int(state["formalization"].get("revision", 0)) + 1
-            state["formal_tasks"] = tasks
-            for candidate in state["formal_candidates"].values():
-                if not self.candidate_is_current(state, candidate) and candidate.get("status") in {"submitted", "merging"}:
-                    candidate.update(status="superseded", supersession_reason="formal task revision changed")
-            for strategy in state["strategies"].values():
-                if (strategy.get("phase") == "formalizing"
-                        and (strategy.get("target") in affected or not strategy.get("target"))
-                        and strategy.get("status") in self._ACTIVE_STRATEGIES):
-                    strategy.update(status="cancelled", cancellation_reason="formal task revision changed")
-            state["formalization"] = {
-                "revision": revision,
-                "status": "active",
-                "solution_candidate": solution_candidate,
-                "solution_sha256": solution_sha256,
-                "main_sha": main_sha,
-                "requirements": deepcopy(requirements),
-                "contract": deepcopy(contract),
-                "spec": spec,
-                "review_snapshot": None,
-                "pending_verdict_id": None,
-            }
-            state["phase"] = "formalizing"
-            if replan:
-                replan.update(status="complete", affected_tasks=sorted(affected), carried_tasks=carried)
-                state["replan_requests"][replan["request_id"]]["status"] = "complete"
-            self._event(state, "formalization_initialized", formalization_revision=revision,
-                   tasks=ids, solution_candidate=solution_candidate, affected_tasks=sorted(affected), carried_tasks=carried)
-        return self.load_state(forum_dir)
-
-    def submission_blockers(self, state: 'dict', task_id: 'str', stage: 'str' = "complete", *,
-                            outputs: 'list[dict] | None' = None) -> 'list[dict]':
-        """Prospective submission constraints, not general proof-search readiness.
-
-    Inline obligations belonging to the candidate itself are satisfied only
-    provisionally here; the subsequent kernel check still has to verify it.
-    Whole-project accounting gates only the candidate that would finish it.
-    """
-        output_manifest_blockers = solve_contract.output_manifest_blockers
-        prerequisite_blockers = solve_contract.prerequisite_blockers
-        return _state_core.submission_blockers(
-            output_manifest_blockers, prerequisite_blockers, state, task_id, stage, outputs=outputs,
-        )
-
-    _manifest_repair_context = _state_core._manifest_repair_context
-
-    def reconcile_rejected_representations(self, forum_dir: 'Path') -> 'dict':
-        """Controller-only recovery of persisted rejection; no proof or review rerun."""
-        current_representation_review = solve_representation.current_representation_review
-        return _state_core.reconcile_rejected_representations(self, current_representation_review, forum_dir)
-
-    task_ready = _state_core.task_ready
-
-    def _attempt_progress(self, state: 'dict', author: 'str', task_id: 'str') -> 'str':
-        reservations = solve_spec.reservations
-        representation_snapshot = solve_representation.snapshot
-        return _state_core._attempt_progress(
-            self, reservations, representation_snapshot, state, author, task_id,
-        )
+    initialize_formal_tasks = _state_core.initialize_formal_tasks
 
     def _task_strategies(self, state: 'dict', task_id: 'str') -> 'list[dict]':
         return [row for row in state.get("strategies", {}).values()
@@ -1642,201 +1170,11 @@ Lean proof."""
                 "assistants": sorted({name for row in strategies for name in row.get("assistants", [])}),
                 "strategy_ids": [row["strategy_id"] for row in strategies]}
 
-    def submit_formal_candidate(
-        self, forum_dir: 'Path',
-        strategy_id: 'str',
-        author: 'str',
-        task_id: 'str',
-        commit_sha: 'str',
-        base_main_sha: 'str',
-        diff_sha256: 'str',
-        *,
-        notes: 'str' = "",
-        supersedes: 'str' = "",
-        stage: 'str' = "complete",
-        outputs: 'list[dict] | None' = None,
-        representation_observation: 'dict | None' = None,
-        failure_observation: 'dict | None' = None,
-        changed_paths: 'list[str] | None' = None,
-        deleted_paths: 'list[str] | None' = None,
-        obsolete_files: 'list[dict] | None' = None,
-        inventory_observation: 'dict | None' = None,
-        submission_context: 'dict | None' = None,
-    ) -> 'dict':
-        solve_files = solve_spec
-        return _state_core.submit_formal_candidate(
-            self, solve_files, 'solve',
-            forum_dir, strategy_id, author, task_id, commit_sha, base_main_sha, diff_sha256, notes=notes,
-            supersedes=supersedes, stage=stage, outputs=outputs,
-            representation_observation=representation_observation, failure_observation=failure_observation,
-            changed_paths=changed_paths, deleted_paths=deleted_paths, obsolete_files=obsolete_files,
-            inventory_observation=inventory_observation, submission_context=submission_context,
-        )
-
-    begin_formal_merge = _state_core.begin_formal_merge
-
-    def finish_formal_merge(
-        self, forum_dir: 'Path',
-        candidate_id: 'str',
-        *,
-        success: 'bool',
-        main_sha: 'str' = "",
-        error: 'str' = "",
-        build: 'dict | None' = None,
-        verification: 'dict | None' = None,
-        proposed_contract: 'dict | None' = None,
-        failure_kind: 'str' = "",
-        failure_main_sha: 'str' = "",
-        blockers: 'list[dict] | None' = None,
-        failure_context: 'dict | None' = None,
-    ) -> 'dict':
-        """Check the evidence and record the result of a merge."""
-        return _state_core.finish_formal_merge(
-            self, forum_dir, candidate_id, formal_obstacles_only=True, success=success,
-            main_sha=main_sha, error=error, build=build, verification=verification,
-            proposed_contract=proposed_contract, failure_kind=failure_kind, failure_main_sha=failure_main_sha,
-            blockers=blockers, failure_context=failure_context,
-        )
-
-    def _validate_snapshot_binding(self, state: 'dict', report: 'dict', *, require_passed: 'bool') -> 'None':
-        policy_hash = solve_contract.policy_hash
-        representation_snapshot = solve_representation.snapshot
-        return _state_core._validate_snapshot_binding(
-            self, policy_hash, representation_snapshot, state, report, require_passed=require_passed,
-        )
-
-    def record_review_snapshot(self, forum_dir: 'Path', report: 'dict') -> 'dict':
-        """Record controller checks; this internal API is not exposed to workers via MCP."""
-        return _state_core.source_record_review_snapshot(self, forum_dir, report)
-
-    def submit_critic_verdict(
-        self, forum_dir: 'Path',
-        author: 'str',
-        verdict: 'str',
-        summary: 'str',
-        *,
-        review: 'dict',
-        reopen_tasks: 'list[str] | None' = None,
-        evidence: 'str' = "",
-        representation_repairs: 'list[dict] | None' = None,
-    ) -> 'dict':
-        verdict = verdict.strip().casefold()
-        if verdict not in {"approved", "lean_reopen", "reopen_solving"}:
-            raise ValueError("verdict must be approved, lean_reopen, or reopen_solving")
-        review = self.SemanticReview.model_validate(review).model_dump()
-        if representation_repairs is not None and not isinstance(representation_repairs, list):
-            raise ValueError("representation_repairs must be a list")
-        repairs = [self.RepresentationRepairRequest.model_validate(row).model_dump()
-                   for row in representation_repairs or []]
-        for repair in repairs:
-            repair["task_id"] = self._text(repair["task_id"], "repair task_id")
-            repair["reason"] = self._text(repair["reason"], "representation repair reason")
-        repairs.sort(key=lambda row: row["task_id"])
-        with self.transaction(forum_dir) as state:
-            if state["phase"] != "critic" or state["formalization"].get("status") != "review":
-                raise ValueError("critic verdicts are only accepted during critic")
-            report = self._current_snapshot(state, review["snapshot_id"], require_passed=verdict == "approved")
-            self._validate_semantic_review(state, review, approved=verdict == "approved", author=author)
-            task_ids = list(dict.fromkeys(reopen_tasks or []))
-            if repairs:
-                if verdict != "lean_reopen" or (state["formalization"].get("contract") or {}).get("version") != 3:
-                    raise ValueError("representation repairs require lean_reopen with a version 3 source contract")
-                repair_tasks = [row["task_id"] for row in repairs]
-                if len(set(repair_tasks)) != len(repair_tasks) or set(repair_tasks) - set(task_ids):
-                    raise ValueError("representation repairs require unique tasks explicitly listed in reopen_tasks")
-            if verdict == "approved" and task_ids:
-                raise ValueError("approved verdict cannot reopen formal tasks")
-            if verdict == "lean_reopen":
-                if not task_ids:
-                    raise ValueError("lean_reopen requires at least one formal task")
-                unknown = [item for item in task_ids if item not in state["formal_tasks"]]
-                if unknown:
-                    raise ValueError("unknown reopen tasks: " + ", ".join(unknown))
-            item = {
-                "verdict_id": self._id("verdict"),
-                "author": self._text(author, "author", 100),
-                "verdict": verdict,
-                "summary": self._text(summary, "summary"),
-                "reopen_tasks": task_ids,
-                "evidence": self._text(evidence, "evidence", 4000, required=False),
-                "review": review,
-                "snapshot_id": report["snapshot_id"],
-                "snapshot_sha256": self._report_digest(report),
-                "requirements_sha256": self._report_digest(state["formalization"]["requirements"]),
-                "main_sha": state["formalization"].get("main_sha", ""),
-                "timestamp": time.time(),
-            }
-            state["critic_verdicts"].append(item)
-            if repairs:
-                item["representation_repairs"] = repairs
-            if verdict == "approved":
-                state["formalization"]["status"] = "approval_pending"
-                state["formalization"]["pending_verdict_id"] = item["verdict_id"]
-            elif verdict == "lean_reopen":
-                for entry in review["repair_reviews"]:
-                    if entry["status"] != "fail":
-                        continue
-                    repair = state["source_repairs"][entry["repair_id"]]
-                    issue = state["source_issues"][repair["issue_id"]]
-                    issue.update(status="open", owner=None, review_feedback=entry["rationale"])
-                    issue["rejected_repair_ids"] = sorted(set(issue.get("rejected_repair_ids", [])) | {entry["repair_id"]})
-                    self._event(state, "source_repair_rejected", issue_id=issue["issue_id"],
-                           repair_id=entry["repair_id"], verdict_id=item["verdict_id"])
-                reopened = set(task_ids)
-                while True:
-                    dependents = {task_id for task_id, task in state["formal_tasks"].items()
-                                  if set(task.get("dependencies", [])) & reopened}
-                    if dependents <= reopened:
-                        break
-                    reopened |= dependents
-                item["reopened_tasks"] = sorted(reopened)
-                # Identical feedback on a new snapshot is not a fresh approach.
-                # Bind only substantive review content, never verdict IDs or time.
-                feedback = {
-                    "summary": item["summary"], "evidence": item["evidence"],
-                    "reopen_tasks": sorted(task_ids), "scope_rationale": review["scope_rationale"],
-                    "requirements": sorted(review["requirements"], key=lambda row: row["requirement_id"]),
-                    "repair_reviews": sorted(review["repair_reviews"], key=lambda row: row["repair_id"]),
-                }
-                if repairs:
-                    feedback["representation_repairs"] = repairs
-                feedback_sha256 = self.digest(feedback)
-                for task_id in reopened:
-                    task = state["formal_tasks"][task_id]
-                    accepted = task.get("accepted_candidate")
-                    incremental = state["formalization"]["contract"].get("version") == 3
-                    if accepted in state["formal_candidates"] and not incremental:
-                        state["formal_candidates"][accepted]["status"] = "superseded"
-                    task["status"] = "pending"
-                    if not incremental:
-                        task["accepted_candidate"] = None
-                    task["faithfulness"] = {"status": "changes_requested", "verdict_id": item["verdict_id"],
-                                            "feedback_sha256": feedback_sha256}
-                for strategy in state["strategies"].values():
-                    if (strategy.get("phase") == "formalizing" and strategy.get("target") in reopened
-                            and strategy.get("status") in self._ACTIVE_STRATEGIES):
-                        strategy["status"] = "cancelled"
-                self._invalidate_review(state)
-                state["formalization"]["status"] = "active"
-                state["phase"] = "formalizing"
-                for repair in repairs:
-                    self._record_manifest_repair(state, repair["task_id"], [{
-                        "code": "critic_representation_repair", "task_ids": [repair["task_id"]],
-                        "prerequisite_id": "", "deterministic": False, "message": repair["reason"],
-                        "required_action": "Inspect the cited representation; explicitly refine it if necessary, "
-                                           "then submit retained or corrected proof code for normal verification.",
-                    }], origin="critic", kind=repair["kind"], evidence={
-                        "snapshot_id": report["snapshot_id"], "snapshot_sha256": item["snapshot_sha256"],
-                        "verdict_id": item["verdict_id"],
-                    })
-            else:
-                self._reopen_solution_in_tx(state, author, summary)
-            self._event(state, "critic_verdict", verdict_id=item["verdict_id"], author=author,
-                   verdict=verdict, reopen_tasks=task_ids)
-        return {"verdict": item, "state": self.load_state(forum_dir)}
+    submit_critic_verdict = _state_core.submit_critic_verdict
 
 
 solve_state = State()
+Spec.state = solve_state
 
 
 class JobCancelled(ValueError):
@@ -1851,58 +1189,14 @@ class Workspace(workspace.Workspace):
     """Run project jobs and inspect the Lean workspace for Solve."""
 
     PIPELINE = "solve"
+    inspector = Path(__file__).with_name("source_workspace.lean")
     __file__ = __file__
     subprocess = subprocess
     workspace = workspace
-    _directory = staticmethod(workspace._directory)
-    _read = staticmethod(workspace._read)
-    _write = staticmethod(workspace._write)
-    compiled_identity = staticmethod(workspace.compiled_identity)
-    compiled_receipt_current = staticmethod(workspace.compiled_receipt_current)
-    lookup = staticmethod(workspace.lookup)
     JobCancelled = JobCancelled
     CacheUnavailable = CacheUnavailable
 
     _cancellation: 'ContextVar[Event | None]' = ContextVar("solve_job_cancellation", default=None)
-
-    def run(
-        self, project_root: 'Path',
-        args: 'list[str]',
-        *,
-        cwd: 'Path | None' = None,
-        owner: 'str' = "Unity",
-        task_id: 'str' = "",
-        serialize_build: 'bool' = False,
-        timings: 'dict | None' = None,
-        passthrough_stdio: 'bool' = False,
-        input: 'str | None' = None,
-    ) -> 'subprocess.CompletedProcess':
-        """Run one registered job with the cancellation state of this pipeline."""
-        return self.workspace.run(
-            self, project_root, args, cwd=cwd, owner=owner, task_id=task_id,
-            serialize_build=serialize_build, timings=timings, passthrough_stdio=passthrough_stdio, input=input,
-        )
-
-    def publish(self, root: 'Path', key: 'str', report: 'dict', before: 'dict | None') -> 'dict | None':
-        """Save the solve report if the input hashes agree."""
-        return self.workspace.publish("solve", CacheUnavailable, root, key, report, before)
-
-    def compiled_receipt(self, root: 'Path', identity: 'dict | None') -> 'dict | None':
-        """Store the list of compiled inputs for solve."""
-        return self.workspace.compiled_receipt("solve", root, identity)
-
-    def _executable(self, root: 'Path', *, timings: 'dict | None' = None) -> 'Path':
-        """Get the native inspector for the local Lean source file."""
-        return self.executable(
-            root, Path(__file__).with_name("solve_workspace.lean"), name="workspace",
-            link_args=("-lLake",), timings=timings,
-        )
-
-    def discover(self, root: 'Path', files: 'list[str]', *, executable: 'Path | None' = None) -> 'dict':
-        """Use the Lake configuration to map Lean files to module names."""
-        root = Path(root).resolve()
-        executable = executable if executable is not None else self._executable(root)
-        return self.workspace.discover(self._run, root, files, executable)
 
 
 solve_workspace = Workspace()
@@ -1912,14 +1206,8 @@ class ContractEnvironmentError(ValueError):
     """Dependency inspection failed; another chunking attempt cannot repair it."""
 
 
-class ContractInspectionError(ValueError):
-    """Kernel diagnostic with exact failed witness names, not parsed prose."""
-
-    def __init__(self, message: 'str', declaration_errors: 'list[dict] | None' = None,
-                 project_declarations: 'list[dict] | None' = None):
-        super().__init__(message)
-        self.declaration_errors = declaration_errors or []
-        self.project_declarations = project_declarations or []
+class ContractInspectionError(_contract_core.ContractInspectionError):
+    """Report the declaration errors for this pipeline."""
 
 
 class Contract(_contract_core.SourceContract):
@@ -1934,7 +1222,7 @@ class Contract(_contract_core.SourceContract):
     state = solve_state
     PIPELINE = "solve"
     __file__ = __file__
-    inspector = Path(__file__).with_name("solve_contract.lean")
+    inspector = Path(__file__).with_name("source_contract.lean")
     artifacts = artifacts
     solve_cache = solve_workspace
     jobs = solve_jobs = solve_workspace
@@ -1955,7 +1243,7 @@ class Contract(_contract_core.SourceContract):
         """Bind reuse to the current solve checking implementation."""
         directory = Path(__file__).parent
         policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
-            "solve.py", "solve_contract.lean", "solve_workspace.lean", "core/contract.py",
+            "solve.py", "source_contract.lean", "source_workspace.lean", "core/contract.py",
             "core/spec.py", "core/runtime.py", "core/state.py", "core/workspace.py",
         )}
         return self.digest(policy)
@@ -1989,6 +1277,7 @@ class Contract(_contract_core.SourceContract):
 
 
 solve_contract = Contract()
+State.contract = solve_contract
 
 
 class _UnsuccessfulTurnError(RuntimeError):
@@ -2007,20 +1296,9 @@ class FormalSpawn(_spawn_core.FormalSpawn):
     """Start Solve formalization agents with separate process environments. Give each agent only its
 own credentials."""
 
-    json = json
     PIPELINE = "solve"
     __file__ = __file__
     __name__ = __name__
-    asyncio = asyncio
-    os = os
-    sys = sys
-    tempfile = tempfile
-    Path = Path
-    _idle_guard = staticmethod(_spawn_core._idle_guard)
-    _max_retries = staticmethod(_spawn_core._max_retries)
-    _process_group_wrapper = staticmethod(_spawn_core._process_group_wrapper)
-    _retry_sleep = staticmethod(_spawn_core._retry_sleep)
-    _worktree_prompt = staticmethod(_spawn_core._worktree_prompt)
     _UnsuccessfulTurnError = _UnsuccessfulTurnError
     _CompletionCallbackError = _CompletionCallbackError
 
@@ -2029,101 +1307,29 @@ own credentials."""
         return solve_formal_orchestrator.claude_worktree_options
 
     _console = Console()
-    CompletionCallback = Callable[[str | None], Awaitable[str | None]]
-
-    # ── env (per-agent, never global) ──────────────────────────────────────────────
+    CompletionCallback = _spawn_core.CompletionCallback
 
     _SOLVE_MCP_ENV_KEYS = (
-        "PATH",
-        "UNITY_REAL_LAKE",
-        "UNITY_SOLVE_PROJECT_ROOT",
-        "UNITY_SOLVE_TASK_ID",
-        "UNITY_SOLVE_PROFILE",
-        "UNITY_SOLVE_DRAFT_PATH",
-        "UNITY_AGENT_NAME",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
+        "PATH", "UNITY_REAL_LAKE", "UNITY_SOLVE_PROJECT_ROOT", "UNITY_SOLVE_TASK_ID",
+        "UNITY_SOLVE_PROFILE", "UNITY_SOLVE_DRAFT_PATH",
+        *_spawn_core.WORKER_ENV_KEYS,
     )
 
     def solve_mcp_with_runtime_env(
         self, servers: dict, environ: Mapping[str, str],
     ) -> dict:
-        """Bind solve's local Lean MCP server to a worker's non-secret runtime.
+        """Pass only the permitted worker variables to the local Lean server."""
+        return _spawn_core.lean_mcp_env(self._SOLVE_MCP_ENV_KEYS, servers, environ)
 
-    Stdio SDKs may inherit the guarded PATH without its companion variables.
-    Copy only the local server mapping and its env; never forward the whole
-    worker environment (which contains credentials) or alter shared mappings.
-    """
-        lean = servers.get("lean-lsp")
-        if not lean or not lean.get("command"):
-            return servers
-        server_env = {
-            key: value for key, value in (lean.get("env") or {}).items()
-            if key not in self._SOLVE_MCP_ENV_KEYS
-        }
-        server_env.update({key: environ[key] for key in self._SOLVE_MCP_ENV_KEYS if key in environ})
-        return {**servers, "lean-lsp": {**lean, "env": server_env}}
-
-    # ── stream helpers ──────────────────────────────────────────────────────────────
-
-    # Transient API failures are retried; the cap follows the MAX_ATTEMPTS env flag
-    # (blank/unset = retry indefinitely). Rate limits get a short backoff; other
-    # failures (overloads, dead providers) wait longer between attempts.
-
-    # Signatures of permanent failures (dead CLI, bad/exhausted credentials): retrying
-    # these forever just burns wall-clock — give up after two attempts regardless of
-    # the MAX_ATTEMPTS-driven cap for transient errors.
-
-    def _give_up(self, exc, attempt: int) -> bool:
-        return _spawn_core._give_up(self, exc, attempt)
-
-    # Last-run accounting per agent name, harvested by spawn() into .unity/logs/run.jsonl
-    # so benchmark runs can compare cost across rosters.
     _last_run_stats: dict[str, dict] = {}
-
-    # Per-agent buffer assembling streamed token deltas into whole log lines.
     _delta_buf: dict[str, str] = {}
 
-    def _stop_requested(self, cwd) -> bool:
-        """Safe stop: .unity/stop-requested asks agents to end after the current stream item."""
-        from .config import find_unity_dir
-        u = find_unity_dir(Path(cwd))
-        return u is not None and (u / "stop-requested").exists()
+    _write_codex_config = staticmethod(_spawn_core._source_write_codex_config)
 
-    # ── backends ────────────────────────────────────────────────────────────────────
-
-    def _write_codex_config(self, home: Path, agent: Agent, mcp_servers: dict,
-                            writable_roots: tuple[Path, ...] = ()) -> str | None:
-        """Seed CODEX_HOME/config.toml with a custom provider (if base_url), MCP servers,
-    and workspace-write sandbox tuning. Returns the provider id to pass as
-    model_provider, or None for the default openai provider."""
-        return _spawn_core._source_write_codex_config(home, agent, mcp_servers, writable_roots)
-
-    # codex >=0.117 does not expose MCP tools to custom Responses-API providers
-    # (openai/codex#19871, #23186, #26977) — codex agents call them via `unity mcp` instead.
-    _SOLVE_CODEX_MCP_NOTE = (
-        "\n\nIMPORTANT — solve MCP tools on this backend: your model does NOT receive MCP tools "
-        "natively. Every solve Forum, Lean, Axle, and Aristotle tool in this prompt is called "
-        "through the shell:\n"
-        "    unity mcp <server> <tool> '<json-args>'\n"
-        "Examples:\n"
-        "    unity mcp unity-forum solve_brief '{\"author\": \"<your agent name>\"}'\n"
-        "    unity mcp unity-forum register_strategy '{\"target\": \"formal-task-id\", \"author\": \"<you>\", \"description\": \"...\", \"strategy_family\": \"core_method\"}'\n"
-        "    unity mcp unity-forum claim_strategy '{\"strategy_id\": \"strategy-...\", \"author\": \"<you>\"}'\n"
-        "    unity mcp unity-forum finalize_formalization '{\"strategy_id\": \"strategy-...\", \"task_id\": \"formal-task-id\", \"author\": \"<you>\"}'\n"
-        "    unity mcp lean-lsp lean_goal '{\"file_path\": \"...\", \"line\": 12}'\n"
-        "Servers: unity-forum (solve tools), lean-lsp, axle and aristotle when configured. Read "
-        "every tool instruction in this prompt as 'run it via unity mcp'. The solve Forum contract "
-        "is not optional on this backend. Use `target`, never prove's `decl` argument, when "
-        "registering an solve strategy. Only call tools exposed for your current phase.\n"
-    )
+    _SOLVE_CODEX_MCP_NOTE = _spawn_core.formal_mcp_note("solve", native=False)
 
     def _codex_mcp_note(self, profile: str, phase: str | None = None) -> str:
-        return _spawn_core._codex_mcp_note(
-            self._SOLVE_CODEX_MCP_NOTE, 'solve',
-            profile, phase,
-        )
+        return _spawn_core._codex_mcp_note(self._SOLVE_CODEX_MCP_NOTE, "solve", profile, phase)
 
     async def codex_spawner(self, agent: Agent, system_prompt: str, prompt: str, cwd: Path,
                             mcp_servers: dict, *, permission: str = "bypassPermissions",
@@ -2147,17 +1353,13 @@ own credentials."""
                                   own_process_group: bool = False,
                                   mcp_profile: str = "solve",
                                   on_normal_completion: CompletionCallback | None = None) -> str | None:
-        """Google Antigravity backend: drives the user's installed `agy` CLI in print mode
-    (subscription auth; serves both the Gemini pool and the Claude/GPT pool). MCP tools
-    reach the model through the `unity mcp` shell bridge, like codex."""
+        """Run the Antigravity command with the worker settings."""
         return await _spawn_core.antigravity_spawner(
             self, 'SOLVE', agent, system_prompt, prompt, cwd, mcp_servers, permission=permission,
             idle_timeout=idle_timeout, subagents=subagents, env_overrides=env_overrides,
             own_process_group=own_process_group, mcp_profile=mcp_profile,
             on_normal_completion=on_normal_completion,
         )
-
-    # ── dispatch ──────────────────────────────────────────────────────────────────
 
     def _solve_external_tools_prompt(self, mcp_servers: dict) -> str:
         """Describe configured formalizing tools without exposing credentials."""
@@ -2194,27 +1396,17 @@ class ChunkingWorkspace:
     preserve: 'bool' = False
 
 
-class FormalOrchestrator:
+class FormalOrchestrator(_command_core.Orchestrator):
     """Prepare worker sessions, access rules and draft plans for Solve."""
 
+    PIPELINE = "solve"
     uuid = uuid
     __file__ = __file__
     library = library
-    draft = staticmethod(_command_core.draft)
-    load_prompt = staticmethod(_shared_orchestrator.load_prompt)
-    mark_done = staticmethod(_shared_orchestrator.mark_done)
-    mark_phase = staticmethod(_shared_orchestrator.mark_phase)
-    resume_point = staticmethod(_shared_orchestrator.resume_point)
-    stop_requested = staticmethod(_shared_orchestrator.stop_requested)
-    toposort = staticmethod(_shared_orchestrator.toposort)
     solve_mcp_with_runtime_env = solve_formal_spawn.solve_mcp_with_runtime_env
     spawn = solve_formal_spawn.spawn
     ChunkingWorkspace = ChunkingWorkspace
     _console = Console()
-
-    def load_role_prompt(self, name: str) -> str:
-        """Optional work roles are not phase transitions (nor shell-MCP profile changes)."""
-        return _command_core.load_role_prompt(self, 'solve', name)
 
     def build_solve_formal_mcp(self, paths, profile: str) -> dict:
         """MCP servers for one formalization role within ``unity solve``.
@@ -2252,9 +1444,10 @@ class FormalOrchestrator:
         # in spawn() using their own runtime overrides instead of controller values.
         return self.solve_mcp_with_runtime_env(servers, os.environ)
 
-    def _preamble(self, agent, roster, ranking=None, *, icrl_enabled=False) -> str:
-        """Describe the roles of the workers."""
-        return _command_core._preamble(agent, roster, ranking, icrl_enabled=icrl_enabled)
+    @staticmethod
+    def _forum_server():
+        from .forum import solve_server
+        return solve_server
 
     async def dispatch(
         self, agents, roster, base_prompt, task, cwd, mcp, *,
@@ -2262,60 +1455,11 @@ class FormalOrchestrator:
         brief_provider=None, log_context=None, mcp_profile="solve",
         on_normal_completion=None, env_overrides=None,
     ):
-        """Launch solve agents with its own backend and compact Forum state."""
-        def agent_cwd(agent):
-            return cwd[agent.name] if isinstance(cwd, dict) else cwd
-
-        any_cwd = next(iter(cwd.values())) if isinstance(cwd, dict) else cwd
-        if self.stop_requested(any_cwd):
-            self._console.print("[yellow]stop requested — skipping phase[/yellow]")
-            return []
-
-        context = self.library.library_context()
-        full = base_prompt + "\n\n" + self.load_prompt(tools_prompt)
-        if context:
-            full += "\n\n" + context
-        subagents = self.library.library_subagents()
-
-        def brief(agent):
-            if os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off":
-                return ""
-            try:
-                if brief_provider is not None:
-                    text = brief_provider(agent.name)
-                else:
-                    from .config import find_unity_dir
-                    from .forum import solve_server
-                    unity = find_unity_dir(Path(any_cwd))
-                    if unity is None:
-                        return ""
-                    solve_server.configure(
-                        unity.resolve() / "forum", unity.resolve().parent,
-                        (env_overrides or {}).get("UNITY_SOLVE_PROFILE")
-                        or (log_context or {}).get("phase", "chunking"),
-                    )
-                    text = solve_server.solve_brief(agent.name)
-                return (
-                    f"\nWorkspace brief (live state — refresh anytime with solve_brief):\n{text}\n"
-                    if text else ""
-                )
-            except Exception:
-                return ""
-
-        async def spawn_one(agent):
-            return await self.spawn(
-                agent, self._preamble(agent, roster) + brief(agent) + full, task,
-                agent_cwd(agent), mcp, subagents=subagents,
-                log_context=log_context, mcp_profile=mcp_profile,
-                on_normal_completion=on_normal_completion,
-                env_overrides=env_overrides,
-            )
-
-        results = await asyncio.gather(*(spawn_one(agent) for agent in agents), return_exceptions=True)
-        for agent, result in zip(agents, results):
-            if isinstance(result, Exception):
-                self._console.print(f"[red]agent {agent.name} failed: {result!r}[/red]")
-        return results
+        """Start the selected workers with the settings for this pipeline."""
+        return await self._dispatch(
+            agents, roster, base_prompt, task, cwd, mcp, tools_prompt, brief_provider,
+            log_context, mcp_profile, on_normal_completion, env_overrides,
+        )
 
     def claude_worktree_options(self, cwd: Path, writable_roots: tuple[Path, ...]) -> dict:
         """Return SDK options without changing user settings or launching a model."""
@@ -2358,182 +1502,24 @@ class Representation(_representation_core.Representation):
 
     @lru_cache(maxsize=1)
     def _policy_hash(self) -> 'str':
-        root = Path(__file__).parent
-        files = (root / "core/representation.py", root / "core/spec.py",
-                 Path(__file__),
-                 root / "prompts/solve/REPRESENTATION_REVIEW.md",
-                 root / "prompts/SOLVE_REPRESENTATION_REVIEW_TOOLS.md",
-                 root / "prompts/solve/SOURCE_REPAIR.md")
-        return self._state().digest({path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
+        return self._review_hash(Path(__file__))
 
     def current_representation_review(self, state: 'dict', task_id: 'str') -> 'dict | None':
         return _representation_core.current_representation_review(self, state, task_id)
 
-    def submit_representation_review(self, forum_dir: 'Path', author: 'str', task_id: 'str', review: 'dict') -> 'dict':
-        module = self._state()
-        evidence = self.RepresentationReview.model_validate(review).model_dump()
-        with module.transaction(forum_dir) as state:
-            if state.get("phase") != "formalizing":
-                raise ValueError("representation review requires the active formalizing runtime")
-            payload = self.representation_review_input(state, task_id)
-            if payload is None or payload["input_sha256"] != evidence["input_sha256"]:
-                raise ValueError("representation review is stale; inspect the current exact input")
-            record = state.get("representation_reviews", {}).get(evidence["input_sha256"])
-            if (record and record.get("status") in {"aligned", "encoding_error", "source_issue", "uncertain"}
-                    and record.get("review") == evidence
-                    and module.author_key(record.get("reviewer")) == module.author_key(author)):
-                return deepcopy(record)
-            if (not record or record["status"] != "reviewing"
-                    or module.author_key(record.get("owner")) != module.author_key(author)):
-                raise ValueError("representation review is not owned by this worker")
-            anchors = {row["id"] for row in payload["anchors"]}
-            if set(evidence["checked_anchor_ids"]) != anchors or len(evidence["checked_anchor_ids"]) != len(anchors):
-                raise ValueError("representation review must cover the exact source anchors")
-            record.update(status=evidence["verdict"], owner=None, review=evidence, reviewer=author,
-                          finished_at=time.time())
-            record["attempts"][-1].update(status="submitted", finished_at=time.time())
-            if evidence["verdict"] == "encoding_error":
-                module._invalidate_formal_tasks(state, {task_id}, reason="Encoding review: " + evidence["rationale"])
-            elif evidence["verdict"] == "source_issue":
-                record["issue_id"] = self._source_issue(state, author, task_id, sorted(anchors),
-                    evidence["rationale"] + "\nEvidence: " + evidence["evidence"], evidence["input_sha256"])
-                diagnosis = self.source_diagnosis_current(state, record["issue_id"])
-                if diagnosis and diagnosis["verdict"] == "false_alarm":
-                    # Repeating an already diagnosed report is inconclusive review,
-                    # not new source work. Only new critic guidance can retry it.
-                    record["status"] = "uncertain"
-            module._invalidate_review(state)
-            module._event(state, "representation_review_submitted", task_id=task_id,
-                          input_sha256=evidence["input_sha256"], verdict=evidence["verdict"], author=author)
-            return deepcopy(record)
-
-    def submit_source_diagnosis(self, forum_dir: 'Path', author: 'str', issue_id: 'str', review: 'dict') -> 'dict':
-        module = self._state()
-        evidence = self.SourceDiagnosis.model_validate(review).model_dump()
-        with module.transaction(forum_dir) as state:
-            issue = state.get("source_issues", {}).get(issue_id)
-            if not issue:
-                raise ValueError("source issue is unknown or already resolved")
-            if issue.get("diagnosis", {}).get("input_sha256") == evidence["input_sha256"] and all(
-                    issue["diagnosis"].get(key) == value for key, value in evidence.items()):
-                return deepcopy(issue)
-            if issue["status"] == "resolved":
-                raise ValueError("source issue is already resolved")
-            if evidence["input_sha256"] != self.source_diagnosis_input(state, issue_id)["input_sha256"]:
-                raise ValueError("source diagnosis is stale; inspect the current issue and encoding")
-            if module.author_key(issue.get("owner")) != module.author_key(author):
-                raise ValueError("source diagnosis requires the current source-repair owner")
-            issue["diagnosis"] = {**evidence, "author": author, "created_at": time.time()}
-            if evidence["verdict"] in {"false_alarm", "encoding_error"}:
-                if evidence["verdict"] == "encoding_error":
-                    targets = set(issue.get("task_ids") or state["formal_tasks"])
-                    if targets:
-                        module._invalidate_formal_tasks(state, targets, reason="Source diagnosis: " + evidence["evidence"])
-                issue.update(status="resolved", owner=None, resolution=evidence["verdict"], resolved_at=time.time())
-                if evidence["verdict"] == "false_alarm":
-                    for task_id in state.get("formal_tasks", {}):
-                        record = self.current_representation_review(state, task_id)
-                        if record and record.get("issue_id") == issue_id:
-                            self.queue_representation_review(state, task_id)
-            # A paper defect is not permission to change the formalization's source.
-            # The repair worker must propose corrected paper bytes through the
-            # independent solution gate, or explicitly reopen informal solving.
-            module._invalidate_review(state)
-            module._event(state, "source_issue_diagnosed", issue_id=issue_id, author=author, verdict=evidence["verdict"])
-            return deepcopy(issue)
-
     async def representation_review_turn(self, agent, roster, paths, task_id: 'str',
                                          *, interrupt_event: 'asyncio.Event | None' = None) -> 'dict':
-        """One fresh review context using existing workers, worktrees and telemetry."""
-        from . import artifacts as review_artifacts
-        from . import worktree as review_worktree
-        review_preamble = solve_formal_orchestrator._preamble
-        build_solve_formal_mcp = solve_formal_orchestrator.build_solve_formal_mcp
-        review_stop_requested = solve_formal_orchestrator.stop_requested
-        _agent_runtime_env = solve_formal_runtime._agent_runtime_env
-        _formal_worktree = solve_formal_runtime._formal_worktree
-        review_spawn = solve_formal_spawn.spawn
-
-        if review_stop_requested(paths.project_root):
-            return {"status": "stopped"}
-        claim = self.claim_representation_review(paths.forum, task_id, agent.name)
-        if claim["status"] != "claimed":
-            return claim
-        record = claim["review"]
-        error = ""
-        interrupted = False
-        try:
-            state = self._state().load_state(paths.forum)
-            current = self.representation_review_input(state, task_id)
-            if not current or current["input_sha256"] != record["input_sha256"]:
-                return {"status": "stale"}
-            tree = _formal_worktree(paths.project_root, agent.name)
-            review_worktree.link_runtime_state(tree, paths.project_root)
-            review_worktree.symlink_lake_cache(tree, paths.project_root)
-            contract = state["formalization"]["contract"]
-            material = {"input": record["input"], "main_sha": record["main_sha"],
-                        "declarations": {name: contract["targets"][name] for name in record["input"]["targets"]},
-                        "repairs": {key: state["source_repairs"][key] for key in record["input"]["repairs"]},
-                        "source_diagnosis": record.get("source_diagnosis")}
-            artifact = review_artifacts.store_text(paths.project_root / ".unity" / "artifacts",
-                json.dumps(material, sort_keys=True), kind="solve_representation_review",
-                producer="Unity", source=record["input_sha256"])
-            prompt_dir = Path(__file__).parent / "prompts"
-            system = (review_preamble(agent, roster, icrl_enabled=False)
-                      + "\n" + (prompt_dir / "solve/REPRESENTATION_REVIEW.md").read_text()
-                      + "\n" + (prompt_dir / "SOLVE_REPRESENTATION_REVIEW_TOOLS.md").read_text())
-            env = _agent_runtime_env(paths, state, agent.name, task_id=task_id)
-            env["UNITY_SOLVE_PROFILE"] = "representation_review"
-            result = await review_spawn(agent, system,
-                f"Review task {task_id}, input {record['input_sha256']}. Exact review artifact: {artifact['artifact_id']}. "
-                "Read it with artifact_read. Your own worktree can contain unrelated private work; preserve it. "
-                "Inspect the bound accepted revision, not your worktree's current files. Submit the structured review.",
-                tree, build_solve_formal_mcp(paths, "representation_review"),
-                interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
-                mcp_profile="solve", log_context={"command": "solve", "run_id": state.get("run_id"),
-                    "phase": "formalizing", "role": "representation_review", "task_id": task_id,
-                    "input_sha256": record["input_sha256"]})
-            if isinstance(result, BaseException):
-                error = f"{type(result).__name__}: {result}"
-        except asyncio.CancelledError:
-            error = "representation review interrupted"
-            interrupted = True
-            raise
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-        finally:
-            record = self.finish_representation_attempt(paths.forum, record["input_sha256"], agent.name,
-                [row.name for row in roster.agents], error,
-                interrupted=interrupted or bool(interrupt_event and interrupt_event.is_set()))
-        return {"status": "attempted", "review": record, "error": error}
+        """Use the current worker settings for one review."""
+        from . import worktree
+        return await self._review_turn(
+            agent, roster, paths, task_id, interrupt_event,
+            orchestrator=solve_formal_orchestrator, build_mcp=solve_formal_orchestrator.build_solve_formal_mcp,
+            runtime=solve_formal_runtime, workers=solve_formal_spawn, worktree=worktree,
+        )
 
     def completion_report(self, state: 'dict', *, accepted: 'bool' = True) -> 'dict':
-        """Describe exact recorded coverage; accepted reports require valid gate evidence."""
-        formal, snapshot, verdict, spec, coverage, repairs = _representation_core.report_data(
-            self, self.solve_state, state, accepted=accepted,
-        )
-        return deepcopy({
-            "schema_version": 1, "pipeline": "solve", "run_id": state.get("run_id"),
-            "status": "accepted" if accepted else "incomplete", "phase": state.get("phase"),
-            "original_source": self.solve_state.formal_source(state),
-            "solution_gate": state.get("solution"),
-            "scope_sha256": state.get("problem_sha256"),
-            "formalization_revision": formal.get("revision"), "main_sha": formal.get("main_sha"),
-            "contract_sha256": (formal.get("contract") or {}).get("sha256"),
-            "scope": spec.get("scope", {}), "source_anchors": spec.get("anchors", []),
-            "prerequisites": spec.get("prerequisites", []),
-            "source_issues": list(state.get("source_issues", {}).values()),
-            "source_repairs": repairs, "source_repairs_sha256": self.solve_state.repair_digest(state),
-            "machine_review": snapshot, "critic_verdict": verdict,
-            "machine_review_scope": "accepted exact revision" if accepted else "historical recorded evidence only",
-            "coverage": coverage,
-            "qualification": (
-                "Machine checks validate the recorded Lean revision. Faithfulness and source-repair "
-                "justification are the recorded critic's semantic judgments, not mechanically proven "
-                "equivalence to natural language. The original documents are identified by the "
-                "accepted immutable paper; source repairs are proposals requiring independent paper review."
-            ),
-        })
+        """List the source, checks and decisions for this report."""
+        return self._source_report(state, accepted=accepted)
 
     async def source_repair_turn(
         self, agent, roster, paths, issue_id: 'str', max_attempts: 'int | float',
@@ -2659,6 +1645,7 @@ class Representation(_representation_core.Representation):
 
 
 solve_representation = Representation()
+State.reviews = solve_representation
 
 
 class FormalRuntime(_runtime_core.SourceRuntime):
@@ -2695,42 +1682,11 @@ order."""
     _console = Console()
     PIPELINE = "solve"
 
-    def configure_forum(self, paths, profile: 'str') -> 'None':
-        self.solve_server.configure(paths.forum, paths.project_root, profile)
-
-    def forum_brief(self, paths, profile: 'str', author: 'str', task_id: 'str' = "") -> 'str':
-        if os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off":
-            return ""
-        self.configure_forum(paths, profile)
-        try:
-            return self.solve_server.solve_brief(author, task_id=task_id)
-        except Exception:
-            return ""
-
-    async def _cancel(
-        self, agent,
-        task: 'asyncio.Task',
-        interrupt: 'asyncio.Event',
-        reason: 'str',
-        project_root: 'Path | None' = None,
-    ) -> 'None':
-        return await _runtime_core._cancel(self, self.solve_jobs, agent, task, interrupt, reason, project_root)
-
-    MAX_CHUNKING_DRAFT_BYTES = 4 * 1024 * 1024
-
     def _manifest_repair_prompt(self, repair: 'dict') -> 'str':
-        return (
-            f"MANIFEST REPAIR {repair['repair_id']}: you are the focused repair worker for "
-            f"task `{repair['task_id']}`. Preserve existing Lean declarations, dependent proofs, "
-            "and private work. Read solve_task and the exact blockers below. If the adopted "
-            "output manifest must change, use refine_chunks with reopen_representations once; "
-            "do not repeatedly submit the changed manifest against the old representation. "
-            "After a refinement refresh the task and strategy generation before submitting. "
-            "Reuse existing proof bytes and submit unchanged complete work when appropriate; "
-            "Correct Lean declarations or proofs when required, but do not rewrite accepted mathematics "
-            "or bypass fresh verification and review. "
-            "If blocked, publish the precise blocker and yield_task.\n"
-            + self._blocker_recovery_context(repair.get("blockers", []))
+        """Keep the accepted mathematics in the repair instructions."""
+        return _runtime_core._manifest_prompt(
+            self, self.PIPELINE, repair,
+            "Correct Lean declarations or proofs when required, but do not rewrite accepted mathematics ",
         )
 
     def _compose_formal_task_prompt(self, *, recovery: 'str', resume: 'str', followup: 'str',
@@ -2742,54 +1698,9 @@ order."""
             recovery or resume, normal if recovery else followup or normal, representation,
         ) if part)
 
-    def _formal_launch_retry_key(self, state: 'dict', author: 'str', task_id: 'str', previous_task: 'str') -> 'str':
-        """Retry preserved work only when its task, assignment, or accepted base changes."""
-        return _runtime_core._formal_launch_retry_key(
-            self.solve_server, self.solve_state, state, author, task_id, previous_task,
-        )
-
     async def run_formalizing_runtime(self, roster, paths, mcp: 'dict', base_prompt: 'str') -> 'dict':
         """Start workers for available tasks. Use Forum events to check their submissions."""
-        if self.stop_requested(paths.project_root):
-            return self.solve_state.load_state(paths.forum)
-        self.configure_forum(paths, "formalizing")
-        state = self.solve_state.load_state(paths.forum)
-        self.require_source_matches(paths, state)
-        workers = FormalWorkers(
-            self, "solve", self.solve_state, self.solve_server, self.solve_representation,
-            roster, paths, mcp, base_prompt,
-        )
-        tasks = workers.tasks
-
-        def collect_finished() -> 'None':
-            """Check each worker result and report its exit to the controller."""
-            for name, running in list(tasks.items()):
-                if not running.done() or name in workers.stopping:
-                    continue
-                result = None
-                ended_normally = False
-                try:
-                    result = running.result()
-                    ended_normally = True
-                except asyncio.CancelledError:
-                    pass
-                except Exception as exc:
-                    self._console.print(f"[red]worker {name} failed: {exc!r}[/red]")
-                workers.finish_worker(name, result, ended_normally)
-
-        return await workers.run_round(collect_finished, self.solve_jobs)
-
-    def checkpoint_replan_worktrees(self, paths, assignments: 'dict', affected: 'set[str]') -> 'dict':
-        """Preserve known obsolete work by commit/ref before a controller may refresh it."""
-        return _runtime_core.checkpoint_replan_worktrees(
-            self, self.solve_server, 'solve', paths, assignments, affected,
-        )
-
-    def refresh_replanned_worktrees(self, paths, assignments: 'dict', state: 'dict') -> 'dict':
-        """Refresh only stopped, explicitly known assignments whose task revision changed."""
-        return _runtime_core.refresh_replanned_worktrees(
-            self, self.solve_server, self.solve_state, paths, assignments, state,
-        )
+        return await self._run_workers(FormalWorkers, roster, paths, mcp, base_prompt)
 
 
 solve_formal_runtime = FormalRuntime()
@@ -2830,13 +1741,9 @@ class Runtime:
     def _shared_prompt(self, paths, roster, agent, profile: 'str', base_prompt: 'str', tools_prompt: 'str') -> 'str':
         context = self.library.library_context()
         brief = self.forum_brief(paths, profile, agent.name)
-        prompt = self._preamble(agent, roster, icrl_enabled=False)
-        if brief:
-            prompt += f"\nSolve workspace brief (refresh with solve_brief):\n{brief}\n"
-        prompt += base_prompt + "\n\n" + tools_prompt
-        if context:
-            prompt += "\n\n" + context
-        return prompt
+        return _runtime_core._worker_prompt(
+            self, "solve", roster, agent, brief, base_prompt, tools_prompt, context,
+        )
 
     _CANCEL_GRACE_SECONDS = 20.0
     _CANCEL_HARD_SECONDS = 10.0
@@ -2857,20 +1764,8 @@ class Runtime:
         return path
 
     def _agent_runtime_env(self, paths, state: 'dict', agent_name: 'str') -> 'dict[str, str]':
-        """Give solve workers isolated, disposable temp space without affecting prove."""
-        run_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(state.get("run_id") or "unknown-run"))
-        safe_agent = re.sub(r"[^a-zA-Z0-9_-]", "_", agent_name)
-        scratch = paths.unity / "tmp" / run_id / safe_agent
-        scratch.mkdir(parents=True, exist_ok=True)
-        value = str(scratch.resolve())
-        result = {
-            "TMPDIR": value,
-            "TMP": value,
-            "TEMP": value,
-            "PIP_REQUIRE_VIRTUALENV": "true",
-            "PIP_DISABLE_PIP_VERSION_CHECK": "true",
-        }
-        return result
+        """Use a private directory for the search."""
+        return _runtime_core._scratch_env(_runtime_core._worker_scratch(paths, state, agent_name))
 
     def reset_solve_workspace(self, paths) -> 'None':
         """Clear only solve-owned transient documents on a fresh solve run."""
@@ -3258,64 +2153,15 @@ PIPELINE = "solve"
 
 
 def _formal_round_attempted(state: dict, previous_round: str | None) -> bool:
-    """An empty scheduler pass is a blocker, not a spent proof attempt."""
-    return _command_core._formal_round_attempted(
-        'solve',
-        state, previous_round,
-    )
+    """Check if the scheduler completed an attempt."""
+    return _command_core._formal_round_attempted(PIPELINE, state, previous_round)
 
 
 async def _run_retrospective(roster, paths) -> dict:
-    """Run one retrospective and report its outcome independently of proof acceptance."""
-    run_id = solve_state.load_state(paths.forum)["run_id"]
-    report_path = paths.unity / "retrospective.json"
-    result = {"run_id": run_id, "status": "incomplete", "reason": "no new retrospective result saved"}
-    try:
-        # Reset even on --continue: an earlier result from this run is not evidence
-        # that the newly dispatched retrospective produced anything.
-        _save_retrospective_result(report_path, result)
-        library_root = library.ensure_library().resolve()
-        configure_forum(paths, "retrospective")
-        schemas = (
-            {"run_id": run_id, "status": "written", "entries": [
-                {"path": "tactics/example.md", "evidence": ["artifact-id or checked source reference"]}
-            ]},
-            {"run_id": run_id, "status": "no_changes", "reason": "why no reusable lesson is justified"},
-        )
-        results = await dispatch(
-            [roster.primary], roster, load_prompt("solve/RETROSPECTIVE"),
-            f"Distill reusable lessons from this completed solve run. Run ID: {run_id}. "
-            f"Write library Markdown under {library_root}, using the existing tactics, lemmas, "
-            "references, subagents, or skills directories. Preserve existing useful content. "
-            f"Then write {report_path.resolve()} with exactly one of these JSON shapes:\n"
-            + "\n".join(json.dumps(schema) for schema in schemas)
-            + "\nEntry paths may be absolute or relative to the library root. Evidence must cite "
-            "the actual checked run artifacts or source locations supporting each lesson. "
-            "Do not compute file hashes; Unity records them after reading the saved files. "
-            "Do not inspect Unity installation internals. Save the report and end the turn.",
-            paths.project_root, build_solve_mcp(paths, "retrospective"),
-            tools_prompt="SOLVE_RETROSPECTIVE_TOOLS", icrl_enabled=False,
-            brief_provider=_brief_provider(paths, "retrospective"), mcp_profile="solve",
-            log_context={"command": "solve", "run_id": run_id,
-                         "phase": "retrospective", "role": "retrospective"},
-        )
-        failures = [type(item).__name__ for item in results if isinstance(item, BaseException)]
-        if failures:
-            raise ValueError("retrospective agent failed: " + ", ".join(failures))
-        result = _validate_retrospective_result(report_path, run_id, library_root)
-    except Exception as exc:
-        result = {"run_id": run_id, "status": "incomplete",
-                  "reason": f"{type(exc).__name__}: {exc}"}
-    try:
-        _save_retrospective_result(report_path, result)
-    except OSError as exc:
-        result = {"run_id": run_id, "status": "incomplete",
-                  "reason": f"could not save retrospective outcome: {exc}"}
-    if result["status"] == "incomplete":
-        click.echo("Warning: proof accepted, but retrospective is incomplete: " + result["reason"])
-    else:
-        click.echo(f"retrospective {result['status']}: {report_path}")
-    return result
+    """Record the result of the retrospective for this run."""
+    return await _command_core._run_retrospective(
+        _hooks, build_solve_mcp, solve_state, PIPELINE, roster, paths,
+    )
 
 
 def _review_quorum() -> int:
@@ -3329,20 +2175,9 @@ def _brief_provider(paths, profile: str):
     return lambda author: forum_brief(paths, profile, author)
 
 
-def _prepare_solve_environment(
-    root, *, run_architect: bool, validate_project: bool = True,
-) -> None:
-    """Refresh deterministic Lean state before any solve worker is launched."""
-    # Reap registered work left by an interrupted solve before touching the
-    # controller-owned shared package cache.
-    solve_jobs.terminate(root)
-    if run_architect:
-        architect(root)
-    click.echo("Refreshing Mathlib build cache...")
-    lake.cache_get(root)
-    if validate_project:
-        click.echo("Validating Lean project...")
-        lake.build(root)
+def _prepare_solve_environment(root, *, run_architect: bool, validate_project: bool = True) -> None:
+    """Prepare the Lean project before the workers start."""
+    _command_core.prepare_sources(_hooks, solve_jobs, root, run_architect, validate_project)
 
 
 async def _review_current_solution(roster, paths, max_attempts: int | float) -> bool:
@@ -3435,142 +2270,33 @@ async def _review_current_solution(roster, paths, max_attempts: int | float) -> 
 
 
 async def _chunk_accepted_solution(roster, paths, max_attempts: int | float) -> None:
-    """Rotate failed executions; correct proposals inside their existing session."""
-    from . import artifacts
-    chunking_workspace = solve_formal_orchestrator.chunking_workspace
-    store_bytes = solve_spec.store_bytes
-    read_chunking_draft = solve_formal_runtime.read_chunking_draft
-    prepare_chunking_draft = solve_formal_runtime.prepare_chunking_draft
-    seed_chunking_draft = solve_formal_runtime.seed_chunking_draft
-    chunking_diagnostic = solve_formal_runtime.chunking_diagnostic
-    return await _command_core._chunk_source(
-        _hooks, artifacts, chunking_workspace, store_bytes, read_chunking_draft, prepare_chunking_draft,
-        seed_chunking_draft, chunking_diagnostic, solve_contract, solve_state, 'solve', roster,
-        paths, max_attempts,
+    """Use this pipeline to prepare the formal tasks."""
+    return await _command_core.chunk_sources(
+        _hooks, solve_formal_orchestrator, solve_spec, solve_formal_runtime,
+        solve_contract, solve_state, roster, paths, max_attempts,
     )
 
 
 def _prepare_critic_snapshot(paths) -> bool:
-    """Cache exact mechanical evidence for final or diagnostic critic retries."""
-    with _merge_lock(paths.project_root):
-        state = solve_state.load_state(paths.forum)
-        if not state["formalization"].get("contract"):
-            raise click.ClickException(
-                "this solve run has no protected formal specification; request_rechunk before resuming review"
-            )
-        snapshot = state["formalization"].get("review_snapshot") or {}
-        if not solve_contract.snapshot_is_current(paths, state, snapshot, require_complete=False):
-            try:
-                report = solve_contract.verify_final_project(paths, state)
-            except (OSError, ValueError) as exc:
-                raise click.ClickException(f"mechanical critic gate could not verify this revision: {exc}") from exc
-            if report["main_sha"] != state["formalization"]["main_sha"]:
-                raise click.ClickException(
-                    "main changed outside candidate integration; request_rechunk to establish a new reviewed specification"
-                )
-            solve_state.record_review_snapshot(paths.forum, report)
-            snapshot = report
-        if state["phase"] != "critic":
-            solve_state.begin_critic(paths.forum, diagnostic=not snapshot["passed"])
-    return True
+    """Check the current verification record before the critic starts."""
+    return _command_core._prepare_critic_snapshot(_hooks, solve_contract, solve_state, paths)
 
 
 def _accept_current_critic(paths) -> bool:
-    """An LLM verdict is not authority to accept stale or edited sources."""
+    """Check that the approval still applies to the sources."""
     return _command_core._accept_current_critic(_hooks, solve_contract, solve_state, paths)
 
 
 async def _run_critic(roster, paths, *, critic, attempt: int = 1) -> None:
     """Run one attempt with the selected critic."""
-    if not _prepare_critic_snapshot(paths):
-        return
-    if _accept_current_critic(paths):
-        return
-    state = solve_state.load_state(paths.forum)
-    diagnostic = not state["formalization"]["review_snapshot"]["passed"]
-    before = len(solve_state.load_state(paths.forum).get("critic_verdicts", []))
-    retry_context = (
-        f"This is critic attempt {attempt}. The gate is still open. Reading files or ending a turn "
-        "without submitting a verdict does not complete the review. Refresh the current brief, "
-        "check any remaining concerns, and submit the structured verdict before finishing. "
-        if attempt > 1 else ""
+    return await _command_core._run_critic(
+        _hooks, build_solve_formal_mcp, solve_state, PIPELINE, roster, paths, critic=critic, attempt=attempt,
     )
-    await formal_dispatch(
-        [critic],
-        roster,
-        load_prompt(f"{PIPELINE}/CRITIC"),
-        retry_context
-        + ("DIAGNOSTIC REVIEW: this formalization round ended without passing final checks. "
-           "Review completed and pending tasks, yielded attempts, last-round launch blockers, "
-           "and preserved work. Give exact task IDs and concrete next steps in a lean_reopen verdict, "
-           "or request a justified replan/source repair. Mark unchecked requirements not_checked. "
-           "Do not approve incomplete proofs or reopen unaffected work. "
-           if diagnostic else
-           "Audit the complete Lean project against the supplied source documents and UNITY.md scope. ")
-        + "Use the exact recorded "
-        "machine snapshot for build, contract, and axiom status. Independently check requirement "
-        "completeness and the mathematical meaning of statements and definitions against the source. "
-        "Submit one structured verdict with submit_formalization_verdict and mandatory snapshot-bound "
-        "per-requirement review evidence. Reopen only the exact Lean tasks that "
-        "need repair. "
-        + "Do not edit accepted PROOF.tex directly. Use lean_reopen for encoding/proof defects, "
-        "propose_source_fix for a corrected paper requiring independent paper review, or reopen_solving "
-        "when the accepted mathematics needs further informal work. UNITY.md remains the original problem; "
-        "do not approve a changed or weakened result.",
-        paths.project_root,
-        build_solve_formal_mcp(paths, "critic"),
-        tools_prompt=f"{PIPELINE.upper()}_CRITIC_TOOLS",
-        icrl_enabled=False,
-        brief_provider=_brief_provider(paths, "critic"),
-        mcp_profile="solve",
-        log_context={"command": PIPELINE, "run_id": state.get("run_id"),
-                     "phase": "critic", "role": "critic", "attempt": attempt},
-    )
-    after_state = solve_state.load_state(paths.forum)
-    if solve_state.pending_replan(after_state) or solve_state.open_source_issues(after_state):
-        return
-    if after_state["formalization"].get("status") == "approval_pending":
-        _accept_current_critic(paths)
-    if len(after_state.get("critic_verdicts", [])) == before and after_state["phase"] == "critic":
-        # Leave the gate open. Returning lets the existing outer loop count this
-        # attempt, honor stop requests, and retry only while its budget remains.
-        click.echo(
-            f"critic attempt {attempt} ended without submitting a structured verdict; "
-            "review remains incomplete"
-        )
 
 
 async def _run_critics(roster, paths, max_attempts: int | float) -> None:
-    """Rotate critics, each with its own attempt budget for the current gate."""
-    critics = [roster.primary] + [
-        agent for agent in roster.agents
-        if agent.name != roster.primary.name
-    ]
-    for critic in critics:
-        attempt = 0
-        while attempt < max_attempts:
-            if stop_requested(paths.project_root):
-                return
-            current = solve_state.load_state(paths.forum)
-            if solve_state.pending_replan(current) or solve_state.open_source_issues(current):
-                return
-
-            attempt += 1
-            await _run_critic(
-                roster, paths, critic=critic, attempt=attempt,
-            )
-
-            if stop_requested(paths.project_root):
-                return
-            after = solve_state.load_state(paths.forum)
-            if (after["phase"] != "critic" or solve_state.pending_replan(after)
-                    or solve_state.open_source_issues(after)):
-                return
-
-    raise click.ClickException(
-        "every configured agent exhausted its critic attempts "
-        "without completing the review"
-    )
+    """Run the critics in sequence. Keep a separate attempt limit for each critic."""
+    return await _command_core._run_critics(_hooks, solve_state, roster, paths, max_attempts)
 
 
 @click.command(name="solve")
@@ -3580,10 +2306,7 @@ async def solve(continue_):
     """Solve a problem in natural language and verify the solution in Lean."""
     paths = load_paths()
     (paths.unity / "stop-requested").unlink(missing_ok=True)
-    roster = load_roster(paths.agents_yaml, use_learned_strength=False)
-    names = [solve_state.author_key(agent.name) for agent in roster.agents]
-    if len(names) != len(set(names)):
-        raise click.ClickException("solve agent names must be unique ignoring case")
+    roster = _command_core.command_roster(_hooks, solve_state, paths)
     resume = resume_point(paths, "solve", continue_)
     if resume:
         click.echo(f"resuming from phase: {resume}")
@@ -3591,12 +2314,7 @@ async def solve(continue_):
     max_attempts = _attempt_limit()
     fresh = resume is None and not continue_
     if not fresh:
-        solve_jobs.terminate(root)
-        try:
-            recover_interrupted_formal_merges(paths)
-            solve_state.recover_source_repairs(paths.forum)
-        except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
+        _command_core.recover_sources(_hooks, solve_jobs, solve_state, paths, root)
     if fresh:
         mark_phase("solve", "architect")
     persisted = solve_state.load_state(paths.forum) if not fresh else {}
@@ -3664,35 +2382,14 @@ async def solve(continue_):
                 continue
 
             if phase == "formalizing":
-                before_round = (state["formalization"].get("last_round") or {}).get("round_id")
-                state = await run_formalizing_runtime(
-                    roster,
-                    paths,
-                    build_solve_formal_mcp(paths, "formalizing"),
-                    load_prompt("solve/FORMALIZING"),
+                attempts["formalizing"] += await _command_core._formal_round(
+                    _hooks, solve_state, build_solve_formal_mcp, state, roster, paths, root,
                 )
-                if (not stop_requested(root) and state.get("phase") == "formalizing"
-                        and _formal_round_attempted(state, before_round)):
-                    attempts["formalizing"] += 1
-                if (not stop_requested(root) and state.get("phase") == "formalizing"
-                        and not solve_state.pending_replan(state)
-                        and not solve_state.open_source_issues(state)):
-                    _prepare_critic_snapshot(paths)
                 continue
 
             if phase == "critic":
-                if solve_state.ready_source_issues(state):
-                    state = await run_source_repairs(roster, paths, max_attempts)
-                    if state.get("phase") != "critic":
-                        continue
-                request = solve_state.pending_replan(state)
-                if request:
-                    with _merge_lock(root):
-                        solve_state.begin_replan(paths.forum, request["request_id"])
-                    continue
-                if solve_state.open_source_issues(state):
-                    raise click.ClickException("Source issues remain unresolved; repair or reopen the accepted paper")
-                await _run_critics(roster, paths, max_attempts)
+                if not await _command_core._review_requests(_hooks, solve_state, state, roster, paths, max_attempts):
+                    await _run_critics(roster, paths, max_attempts)
                 continue
 
             raise click.ClickException(f"unknown solve phase '{phase}'")
@@ -3717,7 +2414,4 @@ command = solve
 
 
 def _save_incomplete_report(paths) -> None:
-    try:
-        persist_report(paths, accepted=False)
-    except (OSError, ValueError) as exc:
-        click.echo(f"Warning: could not persist incomplete solve formalization report: {exc}")
+    _command_core.save_incomplete_report(_hooks, paths, "solve formalization")

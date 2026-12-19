@@ -766,3 +766,20 @@ class Spec:
             return self.source_digest(paths) == (state.get("input_source") or {}).get("sha256")
         except (OSError, ValueError):
             return False
+
+    scope = None
+
+    def reserve_files(self, forum_dir: Path, author: str, task_id: str, paths: list[str],
+                      *, share_with: list[str] | None = None) -> dict:
+        """Reserve the files for the selected task."""
+        return self.spec.reserve_files(
+            self.state, self.scope, forum_dir, author, task_id, paths, share_with=share_with,
+        )
+
+    def validate_candidate_files(self, state: dict, candidate: dict, *, changed_paths: list[str] | None = None,
+                                 deleted_paths: list[str] | None = None) -> list[dict]:
+        """Check the files that the candidate changes or deletes."""
+        return self.spec.validate_candidate_files(
+            self.state, self.scope, self.PIPELINE.title(), state, candidate,
+            changed_paths=changed_paths, deleted_paths=deleted_paths,
+        )

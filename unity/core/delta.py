@@ -9,7 +9,6 @@ import hashlib
 import io
 import json
 import re
-from copy import deepcopy
 from pathlib import Path
 
 # Shared regular expressions. Each pipeline module keeps its own name for each one.
@@ -659,3 +658,31 @@ class Delta:
                               claimed_declarations=claimed_declarations,
                               allowed_incomplete_files=allowed_incomplete_files,
                               contract=contract, project=project)
+
+    POLICY = "changes-v1"
+
+    def errors(self, baseline: dict) -> list[str]:
+        """List the problems in the baseline of this project."""
+        return self._core.errors(self, baseline, project=self.project)
+
+    def baseline_origin_matches(self, original: dict, bound: dict) -> bool:
+        """Check the origin of the baseline."""
+        return self._core.baseline_origin_matches(self, original, bound)
+
+    baseline_matches = baseline_origin_matches
+    baseline_errors = errors
+
+    def capture(self, root: Path, target_scope: str) -> dict:
+        """Build the baseline and record its hash."""
+        return self._core.capture(self, root, target_scope, contract=self.contract,
+                                  project=self.project, scope_module=self.project)
+
+    def verification_modules(self, root: Path, baseline: dict, layout: dict, tasks=None) -> dict:
+        """List the changed modules and their importers."""
+        return self._core.verification_modules(root, baseline, layout, tasks,
+                                               contract=self.contract, scope_module=self.project)
+
+    def original_context(self, root: Path, baseline: dict, module: str) -> dict:
+        """Inspect the selected module in the original project."""
+        return self._core.original_context(self, root, baseline, module, contract=self.contract,
+                                           project=self.project, cache_name=self.cache_name)

@@ -9,7 +9,7 @@ import unittest
 from asyncclick.testing import CliRunner
 from fastmcp import Client
 from unity.bump import bump_tasks, bump_spawn
-from unity.commands import mcp as command
+from unity.cli import mcp
 from unity.config import Paths
 from unity.forum import bump_workflow_server as forum
 from test_bump_native_mcp_policy import servers_for
@@ -107,15 +107,15 @@ class StatusSummaryTests(unittest.IsolatedAsyncioTestCase):
         with patch('unity.config.load_paths', return_value=self.paths), \
              patch.dict('os.environ', {'UNITY_BUMP_PROFILE': 'repairing'}):
             runner = CliRunner()
-            summary = await runner.invoke(command.command, ['unity-forum', 'bump_status', '{\"summary\": true}'])
+            summary = await runner.invoke(mcp, ['unity-forum', 'bump_status', '{\"summary\": true}'])
             self.assertEqual(summary.exit_code, 0, summary.output)
             self.assertIn('task_total', summary.output)
             self.assertNotIn('artifact-', summary.output)
-            status = await runner.invoke(command.command, ['unity-forum', 'bump_status', '{}'])
+            status = await runner.invoke(mcp, ['unity-forum', 'bump_status', '{}'])
             self.assertEqual(status.exit_code, 0, status.output)
             match = re.search(r'artifact-[0-9a-f]{12}', status.output)
             self.assertIsNotNone(match, status.output)
-            page = await runner.invoke(command.command, ['unity-forum', 'artifact_read',
+            page = await runner.invoke(mcp, ['unity-forum', 'artifact_read',
                                        json.dumps({'artifact_id': match.group(), 'offset': 0, 'limit': 100})])
             self.assertEqual(page.exit_code, 0, page.output)
             self.assertIn('next_offset', page.output)

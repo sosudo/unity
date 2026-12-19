@@ -12,7 +12,6 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from copy import deepcopy
 from pathlib import Path
 
 
@@ -1922,6 +1921,16 @@ def prepare_project_contract(
     return contract
 
 
+class ContractInspectionError(ValueError):
+    """Keep the declaration names and the errors from the Lean inspector."""
+
+    def __init__(self, message: str, declaration_errors: list[dict] | None = None,
+                 project_declarations: list[dict] | None = None):
+        super().__init__(message)
+        self.declaration_errors = declaration_errors or []
+        self.project_declarations = project_declarations or []
+
+
 class Contract:
     """Check the source and the evidence for each declaration."""
 
@@ -2165,3 +2174,133 @@ class ProjectContract(Contract):
     def _candidate_build_reusable(self, root: Path, contract: dict, candidate: dict, current: dict) -> bool:
         """A changes-mode build receipt includes every actual compiled context."""
         return candidate_build_reusable(self, self.jobs, root, contract, candidate, current)
+
+    migration = None
+
+    def _load_pipeline_delta(self):
+        """Get the checks for changes to the original project."""
+
+        return self.delta
+
+    def _load_project_api(self):
+        """Get the checks for the original project."""
+
+        return self.project
+
+    def scoped_layout(self, root: Path, layout: dict, baseline: dict | None) -> dict:
+        """Apply the approved scope to the workspace layout."""
+        if self.migration is not None and (baseline and baseline.get("policy") == "migration-v1"):
+            selected = {path: module for module, path in baseline["migration"]["selected_modules"].items()}
+            if any(layout["modules"].get(path) != module for path, module in selected.items()):
+                raise ValueError("migration selected module ownership changed")
+            current = {path: module for path, module in layout["modules"].items()
+                       if path in selected or path not in baseline["files"]}
+            return {**layout, "verification_modules": current, "editable_modules": current,
+                    "project_scope": baseline["project_scope"], "scope_sha256": baseline["migration"]["scope"]["sha256"]}
+        if baseline and baseline.get("project_scope") == "changes":
+            return self.delta.apply(root, layout, baseline)
+        if not baseline or "verification_scope" not in baseline:
+            return layout
+        return self.project.apply(root, layout, baseline["verification_scope"])
+
+    def project_verification(self, root: Path, baseline: dict, *, tasks: list[dict] | None = None) -> dict | None:
+        """Record the modules that the controller checked."""
+        if self.migration is not None and (baseline.get("policy") == "migration-v1"):
+            coverage = self.migration.coverage
+            return coverage(baseline)
+        if baseline.get("project_scope") == "changes":
+            layout = self.workspace_layout(root)
+            if tasks:
+                layout = self.delta.apply(root, layout, baseline, tasks=tasks)
+            else:
+                layout = self.scoped_layout(root, layout, baseline)
+            verified = self._verification_modules(layout)
+            return {"mode": "changes", "policy": "changes-v1", "inspection_policy": 2,
+                    "baseline_sha256": baseline["sha256"],
+                    "verification_modules": dict(verified),
+                    "byte_only_modules": {path: module for path, module in layout["modules"].items()
+                                          if path not in verified},
+                    "contexts": sorted(set(verified.values())), "normal_default_build": True}
+        return project_coverage(self, root, baseline)
+
+    def freeze_formal_contract(self, paths, dag: dict) -> dict:
+        """Reject a request to replace the original project with a scaffold."""
+        raise ValueError(f"{self.PIPELINE} requires a version-3 source plan and existing-project baseline; "
+                         "scaffold creation/checkpointing is not supported")
+
+    def _baseline_matches(self, state: dict, contract: dict) -> bool:
+        """Check that the contract uses the original project baseline."""
+        original = state.get("project_baseline") or {}
+        bound = contract.get("project_baseline") or {}
+        if self.migration is not None and (
+                original.get("policy") == "migration-v1" or bound.get("policy") == "migration-v1"):
+            return (original == bound and self.project.baseline_is_valid(original)
+                    and contract.get("migration_policy") == 1)
+        if original.get("version") == 2 or bound.get("version") == 2:
+            return (self.project.baseline_is_valid(original)
+                    and self.project.baseline_is_valid(bound)
+                    and bound.get("scope", {}).get("bound") is True
+                    and contract.get("inspection_policy") == 2
+                    and self.delta.baseline_matches(original, bound))
+        return baseline_matches(self.project, original, bound)
+
+    def _project_context_issues(self, root: Path, contract: dict, actual_tasks: list[dict], *,
+                                completed: set[str], final: bool) -> list[str]:
+        """Check that each change is in the permitted scope."""
+        return _project_context_issues(
+            self, self.project, root, contract, actual_tasks, completed=completed, final=final,
+        )
+
+    def prepare_source_contract(self, paths, dag: dict, *, state: dict | None = None,
+                                environment: dict | None = None, main_sha: str | None = None) -> dict:
+        """Record the plan. Only a successful candidate check can extend the contract."""
+        state = self.state.load_state(paths.forum) if state is None else state
+        source = self.state.formal_source(state)
+        if (not source or dag.get("solution_candidate") != source["candidate_id"]
+                or dag.get("solution_sha256") != source["sha256"]):
+            raise ValueError("informal plan must target the current supplied-source snapshot")
+        chunks = dag["chunks"]
+        requirements = self.normalize_requirements(dag["requirements"], chunks,
+                                             {row["ref_id"] for row in source["source_refs"]})
+        spec = self.normalize_spec(dag.get("spec"), source=source, requirements=requirements,
+                              tasks=chunks, allow_unresolved=True)
+        previous_contract = state.get("formalization", {}).get("contract") or {}
+        baseline = state.get("project_baseline") or {}
+        if self.migration is not None and (baseline.get("policy") == "migration-v1"):
+            prepare_contract = self.migration.prepare_contract
+            return prepare_contract(paths, dag, state=state, environment=environment, main_sha=main_sha)
+        return prepare_project_contract(
+            self, self.project, self.PIPELINE, paths, dag, state, source, chunks, requirements,
+            spec, previous_contract, baseline, environment, main_sha,
+        )
+
+    def snapshot_is_current(self, paths, state: dict, snapshot: dict, *, require_complete: bool = True) -> bool:
+        """Check the review snapshot against the current project."""
+        if self.migration is not None and (
+                (state.get("formalization", {}).get("contract") or {}).get("migration_policy") == 1):
+            migration_current = self.migration.snapshot_is_current
+            return migration_current(paths, state, snapshot, require_complete=require_complete)
+
+        source_matches = self.inputs.source_matches
+        representation_snapshot = self.reviews.snapshot
+        repair_digest = self.state.repair_digest
+        return snapshot_is_current(
+            self, self.jobs, source_matches, representation_snapshot, repair_digest,
+            paths, state, snapshot, require_complete=require_complete, project_api=self.project,
+        )
+
+    def verify_final_project(self, paths, state: dict) -> dict:
+        """Verify the final project and save the evidence for review."""
+        if self.migration is not None and (
+                (state.get("formalization", {}).get("contract") or {}).get("migration_policy") == 1):
+            verify_final = self.migration.verify_final
+            return verify_final(paths, state)
+
+        source_matches = self.inputs.source_matches
+        representation_snapshot = self.reviews.snapshot
+        interface_available = self.state.interface_available
+        repair_digest = self.state.repair_digest
+        return _verify_final_project(
+            self, self, self.jobs, source_matches, representation_snapshot,
+            interface_available, repair_digest, self.PIPELINE, paths, state, project_api=self.project,
+        )

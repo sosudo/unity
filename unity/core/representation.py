@@ -247,7 +247,9 @@ def submit_representation_review(hooks, forum_dir: 'Path', author: 'str', task_i
                       finished_at=time.time())
         record["attempts"][-1].update(status="submitted", finished_at=time.time())
         if evidence["verdict"] == "encoding_error":
-            module._invalidate_informal_tasks(state, {task_id}, reason="Encoding review: " + evidence["rationale"])
+            invalidate = (module._invalidate_formal_tasks if hooks.PIPELINE == "solve"
+                          else module._invalidate_informal_tasks)
+            invalidate(state, {task_id}, reason="Encoding review: " + evidence["rationale"])
         elif evidence["verdict"] == "source_issue":
             record["issue_id"] = hooks._source_issue(state, author, task_id, sorted(anchors),
                 evidence["rationale"] + "\nEvidence: " + evidence["evidence"], evidence["input_sha256"])
@@ -340,14 +342,16 @@ def submit_source_diagnosis(hooks, forum_dir: 'Path', author: 'str', issue_id: '
             if evidence["verdict"] == "encoding_error":
                 targets = set(issue.get("task_ids") or state["formal_tasks"])
                 if targets:
-                    module._invalidate_informal_tasks(state, targets, reason="Source diagnosis: " + evidence["evidence"])
+                    invalidate = (module._invalidate_formal_tasks if hooks.PIPELINE == "solve"
+                                  else module._invalidate_informal_tasks)
+                    invalidate(state, targets, reason="Source diagnosis: " + evidence["evidence"])
             issue.update(status="resolved", owner=None, resolution=evidence["verdict"], resolved_at=time.time())
             if evidence["verdict"] == "false_alarm":
                 for task_id in state.get("formal_tasks", {}):
                     record = hooks.current_representation_review(state, task_id)
                     if record and record.get("issue_id") == issue_id:
                         hooks.queue_representation_review(state, task_id)
-        elif (evidence["verdict"] == "source_defect" and module._live_repair_ids(issue)
+        elif (hooks.PIPELINE != "solve" and evidence["verdict"] == "source_defect" and module._live_repair_ids(issue)
               and state["phase"] in {"formalizing", "critic"}):
             module._queue_replan(state, author, "Diagnosed source repair for " + issue_id, issue["task_ids"])
         module._invalidate_review(state)
@@ -664,3 +668,188 @@ class Representation:
         return await run_source_repairs(
             self, self.state, roster, paths, max_attempts, issue_ids,
         )
+
+    def _review_hash(self, module: Path) -> str:
+        """Include all sources and prompts that can change the review."""
+        root = module.parent
+        prompts = root / "prompts"
+        files = (root / "core/representation.py", root / "core/spec.py", module,
+                 prompts / self.PIPELINE / "REPRESENTATION_REVIEW.md",
+                 prompts / f"{self.PIPELINE.upper()}_REPRESENTATION_REVIEW_TOOLS.md",
+                 prompts / self.PIPELINE / "SOURCE_REPAIR.md")
+        return self._state().digest({path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
+
+    async def _review_turn(self, agent, roster, paths, task_id, interrupt_event, *,
+                           orchestrator, build_mcp, runtime, workers, worktree, cleanup_error=()):
+        """Claim one review and save the result of the attempt."""
+        from .. import artifacts as review_artifacts
+        pipeline = self.PIPELINE
+        review_preamble = orchestrator._preamble
+        review_stop_requested = orchestrator.stop_requested
+        _agent_runtime_env = runtime._agent_runtime_env
+        _formal_worktree = runtime._formal_worktree
+        review_spawn = workers.spawn
+
+        if review_stop_requested(paths.project_root):
+            return {"status": "stopped"}
+        claim = self.claim_representation_review(paths.forum, task_id, agent.name)
+        if claim["status"] != "claimed":
+            return claim
+        record = claim["review"]
+        error = ""
+        interrupted = False
+        try:
+            state = self._state().load_state(paths.forum)
+            current = self.representation_review_input(state, task_id)
+            if not current or current["input_sha256"] != record["input_sha256"]:
+                return {"status": "stale"}
+            tree = _formal_worktree(paths.project_root, agent.name)
+            worktree.link_runtime_state(tree, paths.project_root)
+            worktree.symlink_lake_cache(tree, paths.project_root)
+            contract = state["formalization"]["contract"]
+            material = {"input": record["input"], "main_sha": record["main_sha"],
+                        "declarations": {name: contract["targets"][name] for name in record["input"]["targets"]},
+                        "repairs": {key: state["source_repairs"][key] for key in record["input"]["repairs"]},
+                        "source_diagnosis": record.get("source_diagnosis")}
+            artifact = review_artifacts.store_text(paths.project_root / ".unity" / "artifacts",
+                json.dumps(material, sort_keys=True), kind=f"{pipeline}_representation_review",
+                producer="Unity", source=record["input_sha256"])
+            prompt_dir = Path(__file__).parent.parent / "prompts"
+            system = (review_preamble(agent, roster, icrl_enabled=False)
+                      + "\n" + (prompt_dir / pipeline / "REPRESENTATION_REVIEW.md").read_text()
+                      + "\n" + (prompt_dir / f"{pipeline.upper()}_REPRESENTATION_REVIEW_TOOLS.md").read_text())
+            env = _agent_runtime_env(paths, state, agent.name, task_id=task_id)
+            env[f"UNITY_{pipeline.upper()}_PROFILE"] = "representation_review"
+            result = await review_spawn(agent, system,
+                f"Review task {task_id}, input {record['input_sha256']}. Exact review artifact: {artifact['artifact_id']}. "
+                "Read it with artifact_read. Your own worktree can contain unrelated private work; preserve it. "
+                "Inspect the bound accepted revision, not your worktree's current files. Submit the structured review.",
+                tree, build_mcp(paths, "representation_review"),
+                interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
+                mcp_profile=pipeline, log_context={"command": pipeline, "run_id": state.get("run_id"),
+                    "phase": "formalizing", "role": "representation_review", "task_id": task_id,
+                    "input_sha256": record["input_sha256"]})
+            if isinstance(result, BaseException):
+                error = f"{type(result).__name__}: {result}"
+        except asyncio.CancelledError:
+            error = "representation review interrupted"
+            interrupted = True
+            raise
+        except cleanup_error as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            record = self.finish_representation_attempt(paths.forum, record["input_sha256"], agent.name,
+                [row.name for row in roster.agents], error,
+                interrupted=interrupted or bool(interrupt_event and interrupt_event.is_set()))
+        return {"status": "attempted", "review": record, "error": error}
+
+    def _project_coverage(self, scope, migration, state: 'dict', snapshot: 'dict', *, accepted: 'bool' = False) -> 'dict':
+        """State the frozen boundary without turning byte preservation into proof."""
+        baseline = ((state.get("formalization", {}).get("contract") or {}).get("project_baseline")
+                    or state.get("project_baseline") or {})
+        mode = scope.mode(baseline)
+        if migration is not None and baseline.get("policy") == "migration-v1":
+            if accepted:
+                migration.validate_native_snapshot(state, snapshot)
+            return {**migration.coverage(baseline),
+                "current_snapshot_coverage": snapshot.get("project_verification"),
+                "native_review": snapshot.get("migration_review"),
+                "qualification": (
+                    "All selected original declaration occurrences are checked against the immutable original "
+                    "Lean project, with explicit refinement correspondences and per-declaration no-new-trust. "
+                    "Compatible upgraded imports are assumed, not recursively proven equivalent. Excluded "
+                    "original files are byte-preserved, not claimed compiled or migrated. Individual compiler "
+                    "repairs are provisional; final native evidence and independent semantic review are separate."
+                )}
+        if mode == "changes":
+            current = snapshot.get("project_verification")
+            if accepted and (
+                    not isinstance(current, dict) or current.get("mode") != "changes"
+                    or current.get("policy") != "changes-v1"
+                    or current.get("inspection_policy") != 2
+                    or current.get("baseline_sha256") != baseline.get("sha256")
+                    or current.get("normal_default_build") is not True):
+                raise ValueError("accepted change-focused report requires matching current preservation coverage")
+            return {
+                "mode": mode, "policy": "changes-v1", "baseline_sha256": baseline.get("sha256"),
+                "original_files": sorted(baseline.get("files", {})),
+                "current_snapshot_coverage": current,
+                "qualification": (
+                    "Change-focused preservation, not whole-project kernel verification. Original files, "
+                    "configuration and dependencies are frozen; submitted outputs and affected existing "
+                    "modules in the normal build or submitted import closure are inspected in their actual "
+                    "import contexts. Original declaration evidence "
+                    "is captured on demand from the immutable baseline. Untouched unrelated modules are "
+                    "preserved byte-for-byte, not claimed semantically audited. The normal project build "
+                    "and exact merged changes are checked separately from the critic's faithfulness judgment."
+                ),
+            }
+        policy = baseline.get("verification_scope") or {}
+        original = policy.get("original_modules", baseline.get("layout", {}).get("modules", {}))
+        verified = policy.get("verification_modules", original)
+        editable = policy.get("editable_modules", verified)
+        readonly_verified = {path: module for path, module in verified.items() if path not in editable}
+        byte_only = {path: module for path, module in original.items() if path not in verified}
+        byte_only_files = sorted(path for path in baseline.get("files", {})
+                                 if path.endswith(".lean") and path not in verified)
+        current = snapshot.get("project_verification")
+        if accepted and mode == "libraries" and (
+                not isinstance(current, dict) or current.get("mode") != mode
+                or current.get("scope_sha256") != policy.get("sha256")
+                or current.get("selected_libraries") != policy.get("selected_libraries")):
+            raise ValueError("accepted library report requires matching current project verification coverage")
+        return {
+            "mode": mode,
+            "policy_sha256": policy.get("sha256"),
+            "selected_libraries": policy.get("selected_libraries", []),
+            "original_verification_modules": verified,
+            "original_editable_modules": editable,
+            "original_readonly_verified_modules": readonly_verified,
+            "original_byte_only_auxiliary_modules": byte_only,
+            "original_byte_only_auxiliary_files": byte_only_files,
+            "current_snapshot_coverage": current,
+            "qualification": (
+                "Library-scoped verification, not whole-project verification. Machine-check coverage "
+                "is limited to the selected libraries and their recorded project import closure; imported auxiliary "
+                "modules remain read-only. Excluded auxiliary sources are preserved byte-for-byte, "
+                "not claimed compiled or kernel-verified. New modules must remain inside the selected "
+                "libraries; imports cannot expand the frozen original verification boundary. The "
+                "recorded machine review separately states the checked revision and outcome."
+                if mode == "libraries" else
+                "All-project verification scope. Original modules are listed here; the exact current "
+                "revision and verification outcome are recorded separately in machine_review."
+            ),
+        }
+
+    def _source_report(self, state: 'dict', *, accepted: 'bool' = True) -> 'dict':
+        """Describe exact recorded coverage; accepted reports require valid gate evidence."""
+        formal, snapshot, verdict, spec, coverage, repairs = report_data(
+            self, self.state, state, accepted=accepted,
+        )
+        solving = self.PIPELINE == "solve"
+        return deepcopy({
+            "schema_version": 1, "pipeline": self.PIPELINE, "run_id": state.get("run_id"),
+            "status": "accepted" if accepted else "incomplete", "phase": state.get("phase"),
+            "original_source": self.state.formal_source(state) if solving else state.get("input_source"),
+            **({"solution_gate": state.get("solution")} if solving else {}),
+            "scope_sha256": state.get("problem_sha256"),
+            "formalization_revision": formal.get("revision"), "main_sha": formal.get("main_sha"),
+            "contract_sha256": (formal.get("contract") or {}).get("sha256"),
+            "scope": spec.get("scope", {}), "source_anchors": spec.get("anchors", []),
+            "prerequisites": spec.get("prerequisites", []),
+            "source_issues": list(state.get("source_issues", {}).values()),
+            "source_repairs": repairs, "source_repairs_sha256": self.state.repair_digest(state),
+            "machine_review": snapshot, "critic_verdict": verdict,
+            "machine_review_scope": "accepted exact revision" if accepted else "historical recorded evidence only",
+            "coverage": coverage,
+            "qualification": (
+                "Machine checks validate the recorded Lean revision. Faithfulness and source-repair "
+                "justification are the recorded critic's semantic judgments, not mechanically proven "
+                "equivalence to natural language. The original documents are identified by the "
+                + ("accepted immutable paper; source repairs are proposals requiring independent paper review."
+                   if solving else "immutable input snapshot; repairs are explicit proposals or argument amendments.")
+            ),
+        })

@@ -1,19 +1,19 @@
 """Protect the inherited retry and worker lifecycle during Bump adaptation.
 
-These checks compare the behavioral control-flow source with the independent
-Formalize implementation. The migration planner and compiler checks are allowed
-to differ; transport exhaustion must still take Formalize's worker-exit path.
+Bump and Formalize must use the same worker exit procedure after a transport error.
+The migration planner and compiler checks can differ.
 No providers, subprocesses, native tools, or evaluation runs are used.
 """
 
 import ast
+import asyncio
 import inspect
 import math
 import os
 from pathlib import Path
 import textwrap
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from unity.bump import bump_runtime, bump_spawn
 from unity.formalize import formalize_runtime, formalize_spawn
@@ -46,7 +46,7 @@ def ordinary_worker_tree(tree):
 
 
 def worker_exit_blocks(module):
-    tree = ordinary_worker_tree(normalized_tree(inspect.getsource(module.run_formalizing_runtime)))
+    tree = ordinary_worker_tree(normalized_tree(inspect.getsource(module._run_workers)))
     expected = ast.dump(ast.parse("for name, running in list(tasks.items()):\n    pass").body[0].target)
     blocks = [node for node in ast.walk(tree) if isinstance(node, ast.For)
               and ast.dump(node.target) == expected
@@ -100,10 +100,32 @@ class BumpRestartParityTests(unittest.TestCase):
                                  semantic_source(getattr(formalize_runtime, name)))
 
     def test_transport_exception_uses_the_same_worker_completion_path(self):
-        # Inherited exception handling logs the failure, removes the finished
-        # worker and lets ordinary eligibility reschedule it. A successful empty
-        # turn still records a yield through the unchanged Formalize path.
         self.assertEqual(worker_exit_blocks(bump_runtime), worker_exit_blocks(formalize_runtime))
+        for runtime in (bump_runtime, formalize_runtime):
+            with self.subTest(pipeline=runtime.PIPELINE), \
+                    patch(f"unity.{runtime.PIPELINE}.FormalWorkers") as factory, \
+                    patch.object(runtime, "stop_requested", return_value=False), \
+                    patch.object(runtime, "configure_forum"), \
+                    patch.object(runtime, "require_source_matches"), \
+                    patch.object(runtime.state, "load_state", return_value={}), \
+                    patch("unity.bump.bump_migration.require_task_identities"), \
+                    patch.object(runtime._console, "print") as log:
+                workers = factory.return_value
+                failed, empty = Mock(), Mock()
+                failed.result.side_effect = RuntimeError("transport")
+                empty.result.return_value = None
+                workers.tasks = {"failed": failed, "empty": empty}
+                workers.stopping = set()
+
+                async def run_round(collect, jobs, **options):
+                    collect()
+
+                workers.run_round = run_round
+                asyncio.run(runtime.run_formalizing_runtime([], Mock(), {}, ""))
+                log.assert_called_once()
+                self.assertIn("transport", log.call_args.args[0])
+                self.assertEqual(workers.finish_worker.call_args_list,
+                                 [call("failed", None, False), call("empty", None, True)])
 
     def test_cleanup_abort_normalization_ignores_only_the_explicit_fatal_reraise(self):
         def normalized_handler(handler):

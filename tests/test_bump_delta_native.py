@@ -36,8 +36,8 @@ class InstalledLeanDeltaTests(unittest.TestCase):
                            "LEAN_SYSROOT": str(cls.chain), "LEAN_PATH": "", "UNITY_AGENT_NAME": ""}
         cls.toolchain = "leanprover/lean4:v" + cls.chain.name.rsplit("---v", 1)[-1]
         cls.binaries = {}
-        for name in ("workspace", "contract"):
-            source = Path(contract.__file__).with_name("bump_" + name + ".lean")
+        workspace = Path(contract.__file__).with_name("bump_workspace.lean")
+        for name, source in (("workspace", workspace), ("contract", contract.inspector)):
             generated, executable = cls.directory / (name + ".c"), cls.directory / name
             commands = ([str(cls.chain / "bin/lean"), "-R", str(source.parent), "-c", str(generated), str(source)],
                         [str(cls.chain / "bin/leanc"), "-o", str(executable), str(generated),

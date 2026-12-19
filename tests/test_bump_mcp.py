@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from asyncclick.testing import CliRunner
 
-from unity.commands import mcp as command
+from unity.cli import mcp
 from unity.config import Paths
 from unity.forum import autoformalize_server, formalize_server, bump_server, solve_server
 
@@ -61,7 +61,7 @@ class BumpMcpTests(unittest.IsolatedAsyncioTestCase):
         (self.paths.unity / "state.json").write_text(json.dumps({"command": command_name, "phase": phase}))
 
     async def invoke(self, server="unity-forum", tool="bump_task", args=None):
-        return await CliRunner().invoke(command.command, [server, tool, json.dumps(args or {})])
+        return await CliRunner().invoke(mcp, [server, tool, json.dumps(args or {})])
 
     async def test_active_bump_routes_forum_to_owned_profile_and_main_root(self):
         result = await self.invoke(args={"task_id": "gap"})

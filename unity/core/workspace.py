@@ -802,6 +802,24 @@ class Workspace:
         """Get the job directory for this pipeline."""
         return jobs_dir(project_root, self.PIPELINE)
 
+    def run(
+        self, project_root: Path,
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        owner: str = "Unity",
+        task_id: str = "",
+        serialize_build: bool = False,
+        timings: dict | None = None,
+        passthrough_stdio: bool = False,
+        input: str | None = None,
+    ) -> subprocess.CompletedProcess:
+        """Run one registered job with the cancellation state of this pipeline."""
+        return self.workspace.run(
+            self, project_root, args, cwd=cwd, owner=owner, task_id=task_id,
+            serialize_build=serialize_build, timings=timings, passthrough_stdio=passthrough_stdio, input=input,
+        )
+
     def _run_native(self, root: Path, command: list[str], *, name: str):
         """Run one command to prepare a Lean inspector."""
         return run_native(self, root, command, name=name,
@@ -836,3 +854,31 @@ class Workspace:
             self.PIPELINE, self._run_native, self._toolchain_identity, root, source,
             name=name, link_args=link_args, timings=timings,
         )
+
+    def _executable(self, root: Path, *, timings: dict | None = None) -> Path:
+        """Get the native inspector for the local Lean source file."""
+        return self.executable(
+            root, self.inspector, name="workspace",
+            link_args=("-lLake",), timings=timings,
+        )
+
+    def discover(self, root: Path, files: list[str], *, executable: Path | None = None) -> dict:
+        """Use the Lake configuration to map Lean files to module names."""
+        root = Path(root).resolve()
+        executable = executable if executable is not None else self._executable(root)
+        return self.workspace.discover(self._run, root, files, executable)
+
+    _directory = staticmethod(_directory)
+    _read = staticmethod(_read)
+    _write = staticmethod(_write)
+    compiled_identity = staticmethod(compiled_identity)
+    compiled_receipt_current = staticmethod(compiled_receipt_current)
+    lookup = staticmethod(lookup)
+
+    def publish(self, root: Path, key: str, report: dict, before: dict | None) -> dict | None:
+        """Save the report if the input hashes agree."""
+        return self.workspace.publish(self.PIPELINE, self.CacheUnavailable, root, key, report, before)
+
+    def compiled_receipt(self, root: Path, identity: dict | None) -> dict | None:
+        """Save the list of compiled inputs for this pipeline."""
+        return self.workspace.compiled_receipt(self.PIPELINE, root, identity)

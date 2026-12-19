@@ -8,14 +8,13 @@ import math
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1139,69 +1138,17 @@ class _CompletionCallbackError(Exception):
 class Spawn(_spawn_core.ManagedSpawn):
     """Start and stop Optimize workers and record their process identities."""
 
-    json = json
+    PIPELINE = "optimize"
     __file__ = __file__
     __name__ = __name__
-    asyncio = asyncio
-    os = os
-    sys = sys
-    tempfile = tempfile
     time = time
-    Path = Path
     _shared_spawn = _shared_spawn
-    _drain_spawn_cleanup = staticmethod(_spawn_core._drain_spawn_cleanup)
-    _idle_guard = staticmethod(_spawn_core._idle_guard)
-    _max_retries = staticmethod(_spawn_core._max_retries)
-    _record_process_group_closed = staticmethod(_spawn_core._record_process_group_closed)
-    _retry_sleep = staticmethod(_spawn_core._retry_sleep)
     _UnsuccessfulTurnError = _UnsuccessfulTurnError
     SpawnCleanupError = SpawnCleanupError
     _CompletionCallbackError = _CompletionCallbackError
 
-    def assert_closed(self, root: 'Path') -> 'None':
-        """Read-only conservative registry check; never kill a saved PID on resume.
-
-    Old registrations do not contain sufficient birth identity to authorize a
-    signal. Any currently existing PID/group is therefore a blocker, even if it
-    may be unrelated PID reuse. Dead records remain as recoverable evidence.
-    """
-        directory = self.Path(root) / ".unity" / "jobs" / "optimize"
-        receipts = self.Path(root) / ".unity" / "forum" / "optimize" / "processes"
-        records = [(path, False) for path in directory.glob("*.json")]
-        records.extend((path, True) for path in receipts.glob("*.json") if not path.name.endswith(".closed.json"))
-        for path, worker_receipt in records:
-            if path.is_symlink(): raise ValueError("Optimize job registry contains a redirected record")
-            try:
-                content = path.read_bytes()
-                record = json.loads(content)
-                pid = int(record["pid"])
-                pgid = int(record.get("pgid") or 0)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                raise ValueError("cannot verify saved Optimize job closure: " + path.name) from exc
-            if pid <= 0 or pgid < 0: raise ValueError("invalid Optimize process registration")
-            if worker_receipt:
-                if record.get("sid") != pgid or pgid != pid or not (record.get("start_ticks") or record.get("birth")):
-                    raise ValueError("worker receipt lacks complete process birth/session identity")
-                closure_path = path.with_suffix(".closed.json")
-                if closure_path.exists():
-                    if closure_path.is_symlink(): raise ValueError("worker closure receipt is redirected")
-                    closure = json.loads(closure_path.read_text())
-                    if (closure.get("receipt_sha256") != hashlib.sha256(content).hexdigest()
-                            or closure.get("pgid") != pgid or closure.get("group_empty") is not True):
-                        raise ValueError("worker closure receipt does not bind its exact birth receipt")
-                    continue
-            for target, group in ((pid, False), (pgid, True)):
-                if not target or (group and os.name != "posix"): continue
-                try:
-                    (os.killpg if group else os.kill)(target, 0)
-                except ProcessLookupError:
-                    continue
-                except PermissionError as exc:
-                    raise ValueError("cannot verify saved Optimize process closure; no signal sent") from exc
-                raise ValueError("a registered Optimize process or process group still exists; verify closure before resuming")
-
     _console = Console()
-    CompletionCallback = Callable[[str | None], Awaitable[str | None]]
+    CompletionCallback = _spawn_core.CompletionCallback
 
     def _worktree_write_roots(self, cwd: Path, *, profile: str | None = None) -> tuple[Path, ...]:
         """Grant worker source access, plus the shared paths used by existing tools.
@@ -1291,249 +1238,56 @@ class Spawn(_spawn_core.ManagedSpawn):
             "source-read-only phase."
         )
 
-    # ── env (per-agent, never global) ──────────────────────────────────────────────
-
     _OPTIMIZE_MCP_ENV_KEYS = (
-        "PATH",
-        "UNITY_REAL_LAKE",
-        "UNITY_REAL_LEAN",
-        "UNITY_OPTIMIZE_PROJECT_ROOT",
-        "UNITY_OPTIMIZE_TASK_ID",
-        "UNITY_OPTIMIZE_SCORE_REQUEST_ID",
-        "UNITY_OPTIMIZE_PHASE_DISPATCH_ID",
-        "UNITY_OPTIMIZE_STRATEGY_ID",
-        "UNITY_OPTIMIZE_AUTHOR",
-        "UNITY_OPTIMIZE_WORKTREE",
-        "UNITY_OPTIMIZE_BASE_SHA",
-        "UNITY_OPTIMIZE_PROCESS_RECEIPTS",
-        "UNITY_OPTIMIZE_PROFILE",
-        "UNITY_OPTIMIZE_SCRATCH",
-        "UNITY_OPTIMIZE_WORKFLOW",
-        "UNITY_OPTIMIZE_LAKE_ARGS",
-        "UNITY_OPTIMIZE_DRAFT_PATH",
-        "UNITY_AGENT_NAME",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "UV_TOOL_DIR",
-        "UV_TOOL_BIN_DIR",
-        "LAKE_CACHE_DIR",
+        "PATH", "UNITY_REAL_LAKE", "UNITY_REAL_LEAN", "UNITY_OPTIMIZE_PROJECT_ROOT",
+        "UNITY_OPTIMIZE_TASK_ID", "UNITY_OPTIMIZE_SCORE_REQUEST_ID",
+        "UNITY_OPTIMIZE_PHASE_DISPATCH_ID", "UNITY_OPTIMIZE_STRATEGY_ID", "UNITY_OPTIMIZE_AUTHOR",
+        "UNITY_OPTIMIZE_WORKTREE", "UNITY_OPTIMIZE_BASE_SHA", "UNITY_OPTIMIZE_PROCESS_RECEIPTS",
+        "UNITY_OPTIMIZE_PROFILE", "UNITY_OPTIMIZE_SCRATCH", "UNITY_OPTIMIZE_WORKFLOW",
+        "UNITY_OPTIMIZE_LAKE_ARGS", "UNITY_OPTIMIZE_DRAFT_PATH",
+        *_spawn_core.PROJECT_ENV_KEYS,
     )
 
-    _OPTIMIZE_UVX_ENV_KEYS = (
-        "PATH", "TMPDIR", "TMP", "TEMP", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR",
-    )
+    _OPTIMIZE_UVX_ENV_KEYS = _spawn_core.UVX_ENV_KEYS
 
     def optimize_mcp_with_runtime_env(
         self, servers: dict, environ: Mapping[str, str],
     ) -> dict:
-        """Bind optimize's local services to a worker's non-secret runtime.
-
-    Stdio SDKs may inherit the guarded PATH without its companion variables.
-    They also omit UV_TOOL_DIR, causing uvx to write to the read-only global
-    tools install. Explicitly forward worker scratch paths to both uvx services.
-    Never forward the whole worker environment (which contains credentials) or
-    alter shared mappings; retain each service's explicitly configured keys.
-    """
+        """Pass only the permitted worker variables to each local service."""
         return _spawn_core.formal_mcp_with_runtime_env(
             self._OPTIMIZE_MCP_ENV_KEYS, self._OPTIMIZE_UVX_ENV_KEYS, servers, environ,
         )
 
-    # Audited names from OPTIMIZE_{LEAN,AXLE,ARISTOTLE}_TOOLS.md. A newly installed
-    # service tool is not automatically authorized. Forum names come from its actual
-    # phase registration below, rather than a second copy of that contract.
-    _OPTIMIZE_LEAN_INSPECTION_TOOLS = (
-        "lean_goal", "lean_term_goal", "lean_diagnostic_messages", "lean_file_outline",
-        "lean_hover_info", "lean_completions", "lean_declaration_file", "lean_references",
-        "lean_local_search", "lean_leansearch", "lean_loogle", "lean_leanfinder",
-        "lean_state_search", "lean_hammer_premise", "lean_code_actions", "lean_run_code",
-        "lean_verify", "lean_minimal_hypotheses", "lean_profile_proof", "lean_get_widgets",
-        "lean_get_widget_source",
-    )
-    _OPTIMIZE_AXLE_INSPECTION_TOOLS = (
-        "check", "verify_proof", "highlight", "extract_decls", "list_environments",
-        "read_share_url", "read_docs",
-    )
-    _OPTIMIZE_AXLE_PROOF_TOOLS = (
-        "repair_proofs", "simplify_theorems", "disprove", "merge", "rename", "normalize",
-        "theorem2lemma", "theorem2sorry", "have2lemma", "have2sorry", "sorry2lemma",
-        "share_url",
-    )
-    _OPTIMIZE_ARISTOTLE_INSPECTION_TOOLS = (
-        "aristotle_status", "aristotle_wait", "aristotle_list",
-    )
+    _OPTIMIZE_LEAN_INSPECTION_TOOLS = _spawn_core.LEAN_INSPECTION_TOOLS
+    _OPTIMIZE_AXLE_INSPECTION_TOOLS = _spawn_core.AXLE_INSPECTION_TOOLS
+    _OPTIMIZE_AXLE_PROOF_TOOLS = _spawn_core.AXLE_PROOF_TOOLS
+    _OPTIMIZE_ARISTOTLE_INSPECTION_TOOLS = _spawn_core.ARISTOTLE_INSPECTION_TOOLS
 
     def _optimize_codex_tool_policy(self, mcp_servers: dict, phase: str, *,
                                     score_only: bool = False) -> dict[str, tuple[str, ...]]:
-        """Authorize only this phase's existing public tools on known transports.
-
-    Codex MCP approval is independent of shell approval_policy. Preapproval here
-    is scoped to the pipeline API already delegated to this worker, not to an
-    arbitrary server or any tools it might advertise in a future release.
-    """
+        """Check the requested command and tools against this phase."""
         from .forum.optimize_server import PROFILE_TOOLS, SCORE_TOOLS
 
         if phase not in PROFILE_TOOLS:
             raise ValueError(f"unknown optimize MCP phase {phase!r}")
-        catalogs = {
-            "unity-forum": tuple(tool.__name__ for tool in
-                                 (SCORE_TOOLS if score_only else PROFILE_TOOLS[phase])),
-            "lean-lsp": self._OPTIMIZE_LEAN_INSPECTION_TOOLS
-                + (("lean_multi_attempt",) if phase == "optimizing" and not score_only else ()),
-            "axle": self._OPTIMIZE_AXLE_INSPECTION_TOOLS
-                + (self._OPTIMIZE_AXLE_PROOF_TOOLS if phase == "optimizing" and not score_only else ()),
-            "aristotle": self._OPTIMIZE_ARISTOTLE_INSPECTION_TOOLS
-                + (("aristotle_submit", "aristotle_result", "aristotle_cancel")
-                   if phase == "optimizing" and not score_only else ()),
-        }
-        # lean_build is intentionally not authorized: workers must not initiate the
-        # controller's project-wide build through either native MCP or the bridge.
-        transports = {
-            "lean-lsp": ("uvx", ["lean-lsp-mcp"]),
-            "axle": ("uvx", ["--from", "axiom-axle-mcp", "axle-mcp-server"]),
-            "aristotle": (sys.executable, ["-m", "unity.aristotle"]),
-        }
-        result = {}
-        for name, cfg in mcp_servers.items():
-            if name not in catalogs or cfg.get("url"):
-                raise ValueError(f"unrecognized optimize MCP transport {name!r}")
-            args = cfg.get("args", [])
-            if name == "unity-forum":
-                trusted = (
-                    cfg.get("command") == sys.executable
-                    and isinstance(args, list) and len(args) in {8, 10}
-                    and args[:3] == ["-m", "unity.forum.optimize_server", "--forum-dir"]
-                    and args[4] == "--project-root" and args[6:8] == ["--profile", phase]
-                    and (len(args) == 8 or (args[8] == "--author" and isinstance(args[9], str)))
-                )
-            else:
-                command, expected_args = transports[name]
-                trusted = cfg.get("command") == command and args == expected_args
-            if not trusted:
-                raise ValueError(f"unexpected optimize MCP command/profile for {name!r}")
-            allowed = catalogs[name]
-            if "enabled_tools" in cfg:
-                allowed = tuple(tool for tool in allowed if tool in cfg["enabled_tools"])
-            disabled = cfg.get("disabled_tools", ())
-            result[name] = tuple(tool for tool in allowed if tool not in disabled)
-        return result
+        return _spawn_core.codex_tool_policy(
+            mcp_servers, "optimize", phase, "unity.forum.optimize_server",
+            SCORE_TOOLS if score_only else PROFILE_TOOLS[phase],
+            proof=phase == "optimizing" and not score_only, allow_author=True,
+        )
 
-    def _optimize_codex_policy_overrides(
-        self, policy: dict[str, tuple[str, ...]], mcp_servers: dict,
-    ) -> tuple[str, ...]:
-        """Pin scoped approval above project config, without changing shell approvals."""
-        return _spawn_core._codex_policy_overrides(policy, mcp_servers)
+    _optimize_codex_policy_overrides = staticmethod(_spawn_core._codex_policy_overrides)
 
     def _optimize_codex_shell_overrides(self, environ: Mapping[str, str]) -> tuple[str, ...]:
-        """Keep every phase on its assigned runtime, including non-login shell calls."""
-        return ("allow_login_shell=false", "features.shell_snapshot=false") + tuple(
-            "shell_environment_policy.set." + key + "=" + json.dumps(environ[key])
-            for key in self._OPTIMIZE_MCP_ENV_KEYS if key in environ
-        )
+        return _spawn_core.codex_shell_overrides(self._OPTIMIZE_MCP_ENV_KEYS, environ)
 
     def _process_group_wrapper(self, executable: Path, directory: Path, label: str, *, isolated=False) -> tuple[Path, Path]:
-        """Wrap a CLI so its entire process tree has an optimize-owned process group."""
-        wrapper = directory / f"{label}-group-wrapper"
-        pid_file = directory / f"{label}-group.pid"
-        wrapper.write_text(
-            f"#!{sys.executable}{' -I' if isolated else ''}\n"
-            "import os, sys, json, pathlib, subprocess, time, uuid\n"
-            "os.setsid()\n"
-            f"breadcrumb = pathlib.Path({str(pid_file.with_suffix('.receipt'))!r})\n"
-            "breadcrumb.unlink(missing_ok=True)\n"
-            f"pid_path = pathlib.Path({str(pid_file)!r})\n"
-            "pid_pending = pid_path.with_suffix('.pid.tmp')\n"
-            "pid_pending.write_text(str(os.getpid()))\n"
-            "os.replace(pid_pending, pid_path)\n"
-            "receipt_dir = os.environ.get('UNITY_OPTIMIZE_PROCESS_RECEIPTS')\n"
-            "if receipt_dir:\n"
-            "    destination = pathlib.Path(receipt_dir)\n"
-            "    if not destination.is_absolute() or destination.resolve() != destination:\n"
-            "        raise RuntimeError('owned process receipts need an exact absolute directory')\n"
-            "    destination.mkdir(parents=True, exist_ok=True)\n"
-            "    pid = os.getpid()\n"
-            "    ticks = None\n"
-            "    if sys.platform.startswith('linux'):\n"
-            "        ticks = int(pathlib.Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19])\n"
-            "        birth = None\n"
-            "    else:\n"
-            "        birth = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, check=True).stdout.strip()\n"
-            "        if not birth:\n"
-            "            raise RuntimeError('owned process birth observation unavailable')\n"
-            f"    receipt = dict(schema_version=1, pid=pid, pgid=os.getpgrp(), sid=os.getsid(0), start_ticks=ticks, birth=birth, cwd=os.getcwd(), executable={str(executable)!r}, created_at=time.time())\n"
-            "    receipt_path = destination / (str(pid) + '-' + uuid.uuid4().hex + '.json')\n"
-            "    with os.fdopen(os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as handle:\n"
-            "        json.dump(receipt, handle, sort_keys=True)\n"
-            "        handle.flush()\n"
-            "        os.fsync(handle.fileno())\n"
-            "    pending = breadcrumb.with_suffix('.receipt.tmp')\n"
-            "    pending.write_text(str(receipt_path))\n"
-            "    os.replace(pending, breadcrumb)\n"
-            f"os.execv({str(executable)!r}, [{str(executable)!r}, *sys.argv[1:]])\n"
-        )
-        wrapper.chmod(0o700)
-        return wrapper, pid_file
+        return self._receipt_wrapper(executable, directory, label, isolated=isolated)
 
-    _PROCESS_GROUP_CLOSE_TIMEOUT = 1.0
-    _PROCESS_GROUP_POLL_SECONDS = 0.01
-
-    async def _terminate_process_group(self, pid_file: Path | None, *, captured_births=None) -> None:
-        try:
-            await self._terminate_process_group_checked(pid_file, captured_births=captured_births)
-        except Exception as exc:
-            raise SpawnCleanupError('owned process group closure could not be verified') from exc
-
-    # ── stream helpers ──────────────────────────────────────────────────────────────
-
-    # Transient API failures are retried; the cap follows the MAX_ATTEMPTS env flag
-    # (blank/unset = retry indefinitely). Rate limits get a short backoff; other
-    # failures (overloads, dead providers) wait longer between attempts.
-
-    # Signatures of permanent failures (dead CLI, bad/exhausted credentials): retrying
-    # these forever just burns wall-clock — give up after two attempts regardless of
-    # the MAX_ATTEMPTS-driven cap for transient errors.
-
-    def _give_up(self, exc, attempt: int) -> bool:
-        return _spawn_core._give_up(self, exc, attempt)
-
-    # Last-run accounting per agent name, harvested by spawn() into .unity/logs/run.jsonl
-    # so benchmark runs can compare cost across rosters.
     _last_run_stats: dict[str, dict] = {}
-
-    # Per-agent buffer assembling streamed token deltas into whole log lines.
     _delta_buf: dict[str, str] = {}
 
-    def _stop_requested(self, cwd) -> bool:
-        """Safe stop: .unity/stop-requested asks agents to end after the current stream item."""
-        from .config import find_unity_dir
-        u = find_unity_dir(self.Path(cwd))
-        return u is not None and (u / "stop-requested").exists()
-
-    # ── backends ────────────────────────────────────────────────────────────────────
-
-    def _claude_sandbox_tmpdir(self) -> Path:
-        """Keep Claude's HTTP/SOCKS bridge sockets below Unix path limits.
-
-    Worker cache paths can be much longer than sockaddr_un.sun_path. This is
-    private, invocation-local socket scratch, not a replacement for those
-    persistent caches or for the MCP servers' explicitly configured runtime.
-    """
-        import shutil
-
-        scratch = self.Path(tempfile.mkdtemp(prefix="uo-", dir="/tmp"))
-        try:
-            scratch.chmod(0o700)
-            # Claude 2.1.105 appends a 16-hex nonce. Use the smaller macOS bound
-            # (104 bytes, including NUL), which also fits Linux's 108-byte field.
-            for root in (scratch, scratch.resolve()):
-                for bridge in ("http", "socks"):
-                    socket_path = root / f"claude-{bridge}-{'0' * 16}.sock"
-                    if len(os.fsencode(socket_path)) >= 104:
-                        raise ValueError("Claude sandbox socket path exceeds Unix socket limit")
-            return scratch
-        except BaseException:
-            shutil.rmtree(scratch)
-            raise
+    _socket_prefix = "uo-"
 
     async def claude_spawner(self, agent: Agent, system_prompt: str, prompt: str, cwd: Path,
                              mcp_servers: dict, *, permission: str = "bypassPermissions",
@@ -1551,66 +1305,12 @@ class Spawn(_spawn_core.ManagedSpawn):
                             writable_roots: tuple[Path, ...] = (), *,
                             optimize_phase: str | None = None,
                             score_only: bool = False) -> str | None:
-        """Seed CODEX_HOME/config.toml with a custom provider (if base_url), MCP servers,
-    and workspace-write sandbox tuning. Returns the provider id to pass as
-    model_provider, or None for the default openai provider."""
+        """Select the tools for the phase and write the Codex settings."""
         policy = (self._optimize_codex_tool_policy(mcp_servers, optimize_phase, score_only=score_only)
                   if optimize_phase is not None else {})
-        home.mkdir(parents=True, exist_ok=True)
-        # No api_key -> ride the user's Codex subscription: copy their login into this
-        # agent's isolated CODEX_HOME.
-        if not agent.api_key:
-            user_auth = self.Path.home() / ".codex" / "auth.json"
-            if user_auth.exists():
-                import shutil
-                shutil.copy2(user_auth, home / "auth.json")
-        lines: list[str] = []
-        # Keep network access for tools, without granting the main source checkout.
-        lines += ["[sandbox_workspace_write]", "network_access = true"]
-        if writable_roots:
-            lines.append("writable_roots = " + json.dumps([str(path) for path in writable_roots]))
-            lines += ["exclude_slash_tmp = true", "exclude_tmpdir_env_var = true"]
-        lines.append("")
-        provider = None
-        if agent.base_url:
-            provider = "unity"
-            lines += [
-                "[model_providers.unity]",
-                'name = "unity"',
-                f'base_url = "{agent.base_url}"',
-                'env_key = "CODEX_API_KEY"',
-                # codex-cli >= 0.132 dropped wire_api="chat"; providers must speak the
-                # OpenAI Responses API (vLLM and FreeInference both serve /v1/responses).
-                'wire_api = "responses"',
-                "",
-            ]
-        for name, cfg in (mcp_servers or {}).items():
-            lines.append(f"[mcp_servers.{name}]")
-            if cfg.get("command"):
-                lines.append("command = " + json.dumps(cfg["command"]))
-                if cfg.get("args"):
-                    lines.append("args = " + json.dumps(cfg["args"]))
-            elif cfg.get("url"):
-                lines.append("url = " + json.dumps(cfg["url"]))
-                headers = cfg.get("http_headers") or cfg.get("headers")
-                if headers:
-                    lines.append("http_headers = { " + ", ".join(
-                        f"{json.dumps(key)} = {json.dumps(value)}" for key, value in headers.items()
-                    ) + " }")
-            if name in policy:
-                lines.append("enabled_tools = " + json.dumps(policy[name]))
-                lines.append('default_tools_approval_mode = "prompt"')
-            lines.append("")
-            if cfg.get("env"):
-                lines.append(f"[mcp_servers.{name}.env]")
-                for k, v in cfg["env"].items():
-                    lines.append(f'{k} = {json.dumps(str(v), ensure_ascii=False)}')
-                lines.append("")
-            for tool in policy.get(name, ()):
-                lines.extend((f"[mcp_servers.{name}.tools.{tool}]",
-                              'approval_mode = "approve"', ""))
-        (home / "config.toml").write_text("\n".join(lines))
-        return provider
+        return _spawn_core._write_codex_config(
+            self, home, agent, mcp_servers, writable_roots, project=True, policy=policy,
+        )
 
     # Some custom Responses providers do not expose native MCP. The documented
     # shell bridge remains a transport fallback, not a way around a denied call.
@@ -1630,9 +1330,6 @@ class Spawn(_spawn_core.ManagedSpawn):
 
     def _codex_mcp_note(self, profile: str, phase: str | None = None) -> str:
         return self._OPTIMIZE_CODEX_MCP_NOTE + self._planning_file_prompt(phase)
-
-    _CODEX_CANCELLED_CLOSE_TIMEOUT = 0.25
-    _CODEX_NOTIFICATION_DRAIN_TIMEOUT = 1.0
 
     async def codex_spawner(self, agent: Agent, system_prompt: str, prompt: str, cwd: Path,
                             mcp_servers: dict, *, permission: str = "bypassPermissions",
@@ -1670,8 +1367,6 @@ class Spawn(_spawn_core.ManagedSpawn):
             raise
         finally:
             self._finish_agy_sandboxes(sandboxes, cleanup_failed)
-
-    # ── dispatch ──────────────────────────────────────────────────────────────────
 
     def _optimize_external_tools_prompt(self, mcp_servers: dict) -> str:
         """Describe configured optimization tools without exposing credentials."""

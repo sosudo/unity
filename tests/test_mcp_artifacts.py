@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from asyncclick.testing import CliRunner
 
-from unity.commands import mcp as mcp_module
+from unity import cli as mcp_module
 from unity.config import Paths
 from unity.forum import server
 
@@ -37,7 +37,7 @@ class McpArtifactTests(unittest.IsolatedAsyncioTestCase):
                  "UNITY_AGENT_NAME": "Ada",
              }):
             return await runner.invoke(
-                mcp_module.command,
+                mcp_module.mcp,
                 ["forum", "forum_read", json.dumps({"thread_id": "global"})],
                 catch_exceptions=False,
             )

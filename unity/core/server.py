@@ -1938,3 +1938,569 @@ def project_refine_chunks(hooks, state_api, author: str, expected_revision: int,
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
         return result
+
+
+class FormalForum:
+    """Use the state and settings of one Forum server for each request."""
+
+    def __init__(self, hooks, module):
+        self.hooks = hooks
+        self.module = module
+        self.pipeline = hooks.PIPELINE
+        self._bind_tools()
+
+    @property
+    def state(self):
+        """Get the current state interface of this server."""
+        return getattr(self.hooks, self.pipeline + "_state")
+
+    @property
+    def contract(self):
+        """Get the current contract interface of this server."""
+        return getattr(self.hooks, self.pipeline + "_contract")
+
+    @property
+    def files(self):
+        """Get the current file checks from the pipeline."""
+        return getattr(self.module, self.pipeline + "_spec")
+
+    def set_paths(self, forum_dir: Path, project_root: Path, profile: str) -> None:
+        """Check the profile before you set the paths and create the Forum directory."""
+        hooks = self.hooks
+        if profile not in hooks.PROFILES:
+            raise ValueError(f"unknown {self.pipeline} Forum profile '{profile}'")
+        hooks.FORUM_DIR = Path(forum_dir)
+        hooks.PROJECT_ROOT = Path(project_root).resolve()
+        hooks.PROFILE = profile
+        hooks.FORUM_DIR.mkdir(parents=True, exist_ok=True)
+
+    def set_discussion(self) -> None:
+        """Use the selected Forum directory and project for discussion."""
+        hooks = self.hooks
+        hooks.discussion.FORUM_DIR = hooks.FORUM_DIR
+        hooks.discussion.PROJECT_ROOT = hooks.PROJECT_ROOT
+        hooks.discussion.ICRL_ENABLED = False
+
+    def _root(self) -> Path:
+        return _formal_root(self.hooks, self.pipeline)
+
+    def _artifacts_dir(self) -> Path:
+        return self.hooks._root() / ".unity" / "artifacts"
+
+    @staticmethod
+    def _author(author: str) -> str:
+        return _author(author)
+
+    def _thread_id(self, thread_id: str) -> str:
+        key = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(thread_id or "global")).strip("-")
+        return self.pipeline + "-" + (key or "global")
+
+    def _ensure_thread(self, thread_id: str) -> str:
+        return _ensure_thread(self.hooks, self.pipeline.capitalize(), thread_id)
+
+    def _mirror(self, author: str, title: str, body: str, target: str = "") -> None:
+        tid = self.hooks._ensure_thread(target or "global")
+        self.hooks.discussion.forum_post(tid, author, f"{title}\n\n{body}"[:8000])
+
+    @staticmethod
+    def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+        return _git(cwd, *args, check=check)
+
+    def _finalization_lock(self, author: str):
+        return _finalization_lock(self.hooks, self.pipeline, author)
+
+    def _merge_lock(self):
+        """Serialize contract/source reopen with controller integration and final acceptance."""
+        return _merge_lock(self.hooks)
+
+    def _try_merge_lock(self):
+        """Never wait for main while holding a worker's finalization lock."""
+        return _try_merge_lock(self.hooks)
+
+    def _submit_formal_commit(
+        self,
+        strategy_id: str,
+        author: str,
+        task_id: str,
+        commit_sha: str,
+        *,
+        notes: str = "",
+        supersedes: str = "",
+        stage: str = "complete",
+        outputs: list[dict] | None = None,
+        obsolete_files: list[dict] | None = None,
+        submission_context: dict | None = None,
+    ) -> dict:
+        cache = getattr(self.module, self.pipeline + "_workspace")
+        return _submit_formal_commit(
+            self.hooks, cache, self.files, self.contract, self.state,
+            strategy_id, author, task_id, commit_sha, notes=notes, supersedes=supersedes, stage=stage,
+            outputs=outputs, obsolete_files=obsolete_files, submission_context=submission_context,
+        )
+
+    def read_metrics(self, forum_dir: Path, project_root: Path) -> dict:
+        """Read telemetry; repair latency ends at diagnostic clearance, not acceptance."""
+        return read_metrics(self.state, self.pipeline, forum_dir, project_root)
+
+    def _task_focus(self, state: dict, author: str, task_id: str = "") -> tuple[set[str], set[str]]:
+        """Keep direct assignments distinct from their supporting prerequisites."""
+        return _task_focus(self.hooks, self.state, self.pipeline.upper(), state, author, task_id)
+
+    @staticmethod
+    def _related_tasks(state: dict, task_ids: set[str]) -> set[str]:
+        """Include the prerequisite closure without broadening a focused view."""
+        return _related_tasks(state, task_ids)
+
+    @staticmethod
+    def _finding_view(state: dict, finding: dict) -> dict:
+        """Annotate capture-context drift without modifying the durable evidence."""
+        return _finding_view(state, finding)
+
+    def _relevant_findings(self, state: dict, related: set[str]) -> list[dict]:
+        return _relevant_findings(self.hooks, state, related)
+
+    def _verified_dependency_outputs(self, state: dict, task_ids: set[str]) -> list[dict]:
+        """Advertise only current controller-verified outputs, never local claims."""
+        return _verified_dependency_outputs(self.state, state, task_ids)
+
+    @staticmethod
+    def _spec(state: dict) -> dict:
+        formal = state.get("formalization", {})
+        return formal.get("spec") or (formal.get("contract") or {}).get("spec") or {}
+
+    def _detail(self, payload: dict, source: str) -> str:
+        return _detail(self.hooks, self.pipeline, payload, source)
+
+    def _requirement_spec(self, state: dict, requirements: list[dict]) -> dict:
+        """Resolve only the immutable citations/prerequisites needed by these rows."""
+        return _requirement_spec(self.hooks, state, requirements)
+
+    def verification_blockers(self, state: dict, task_id: str = "") -> list[dict]:
+        """Last checked candidate failures, never future global completion conditions."""
+        return verification_blockers(self.state, state, task_id)
+
+    def global_completion_requirements(self, state: dict) -> list[dict]:
+        return global_completion_requirements(self.contract, state)
+
+    def task_readiness(self, state: dict, task_id: str) -> dict:
+        """Expose the actual graph without interpreting free-text obstacle reports."""
+        return task_readiness(self.state, state, task_id)
+
+    def _read_finding_file(self, tree_fd: int, relative: Path) -> bytes:
+        """Read a stable bounded source file, without following any path-component symlink."""
+        return _read_finding_file(self.hooks, tree_fd, relative)
+
+    def _snapshot_finding_files(self, author: str, files: list[str], target: str) -> tuple[list[dict], dict]:
+        """Save explicitly shared source; never create/commit/reset an agent's worktree."""
+        return _snapshot_finding_files(
+            self.hooks, self.state, self.pipeline, author, files, target,
+        )
+
+    def _current_formal_candidate(self, state: dict, candidate: dict) -> bool:
+        return self.state.candidate_is_current(state, candidate)
+
+    def has_pending_formal_candidate(self, state: dict, author: str = "") -> bool:
+        """Whether current-revision candidate bytes must remain on an author's branch."""
+        return has_pending_formal_candidate(self.hooks, self.state, state, author)
+
+    def unresolved_formal_tasks(self, state: dict, author: str) -> list[str]:
+        """Current claimed/assisted work and queued candidate targets for an author."""
+        return unresolved_formal_tasks(self.hooks, self.state, state, author)
+
+    @staticmethod
+    def _sync_blocked(reason: str, error: str) -> dict:
+        return {"ok": False, "blocked": True, "reason": reason, "error": error}
+
+    def _accepted_formal_main(self, state: dict) -> str:
+        return _accepted_formal_main(self.hooks, state)
+
+    def ready_statement_prerequisites(self, state: dict, task_id: str) -> list[dict]:
+        """Ready missing interfaces upstream of a blocked informal assignment only."""
+        return ready_statement_prerequisites(self.state, state, task_id)
+
+    @staticmethod
+    def _declared_prerequisite(state: dict, task_id: str, prerequisite_id: str) -> bool:
+        """An exact repair may revisit an existing statement or proof prerequisite."""
+        return _declared_prerequisite(state, task_id, prerequisite_id)
+
+    def _checkpoint_manifest_path(self, author: str, task_id: str, run_id: str) -> Path:
+        key = self.state.digest([run_id, self.state.author_key(author), task_id])
+        return self.hooks.FORUM_DIR / "worktree-checkpoints" / f"{key}.json"
+
+    def _worktree_assignment_path(self, author: str, state: dict) -> Path:
+        key = self.state.digest([state.get("run_id", ""), self.state.author_key(author)])
+        return self.hooks.FORUM_DIR / "worktree-checkpoints" / f"{key}.assignment.json"
+
+    def _record_worktree_assignment(self, author: str, task_id: str, revision: int | None,
+                                   state: dict, *, pending: bool = False,
+                                   repair_handoff: dict | None = None) -> dict:
+        return _record_worktree_assignment(
+            self.hooks, self.state, author, task_id, revision, state, pending=pending,
+            repair_handoff=repair_handoff,
+        )
+
+    def _saved_task_checkpoint(self, author: str, task_id: str, state: dict) -> dict | None:
+        return _saved_task_checkpoint(self.hooks, self.state, author, task_id, state)
+
+    def _checkpoint_task_worktree(self, tree: Path, author: str, task_id: str, task_revision: int | None) -> dict:
+        """Checkpoint a stopped, locked tree before reassignment; never accept it.
+
+        The immutable ref/artifacts and small recovery manifest precede any reset.
+        Ignored private files are not added to Git or mixed into future candidates.
+        """
+        pipeline = self.hooks.PIPELINE if self.pipeline == "bump" else self.pipeline
+        return _checkpoint_task_worktree(
+            self.hooks, self.state, pipeline, tree, author, task_id, task_revision,
+        )
+
+    def _restore_private_files(self, tree: Path, artifact_id: str) -> list[str]:
+        """Restore only private paths; never follow a parent symlink out of the tree."""
+        return _restore_private_files(self.hooks, tree, artifact_id)
+
+    def _restore_task_checkpoint_if_current(
+        self,
+        tree: Path, author: str, task_id: str, task_revision: int | None, state: dict, main_sha: str,
+    ) -> dict:
+        return _restore_task_checkpoint_if_current(
+            self.hooks, self.state, tree, author, task_id, task_revision, state, main_sha,
+        )
+
+    def _reset_formal_assignment(self, tree: Path, author: str, task_id: str, revision: int | None,
+                                 state: dict, main_sha: str, *, repair_handoff: dict | None = None) -> dict:
+        # The previous task is already checkpointed (or complete/clean). Persist
+        # the intended assignment BEFORE changing Git, so an interrupted restore
+        # cannot subsequently checkpoint the target bytes under the previous task.
+        return _reset_formal_assignment(
+            self.hooks, tree, author, task_id, revision, state, main_sha, repair_handoff=repair_handoff,
+        )
+
+    def _finish_repair_handoff(self, state: dict, author: str, handoff: dict) -> None:
+        """Release only the checkpointed related claim, after successful reset."""
+        return _finish_repair_handoff(self.state, state, author, handoff)
+
+    def prepare_formal_worktree(
+        self,
+        author: str,
+        previous_task: str = "",
+        next_task: str = "",
+        *,
+        expected_revision: int | None = None,
+        repair_id: str = "",
+        repair_input_sha256: str = "",
+    ) -> dict:
+        """Prepare a stopped worker for another task without erasing unresolved work.
+
+        Completed work may be refreshed; yielded/prerequisite work is checkpointed
+        before reassignment, including ignored private files. This is
+        controller-only, not an agent tool. The state lock
+        serializes the final guard with new claims; the author lock protects both
+        candidate submission APIs and their immutable commit ancestry.
+        """
+        return prepare_formal_worktree(
+            self.hooks, self.state, author, previous_task, next_task, expected_revision=expected_revision,
+            repair_id=repair_id, repair_input_sha256=repair_input_sha256,
+        )
+
+    def run(self, forum_dir: Path, project_root: Path, profile: str) -> None:
+        self.hooks.configure(forum_dir, project_root, profile)
+        self.hooks.build_server(profile).run()
+
+    def main(self) -> None:
+        """Read the command arguments and start the Forum server for the selected profile."""
+        parser = self.hooks.argparse.ArgumentParser(description=self.hooks.__doc__)
+        parser.add_argument("--forum-dir", type=Path, required=True)
+        parser.add_argument("--project-root", type=Path, required=True)
+        parser.add_argument("--profile", choices=sorted(self.hooks.PROFILES), required=True)
+        args = parser.parse_args()
+        self.hooks.run(args.forum_dir, args.project_root, args.profile)
+
+    def _bind_tools(self):
+        """Bind a separate set of tools to each server. Read its current settings on each call."""
+        hooks = self.hooks
+
+        def tool(function):
+            """Keep the name and description that the server publishes."""
+            function.__module__ = hooks.__name__
+            function.__qualname__ = function.__name__
+            if function.__doc__:
+                function.__doc__ = function.__doc__.replace("{pipeline}", self.pipeline)
+            setattr(self, function.__name__, function)
+            return function
+
+        @tool
+        def forum_post(thread_id: str, author: str, content: str, reply_to: list[str] | None = None) -> dict:
+            """Post free-form discussion; this does not reserve work or submit results."""
+            author = hooks._author(author)
+            return hooks.discussion.forum_post(hooks._ensure_thread(thread_id), author, content, reply_to)
+
+        @tool
+        def forum_read(thread_id: str, sort: str = "hot") -> dict:
+            """Read one raw discussion thread when the compact brief is insufficient."""
+            return hooks.discussion.forum_read(hooks._ensure_thread(thread_id), sort)
+
+        @tool
+        def artifact_info(artifact_id: str) -> dict:
+            """Return immutable artifact metadata without loading its content."""
+            return hooks.artifacts.artifact_info(hooks._artifacts_dir(), artifact_id)
+
+        @tool
+        def artifact_read(artifact_id: str, offset: int = 0, limit: int = 12000) -> dict:
+            """Read one bounded page of an immutable artifact."""
+            return hooks._server_core.formal_artifact_read(hooks, self.pipeline, artifact_id, offset, limit)
+
+        @tool
+        def read_finding(finding_id: str) -> str:
+            """Read an exact finding and its immutable code references, including superseded work."""
+            return hooks._server_core.read_finding(hooks, self.state, finding_id)
+
+        @tool
+        def register_strategy(
+            author: str,
+            description: str,
+            target: str = "",
+            strategy_family: str = "",
+            central_claim: str = "",
+        ) -> dict:
+            """Register one distinct strategy for the current formalization target."""
+            return hooks._server_core.register_strategy(
+                hooks, self.state, author, description, target, strategy_family, central_claim,
+            )
+
+        if self.pipeline == "solve" and register_strategy.__doc__:
+            register_strategy.__doc__ = 'Register one distinct strategy for the current solving or formalization target.'
+
+        @tool
+        def claim_strategy(strategy_id: str, author: str) -> dict:
+            """Atomically reserve a registered strategy."""
+            return self.state.claim_strategy(hooks.FORUM_DIR, strategy_id, hooks._author(author))
+
+        @tool
+        def reserve_files(author: str, task_id: str, paths: list[str],
+                          share_with: list[str] | None = None) -> dict:
+            """Reserve task files; only the owning task can explicitly grant other tasks sharing."""
+            return hooks._server_core.reserve_files(hooks, self.files, author, task_id, paths, share_with)
+
+        @tool
+        def assist_strategy(strategy_id: str, author: str, contribution: str = "") -> dict:
+            """Join a claimed strategy with a distinct supporting contribution."""
+            return self.state.assist_strategy(hooks.FORUM_DIR, strategy_id, hooks._author(author), contribution)
+
+        @tool
+        def unclaim_strategy(strategy_id: str, author: str, reason: str = "") -> dict:
+            """Release an owned strategy that may remain viable."""
+            return hooks._server_core.unclaim_strategy(hooks, self.state, strategy_id, author, reason)
+
+        @tool
+        def yield_task(author: str, task_id: str, reason: str,
+                       waiting_for: list[str] | None = None) -> dict:
+            """End this agent's attempt, preserving work and other agents' approaches."""
+            return hooks._server_core.yield_task(hooks, self.state, author, task_id, reason, waiting_for)
+
+        @tool
+        def mark_strategy_incorrect(strategy_id: str, author: str, reason: str) -> dict:
+            """Close an owned strategy after establishing why it cannot work."""
+            return hooks._server_core.mark_strategy_incorrect(hooks, self.state, strategy_id, author, reason)
+
+        @tool
+        def publish_finding(
+            author: str,
+            kind: str,
+            title: str,
+            content: str,
+            confidence: Annotated[int, Field(
+                ge=0, le=100, strict=True,
+                description="Integer confidence from 0 to 100; 95 means 95%, not 0.95.",
+            )],
+            target: str = "",
+            strategy_id: str = "",
+            evidence: str = "",
+            supersedes: str = "",
+            declarations: list[str] | None = None,
+            files: list[str] | None = None,
+        ) -> dict:
+            """Publish live knowledge; optionally snapshot named private Lean files during formalizing.
+
+            Declarations and checks are agent-reported, not verified by publication.
+            Include any private imports needed for reuse; files are never auto-imported or merged.
+            Attach up to eight files, 256 KiB per file and 1 MiB combined.
+            """
+            return hooks._server_core.formal_publish_finding(
+                hooks, self.state, self.pipeline, author, kind, title, content, confidence, target,
+                strategy_id, evidence, supersedes, declarations, files,
+            )
+
+        @tool
+        def report_obstacle(
+            author: str,
+            goal_state: str,
+            target: str = "",
+            tried: str = "",
+            hypothesis: str = "",
+        ) -> dict:
+            """Report a concrete blocker visible to every {pipeline} worker."""
+            author = hooks._author(author)
+            result = self.state.report_obstacle(
+                hooks.FORUM_DIR, author, goal_state, target=target, tried=tried, hypothesis=hypothesis,
+            )
+            hooks._mirror(author, f"OBSTACLE {result['obstacle_id']}", goal_state, target)
+            return result
+
+        @tool
+        def ask_question(author: str, body: str, to: str = "", target: str = "") -> dict:
+            """Ask a targeted or global {pipeline} question."""
+            return self.state.ask_question(hooks.FORUM_DIR, hooks._author(author), body, to=to, target=target)
+
+        @tool
+        def answer_question(question_id: str, author: str, body: str) -> dict:
+            """Answer an open {pipeline} question."""
+            return self.state.answer_question(hooks.FORUM_DIR, question_id, hooks._author(author), body)
+
+        @tool
+        def emit_formalization_candidate(
+            strategy_id: str,
+            author: str,
+            task_id: str,
+            commit_sha: str,
+            notes: str = "",
+            supersedes: str = "",
+            stage: Literal["representation", "complete"] = "complete",
+            outputs: list[dict] | None = None,
+            obsolete_files: list[dict] | None = None,
+        ) -> dict:
+            """Compatibility API for submitting an already-committed implementation."""
+            author = hooks._author(author)
+            with hooks._finalization_lock(author):
+                return hooks._submit_formal_commit(
+                    strategy_id, author, task_id, commit_sha,
+                    notes=notes, supersedes=supersedes, stage=stage, outputs=outputs,
+                    obsolete_files=obsolete_files,
+                )
+
+        @tool
+        def finalize_formalization(
+            strategy_id: str,
+            author: str,
+            task_id: str,
+            changed_paths: list[str] | None = None,
+            notes: str = "",
+            supersedes: str = "",
+            stage: Literal["representation", "complete"] = "complete",
+            outputs: list[dict] | None = None,
+            obsolete_files: list[dict] | None = None,
+        ) -> dict:
+            """Commit current worktree bytes and submit one immutable formal candidate.
+
+            Unchanged complete work submits the existing commit for re-verification.
+            An unchanged, already-adopted representation returns its existing acceptance.
+
+            This is deliberately not a build assertion.  The {pipeline} controller applies
+            the exact resulting commit to main and performs the sole authoritative full
+            build and declaration review there.
+            """
+            return hooks._server_core.finalize_formalization(
+                hooks, self.state, self.pipeline, strategy_id, author, task_id, changed_paths, notes,
+                supersedes, stage, outputs, obsolete_files,
+            )
+
+        if self.pipeline == "bump" and finalize_formalization.__doc__:
+            finalize_formalization.__doc__ = (
+                'Commit current worktree bytes and submit one immutable formal candidate.\n'
+                '\n'
+                'Unchanged complete work submits the existing commit for re-verification.\n'
+                'An unchanged, already-adopted representation returns its existing acceptance.\n'
+                '\n'
+                'The Bump controller checks and integrates the exact resulting commit.\n'
+                'Declaration repairs may integrate provisionally while other errors remain;\n'
+                'final migration acceptance requires native selected-source verification.\n'
+            )
+
+        @tool
+        def sync_from_main(author: str, reason: str = "") -> dict:
+            """Merge accepted main without discarding edits, candidate commits, or claims."""
+            return hooks._server_core.sync_from_main(hooks, self.state, author, reason)
+
+        @tool
+        def report_source_issue(
+            author: str, anchor_ids: list[str], description: str,
+            task_ids: list[str] | None = None,
+        ) -> dict:
+            """Report an exact source gap for investigation, without editing supplied bytes.
+
+            Cite frozen anchor IDs, or original source-reference IDs before chunking has
+            registered anchors; in that case put the precise location in description.
+            """
+            return hooks._server_core.report_source_issue(
+                hooks, self.state, author, anchor_ids, description, task_ids,
+            )
+
+        @tool
+        def submit_source_repair(
+            author: str, issue_id: str, explanation: str, evidence: str, replacement: str = "",
+        ) -> dict:
+            """Propose an evidence-backed local repair; this is not an approval or source rewrite.
+
+            Original files remain immutable. Unity binds the proposal to the source issue
+            and requires explicit argument/critic review before accepting the repaired proof.
+            """
+            return hooks._server_core.submit_source_repair(
+                hooks, self.state, self.pipeline, author, issue_id, explanation, evidence, replacement,
+            )
+
+        @tool
+        def request_rechunk(author: str, reason: str, task_ids: list[str] | None = None) -> dict:
+            """Queue a contract repair, naming affected tasks when known.
+
+            This does not acquire the merge lock or interrupt verification in progress.
+            Unity applies the request safely, preserving unaffected accepted work.
+            """
+            return hooks._server_core.request_rechunk(hooks, self.state, author, reason, task_ids)
+
+        @tool
+        def validate_chunks() -> dict:
+            """Read and validate this attempt's draft DAG; do not accept it or change state."""
+            draft_path = os.getenv(f"UNITY_{self.pipeline.upper()}_DRAFT_PATH", "")
+            if not draft_path:
+                raise ValueError("validate_chunks requires an assigned chunking draft path")
+            if self.pipeline == "solve":
+                project_paths = None
+                runtime = self.module.solve_formal_runtime
+            else:
+                project_paths = getattr(self.files, self.pipeline + "_paths")
+                runtime = getattr(self.module, self.pipeline + "_runtime")
+            validate = runtime.validate_chunking_draft
+            from ..config import Paths
+
+            paths = Paths.from_unity_dir(hooks._root() / ".unity")
+            if project_paths is not None:
+                paths = project_paths(paths)
+            return validate(paths, Path(draft_path))
+
+    def groups(self, status, metrics, brief, task, requirements):
+        """Collect the tools for this server in their original order."""
+        h = self.hooks
+        common = (status, metrics, brief, task, requirements, h.read_finding,
+                  h.forum_post, h.forum_read, h.artifact_info, h.artifact_read)
+        coordination = (
+            h.register_strategy, h.claim_strategy, h.assist_strategy, h.unclaim_strategy,
+            h.mark_strategy_incorrect, h.yield_task, h.publish_finding, h.report_obstacle,
+            h.ask_question, h.answer_question,
+        )
+        feedback = (h.publish_finding, h.report_obstacle, h.ask_question, h.answer_question,
+                    h.report_source_issue, h.submit_source_repair)
+        return common, coordination, feedback
+
+    def profiles(self, common, coordination, feedback, *, extra=(), retrospective=None):
+        """Select the permitted tools for each formal phase."""
+        h = self.hooks
+        return {
+            "chunking": common + feedback + (h.validate_chunks,) + extra,
+            "formalizing": common + coordination + (
+                h.finalize_formalization, h.emit_formalization_candidate, h.sync_from_main,
+                h.request_rechunk, h.report_source_issue, h.submit_source_repair, h.refine_chunks,
+                h.reserve_files,
+            ) + extra,
+            "critic": common + feedback + (h.request_rechunk, h.submit_formalization_verdict) + extra,
+            "retrospective": common if retrospective is None else retrospective,
+            "source_repair": common + feedback + (h.submit_source_diagnosis,) + extra,
+            "representation_review": common + (h.submit_representation_review,),
+        }

@@ -56,25 +56,36 @@ async def _cancel(
             )
 
 
-def _source_agent_runtime_env(
-    pipeline,
-    paths, state: dict, agent_name: str, *, task_id: str = "",
-) -> dict[str, str]:
-    """Return environment variables with a private scratch directory for the worker."""
+def _worker_scratch(paths, state: dict, agent_name: str) -> Path:
+    """Make a private directory for the worker and the current run."""
     run_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(state.get("run_id") or "unknown-run"))
     safe_agent = re.sub(r"[^a-zA-Z0-9_-]", "_", agent_name)
     scratch = paths.unity / "tmp" / run_id / safe_agent
     scratch.mkdir(parents=True, exist_ok=True)
+    return scratch
+
+
+def _scratch_env(scratch: Path) -> dict[str, str]:
+    """Use the private directory for temporary files."""
     value = str(scratch.resolve())
-    result = {
+    return {
         "TMPDIR": value,
         "TMP": value,
         "TEMP": value,
         "PIP_REQUIRE_VIRTUALENV": "true",
         "PIP_DISABLE_PIP_VERSION_CHECK": "true",
-        f'UNITY_{pipeline.upper()}_PROJECT_ROOT': str(paths.project_root.resolve()),
-        f'UNITY_{pipeline.upper()}_TASK_ID': task_id,
     }
+
+
+def _source_agent_runtime_env(
+    pipeline,
+    paths, state: dict, agent_name: str, *, task_id: str = "",
+) -> dict[str, str]:
+    """Return environment variables with a private scratch directory for the worker."""
+    scratch = _worker_scratch(paths, state, agent_name)
+    result = _scratch_env(scratch)
+    result[f'UNITY_{pipeline.upper()}_PROJECT_ROOT'] = str(paths.project_root.resolve())
+    result[f'UNITY_{pipeline.upper()}_TASK_ID'] = task_id
     return _install_lake_guard(pipeline, paths, state, task_id, result, project=False)
 
 
@@ -134,17 +145,18 @@ def _formal_task_assignments(
     return assignments
 
 
-def write_formalization_plan(state_api, paths, candidate: dict) -> Path:
-    """Write .unity/formalization-plan.json with source references, replan data, source issues and
-    repairs.
-    """
+def _plan_inputs(candidate: dict) -> dict:
+    """Get the source references and the selected solution."""
     source_refs = candidate["source_refs"]
-    plan = {
+    return {
         "solution_candidate": candidate["candidate_id"],
         "solution_sha256": candidate["sha256"],
         "source_refs": source_refs,
     }
-    state = state_api.load_state(paths.forum)
+
+
+def _plan_history(plan: dict, state: dict) -> None:
+    """Add the earlier plan, source issues and repairs."""
     replan = state.get("replan") or {}
     if replan:
         previous = replan.get("previous_formalization") or {}
@@ -161,6 +173,15 @@ def write_formalization_plan(state_api, paths, candidate: dict) -> Path:
         for key, row in state.get("source_issues", {}).items()
     }
     plan["source_repairs"] = state.get("source_repairs", {})
+
+
+def write_formalization_plan(state_api, paths, candidate: dict) -> Path:
+    """Write .unity/formalization-plan.json with source references, replan data, source issues and
+    repairs.
+    """
+    plan = _plan_inputs(candidate)
+    state = state_api.load_state(paths.forum)
+    _plan_history(plan, state)
     path = paths.unity / "formalization-plan.json"
     path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
     return path
@@ -823,7 +844,13 @@ def _integrate_candidate(
 
 def _integrate_and_record(hooks, jobs, state_api, paths, candidate: dict, task: dict, cancel_event: Event | None = None) -> dict:
     """Integrate a candidate and record the result under the merge lock."""
+    return _record_merge(hooks, jobs, state_api, paths, candidate, task, cancel_event)
+
+
+def _record_merge(hooks, jobs, state_api, paths, candidate, task, cancel_event, *, migration_update=None):
+    """Keep the merge and its state update under the same lock."""
     def record(result: dict) -> dict:
+        build = result.pop("_migration_build", None) if migration_update else None
         if result.get("cancelled") and state_api.pending_replan(state_api.load_state(paths.forum)):
             state_api.defer_formal_merge(paths.forum, candidate["candidate_id"], reason=result["error"])
             return {**result, "deferred": True}
@@ -835,6 +862,8 @@ def _integrate_and_record(hooks, jobs, state_api, paths, candidate: dict, task: 
             failure_main_sha=result.get("failure_main_sha", ""),
             blockers=result.get("blockers"), failure_context=result.get("failure_context"),
         )
+        if migration_update and result.get("ok"):
+            migration_update(build)
         return result
 
     with jobs.cancellation_scope(cancel_event):
@@ -896,6 +925,12 @@ def _select_manifest_repairs(hooks, state: dict, repairs: list[dict], active_inp
 
 def _manifest_repair_prompt(hooks, pipeline, repair: dict) -> str:
     """Return the prompt for a focused manifest repair worker with its blockers."""
+    return _manifest_prompt(hooks, pipeline, repair,
+                            "correct Lean declarations or proofs when required, but do not rewrite supplied source ")
+
+
+def _manifest_prompt(hooks, pipeline: str, repair: dict, instruction: str) -> str:
+    """Give the worker the repair instructions for the selected source."""
     return (
         f"MANIFEST REPAIR {repair['repair_id']}: you are the focused repair worker for "
         f"task `{repair['task_id']}`. Preserve existing Lean declarations, dependent proofs, "
@@ -904,7 +939,7 @@ def _manifest_repair_prompt(hooks, pipeline, repair: dict) -> str:
         "do not repeatedly submit the changed manifest against the old representation. "
         "After a refinement refresh the task and strategy generation before submitting. "
         "Reuse existing proof bytes and submit unchanged complete work when appropriate; "
-        "correct Lean declarations or proofs when required, but do not rewrite supplied source "
+        f"{instruction}"
         "or bypass fresh verification and review. "
         "If blocked, publish the precise blocker and yield_task.\n"
         + hooks._blocker_recovery_context(repair.get("blockers", []))
@@ -1138,10 +1173,7 @@ def _project_agent_runtime_env(
     """Return environment variables with private scratch, uv and Lake cache directories for the
     worker.
     """
-    run_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(state.get("run_id") or "unknown-run"))
-    safe_agent = re.sub(r"[^a-zA-Z0-9_-]", "_", agent_name)
-    scratch = paths.unity / "tmp" / run_id / safe_agent
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = _worker_scratch(paths, state, agent_name)
     # uvx also creates transient tool environments outside its package cache.
     # Keep those writes in the already-permitted worker scratch, not the global
     # uv tools directory (which may contain Unity itself and is read-only here).
@@ -1398,6 +1430,112 @@ class Runtime:
         source_repair_turn = self.reviews.source_repair_turn
         return repair_attempt_limit, source_repair_turn
 
+    MAX_CHUNKING_DRAFT_BYTES = 4 * 1024 * 1024
+
+    @property
+    def _server(self):
+        """Get the Forum server for this pipeline."""
+        return getattr(self, f"{self.PIPELINE}_server")
+
+    def configure_forum(self, paths, profile: str) -> None:
+        self._server.configure(paths.forum, paths.project_root, profile)
+
+    def forum_brief(self, paths, profile: str, author: str, task_id: str = "") -> str:
+        if os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off":
+            return ""
+        self.configure_forum(paths, profile)
+        try:
+            brief = getattr(self._server, f"{self.PIPELINE}_brief")
+            return brief(author, task_id=task_id)
+        except Exception:
+            return ""
+
+    async def _cancel(
+        self, agent, task: asyncio.Task, interrupt: asyncio.Event, reason: str,
+        project_root: Path | None = None,
+    ) -> None:
+        return await _cancel(self, self.jobs, agent, task, interrupt, reason, project_root)
+
+    def _formal_launch_retry_key(self, state: dict, author: str, task_id: str, previous_task: str) -> str:
+        """Identify a retry by its task, assignment and accepted base."""
+        return _formal_launch_retry_key(
+            self._server, self.state, state, author, task_id, previous_task,
+        )
+
+    def checkpoint_replan_worktrees(self, paths, assignments: dict, affected: set[str]) -> dict:
+        """Save the previous work before the controller updates the worktree."""
+        return checkpoint_replan_worktrees(
+            self, self._server, self.PIPELINE, paths, assignments, affected,
+        )
+
+    def refresh_replanned_worktrees(self, paths, assignments: dict, state: dict) -> dict:
+        """Update the worktree of a stopped worker if its task revision changed."""
+        return refresh_replanned_worktrees(
+            self, self._server, self.state, paths, assignments, state,
+        )
+
+    def _critic_repair_prompt(self, paths, state: dict, task_id: str, *, feedback: dict | None = None) -> str:
+        """Give the worker the complete review of the earlier task."""
+        return _critic_repair_prompt(
+            self, self.state, self.PIPELINE, paths, state, task_id, feedback=feedback,
+        )
+
+    async def _run_workers(self, worker_type, roster, paths, mcp, base_prompt, *,
+                           migration=None, cleanup_error=()) -> dict:
+        """Check the inputs. Start the workers and record their results."""
+        if self.stop_requested(paths.project_root):
+            return self.state.load_state(paths.forum)
+        if migration is None:
+            self.configure_forum(paths, "formalizing")
+        state = self.state.load_state(paths.forum)
+        if migration is not None:
+            migration.require_task_identities(state)
+        self.require_source_matches(paths, state)
+        if migration is not None:
+            self.configure_forum(paths, "formalizing")
+        workers = worker_type(
+            self, self.PIPELINE, self.state, self._server, self.reviews,
+            roster, paths, mcp, base_prompt,
+        )
+        tasks = workers.tasks
+
+        def collect_finished() -> None:
+            """Check each worker result and report its exit to the controller."""
+            for name, running in list(tasks.items()):
+                if not running.done() or name in workers.stopping:
+                    continue
+                result = None
+                ended_normally = False
+                try:
+                    result = running.result()
+                    ended_normally = True
+                except asyncio.CancelledError:
+                    pass
+                except cleanup_error:
+                    raise
+                except Exception as exc:
+                    self._console.print(f"[red]worker {name} failed: {exc!r}[/red]")
+                workers.finish_worker(name, result, ended_normally)
+
+        if migration is None:
+            return await workers.run_round(collect_finished, self.jobs)
+
+        def retire_siblings(finished: dict) -> None:
+            """Stop work on other declarations that the same migration repair completed."""
+            current = self.state.load_state(paths.forum)
+            is_migration = migration.is_migration
+            if is_migration(current["formalization"].get("contract") or {}):
+                # A repair can also clear a sibling's diagnostic. Use
+                # the same inherited stop-and-preserve handoff for its
+                # worker; do not let it submit obsolete private work.
+                for task_id, task in current["formal_tasks"].items():
+                    if task_id != finished["task_id"] and task.get("status") == "complete":
+                        workers.retire_completed_task(task_id)
+
+        return await workers.run_round(
+            collect_finished, self.jobs, retire_siblings=retire_siblings, cleanup_error_type=self.SpawnCleanupError,
+        )
+
 
 class SourceRuntime(Runtime):
     """Prepare tasks for the supplied source."""
@@ -1531,6 +1669,117 @@ class ProjectRuntime(Runtime):
         """Get the function that checks the original project inputs."""
         require_pinned_inputs = self.project.require_pinned_inputs
         return require_pinned_inputs
+
+    def write_formalization_plan(self, paths, candidate: dict) -> Path:
+        """Mechanically scaffold the source identities the semantic DAG must cover."""
+        plan = _plan_inputs(candidate)
+        state = self.state.load_state(paths.forum)
+        baseline = ((state["formalization"].get("contract") or {}).get("project_baseline")
+                    or state.get("project_baseline"))
+
+        if baseline and self.PIPELINE == "bump" and self.migration.is_migration(baseline):
+            migration = baseline["migration"]
+            plan["project_baseline"] = {
+                key: deepcopy(baseline[key])
+                for key in (
+                    "sha256", "version", "policy", "project_scope",
+                    "branch", "head", "target_scope", "scope",
+                )
+                if key in baseline
+            }
+            plan["project_baseline"]["migration"] = {
+                **{
+                    key: deepcopy(migration[key])
+                    for key in (
+                        "version", "policy", "run_id",
+                        "source_root", "original_root", "target_root",
+                        "original_commit", "target_version",
+                        "dependency_pins", "scope", "selected_modules",
+                        "excluded_files", "index_ref",
+                    )
+                    if key in migration
+                },
+                "original_index": deepcopy(migration["original_index"]),
+            }
+            plan["project_baseline"]["protected_modules"] = sorted(
+                set(baseline["layout"]["modules"].values())
+            )
+        elif baseline:
+            # Full expression/proof-body evidence remains in controller state. The
+            # chunker needs the target signatures, not every existing proof AST.
+            available = set(baseline["scope"]["existing_targets"])
+            if not baseline["scope"].get("bound"):
+                available = set(baseline["project_axioms"]) | set(baseline["project_sorries"])
+            if "verification_scope" in baseline:
+                editable = set(baseline["verification_scope"]["editable_modules"].values())
+                available = {name for name in available
+                             if baseline["declarations"][name]["module"] in editable}
+            plan["project_baseline"] = {
+                key: deepcopy(baseline[key]) for key in (
+                    "sha256", "version", "policy", "project_scope", "branch", "head",
+                    "target_scope", "scope", "verification_scope") if key in baseline}
+            plan["project_baseline"]["existing_incomplete_declarations"] = {
+                name: {key: deepcopy(baseline["declarations"][name].get(key))
+                       for key in ("module", "target_kind", "type", "level_params")}
+                for name in sorted(available)}
+            plan["project_baseline"]["protected_modules"] = sorted(set(baseline["layout"]["modules"].values()))
+            if baseline.get("policy") == "changes-v1":
+                plan["project_baseline"]["preservation_policy"] = (
+                    "Original files/configuration/dependencies are frozen. No whole-project native inventory "
+                    "was taken: an empty existing_incomplete_declarations map is not evidence of no holes. "
+                    "Read relevant source files, propose exact existing targets and output modules, and let "
+                    "the controller inspect original target contexts on demand. Unrelated old holes and "
+                    "optional sibling libraries are not task obligations. New results must not rely on "
+                    "unproved assumptions. Preserve existing commands outside authorized edits."
+                )
+        _plan_history(plan, state)
+        path = paths.forum / "formalization-plan.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+        return path
+
+    _tracked_tree_matches = _tracked_tree_matches
+    _owned_application = _owned_application
+
+    def validate_formalization_dag(self, paths, expected_solution_sha: str) -> dict:
+        """Check that the task graph refers to the correct source."""
+        dag_path = paths.forum / "dag.json"
+        try:
+            dag = json.loads(dag_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"chunking did not produce a readable {self.PIPELINE.title()} dag.json") from exc
+        return self.normalize_chunking_dag(dag, plan=self._read_chunking_plan(paths),
+                                      expected_solution_sha=expected_solution_sha)
+
+    _use_provisional_review = None
+    _check_task_identities = None
+
+    def _apply_formal_candidate(self, paths, candidate: dict, task: dict, *, timings: dict | None = None,
+                                rollback_receipt: dict | None = None) -> dict:
+        """Check the candidate before the commit."""
+        return _apply_candidate(
+            self, self.contract, self.inputs, self.jobs, self.state, self.PIPELINE, paths, candidate, task,
+            timings=timings, project=True, rollback_receipt=rollback_receipt,
+            use_provisional_review=self._use_provisional_review,
+        )
+
+    def _integrate_checked(self, paths, candidate: dict, task: dict) -> dict:
+        """Apply the checked change and record the time."""
+        return _integrate_candidate(
+            self, self.contract, self.jobs, self.state, self.PIPELINE, paths, candidate, task,
+            project=True, check_state=self._check_task_identities,
+        )
+
+
+def _worker_prompt(hooks, pipeline, roster, agent, brief, base_prompt, tools_prompt, context):
+    """Add the Forum brief and the library context to the worker prompt."""
+    system = hooks._preamble(agent, roster, icrl_enabled=False)
+    if brief:
+        system += f"\n{pipeline.capitalize()} workspace brief (refresh with {pipeline}_brief):\n{brief}\n"
+    system += base_prompt + "\n\n" + tools_prompt
+    if context:
+        system += "\n\n" + context
+    return system
 
 
 class FormalWorkers:
@@ -1811,12 +2060,9 @@ class FormalWorkers:
         self.interrupted_workers.discard(name)
         agent = self.agents[name]
         brief = self.hooks.forum_brief(self.paths, "formalizing", name, task_id=task_id)
-        system = self.hooks._preamble(agent, self.roster, icrl_enabled=False)
-        if brief:
-            system += f"\n{self.hooks.PIPELINE.capitalize()} workspace brief (refresh with {self.pipeline}_brief):\n{brief}\n"
-        system += self.base_prompt + "\n\n" + self.tools_prompt
-        if self.context:
-            system += "\n\n" + self.context
+        system = _worker_prompt(
+            self.hooks, self.hooks.PIPELINE, self.roster, agent, brief, self.base_prompt, self.tools_prompt, self.context,
+        )
         strategy = self.participating_strategy(current, name, task_id)
         dirty, _ = self.worktree_changes(name)
         if self.pipeline != "solve":
@@ -1897,19 +2143,21 @@ class FormalWorkers:
                 "before proofs, while stage='complete' implements the whole node "
                 "(and can adopt its outputs directly). "
             )
+        normal_task_prompt = (
+            f"Your current formalization target is task `{task_id}`: "
+            f"{formal_task.get('description', '')}. Current adopted outputs: "
+            f"{formal_task.get('outputs', [])}. Its formalization source references are "
+            f"{formal_task.get('source_components', [])}. Statement prerequisites are available; "
+            "proof-only dependencies may still be unfinished. "
+            f"Refresh {self.pipeline}_brief. " + strategy_instruction +
+            "Edit in your worktree using MCP tools while iterating: prefer compatible Axle tools "
+            "when enabled over equivalent Lean LSP tools, and Lean LSP for local goals and diagnostics. "
+            "Use direct shell checks only as a fallback or when compiled artifacts are needed. "
+            "Unity will commit the "
+            "exact source and perform the sole authoritative full build in main. Publish useful Lean/API findings "
+        )
         if self.pipeline == "solve":
-            normal_task_prompt = (
-                f"Your current formalization target is task `{task_id}`: "
-                f"{formal_task.get('description', '')}. Current adopted outputs: "
-                f"{formal_task.get('outputs', [])}. Its formalization source references are "
-                f"{formal_task.get('source_components', [])}. Statement prerequisites are available; "
-                "proof-only dependencies may still be unfinished. "
-                "Refresh solve_brief. " + strategy_instruction +
-                "Edit in your worktree using MCP tools while iterating: prefer compatible Axle tools "
-                "when enabled over equivalent Lean LSP tools, and Lean LSP for local goals and diagnostics. "
-                "Use direct shell checks only as a fallback or when compiled artifacts are needed. "
-                "Unity will commit the "
-                "exact source and perform the sole authoritative full build in main. Publish useful Lean/API findings "
+            normal_task_prompt += (
                 "as you work. The accepted PROOF.tex and original UNITY.md are read-only. "
                 "Use report_source_issue for suspected paper defects. A corrected paper must go through "
                 "propose_source_fix and independent solution review, or reopen_solving for further "
@@ -1921,18 +2169,7 @@ class FormalWorkers:
                 representation=representation_instruction, repair=repair,
             )
         else:
-            normal_task_prompt = (
-                f"Your current formalization target is task `{task_id}`: "
-                f"{formal_task.get('description', '')}. Current adopted outputs: "
-                f"{formal_task.get('outputs', [])}. Its formalization source references are "
-                f"{formal_task.get('source_components', [])}. Statement prerequisites are available; "
-                "proof-only dependencies may still be unfinished. "
-                f"Refresh {self.pipeline}_brief. " + strategy_instruction +
-                "Edit in your worktree using MCP tools while iterating: prefer compatible Axle tools "
-                "when enabled over equivalent Lean LSP tools, and Lean LSP for local goals and diagnostics. "
-                "Use direct shell checks only as a fallback or when compiled artifacts are needed. "
-                "Unity will commit the "
-                "exact source and perform the sole authoritative full build in main. Publish useful Lean/API findings "
+            normal_task_prompt += (
                 "as you work. Supplied documents are read-only. Use report_source_issue for source defects, "
                 "and submit_source_repair with evidence when you can repair the issue directly. "
                 f"Do not change the source or silently {'bump' if self.pipeline == 'bump' else 'formalize'} a different result. "

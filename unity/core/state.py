@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 import uuid
@@ -14,6 +15,11 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import Iterator
+
+
+def _helpers(hooks, *pipelines):
+    """Use the local callbacks only for the pipelines that supply them."""
+    return hooks if hooks.PIPELINE in pipelines else sys.modules[__name__]
 
 
 def _read_unlocked(hooks, forum_dir: Path) -> dict:
@@ -27,7 +33,9 @@ def _read_unlocked(hooks, forum_dir: Path) -> dict:
         return hooks._default_state()
     base = hooks._default_state()
     base.update(state)
-    for key in (
+    solving = hooks.PIPELINE == "solve"
+    extra = ("informal_tasks", "informal_results", "review_issues") if solving else ()
+    for key in (*extra,
         "strategies", "findings", "obstacles", "questions",
         "solution_candidates", "formal_tasks", "formal_candidates",
         "review_snapshots", "representation_reviews", "file_reservations",
@@ -36,6 +44,20 @@ def _read_unlocked(hooks, forum_dir: Path) -> dict:
     ):
         if not isinstance(base.get(key), dict):
             base[key] = {}
+    if solving:
+        # Early solve-runtime states called these records subgoals. They become
+        # generalized informal tasks on first read without affecting prove state.
+        for task_id, item in (state.get("subgoals") or {}).items():
+            migrated = dict(item)
+            migrated.setdefault("task_id", migrated.pop("subgoal_id", task_id))
+            migrated.setdefault("kind", "subgoal")
+            migrated.setdefault("status", "open")
+            migrated.setdefault("resolved_result", None)
+            base["informal_tasks"].setdefault(task_id, migrated)
+    lists = ("events", "chunking_attempts", "critic_verdicts", "refinements")
+    for key in lists + (("formalization_history",) if solving else ()):
+        if not isinstance(base.get(key), list):
+            base[key] = []
     base["task_yields"] = {
         author: {task_id: record for task_id, record in rows.items() if isinstance(record, dict)}
         for author, rows in base["task_yields"].items() if isinstance(rows, dict)
@@ -46,14 +68,6 @@ def _read_unlocked(hooks, forum_dir: Path) -> dict:
         for author, rows in base["worktree_checkpoints"].items()
         if hooks.author_key(author) and isinstance(rows, dict)
     }
-    if not isinstance(base.get("events"), list):
-        base["events"] = []
-    if not isinstance(base.get("chunking_attempts"), list):
-        base["chunking_attempts"] = []
-    if not isinstance(base.get("critic_verdicts"), list):
-        base["critic_verdicts"] = []
-    if not isinstance(base.get("refinements"), list):
-        base["refinements"] = []
     solution = hooks._default_state()["solution"]
     solution.update(base.get("solution") or {})
     base["solution"] = solution
@@ -281,21 +295,32 @@ def claim_source_issue(hooks, forum_dir: Path, issue_id: str, author: str,
 def finish_source_repair_attempt(hooks, forum_dir: Path, issue_id: str, author: str,
                                  attempt_id: str, *, error: str = "") -> dict:
     """Close the active repair attempt of the author with its result."""
+    helpers = _helpers(hooks, "solve")
     with hooks.transaction(forum_dir) as state:
         issue = state["source_issues"].get(issue_id)
+        if not issue and hooks.PIPELINE == "solve":
+            # A correction can move this attempt into the history before the worker stops.
+            for previous in reversed(state.get("formalization_history", [])):
+                archived = (previous.get("source_issues") or {}).get(issue_id)
+                if archived and any(
+                    row.get("attempt_id") == attempt_id
+                    and helpers.author_key(row.get("author")) == helpers.author_key(author)
+                    for row in archived.get("attempts", [])
+                ):
+                    return {**deepcopy(archived), "status": "superseded", "owner": None}
         if not issue:
             raise ValueError("unknown source issue")
         attempt = next((row for row in issue["attempts"] if row["attempt_id"] == attempt_id), None)
-        if not attempt or author_key(attempt["author"]) != author_key(author):
+        if not attempt or helpers.author_key(attempt["author"]) != helpers.author_key(author):
             raise ValueError("unknown source repair attempt/owner")
         if attempt["status"] != "active":
             return deepcopy(issue)
         attempt.update(status="resolved" if issue.get("status") == "resolved" else
-                       "proposed" if _live_repair_ids(issue) else "failed",
-                       error=_text(error, "error", required=False), finished_at=time.time())
-        if issue.get("status") not in {"resolved", "unresolved"} and author_key(issue.get("owner")) == author_key(author):
-            issue.update(status="proposed" if _live_repair_ids(issue) else "open", owner=None)
-        _event(state, "source_repair_attempt_finished", issue_id=issue_id, attempt_id=attempt_id,
+                       "proposed" if helpers._live_repair_ids(issue) else "failed",
+                       error=helpers._text(error, "error", required=False), finished_at=time.time())
+        if issue.get("status") not in {"resolved", "unresolved"} and helpers.author_key(issue.get("owner")) == helpers.author_key(author):
+            issue.update(status="proposed" if helpers._live_repair_ids(issue) else "open", owner=None)
+        helpers._event(state, "source_repair_attempt_finished", issue_id=issue_id, attempt_id=attempt_id,
                status=attempt["status"])
     return deepcopy(issue)
 
@@ -331,17 +356,18 @@ def submit_source_repair(hooks, forum_dir: Path, author: str, issue_id: str,
                          explanation: str, evidence: str, replacement: str = "",
                          artifact_id: str = "") -> dict:
     """Record a source repair proposal for an issue."""
+    helpers = _helpers(hooks, "solve")
     with hooks.transaction(forum_dir) as state:
         issue = state["source_issues"].get(issue_id)
         if not issue or issue["status"] == "resolved":
             raise ValueError("source issue is unknown or already resolved")
-        if issue.get("owner") and author_key(issue["owner"]) != author_key(author):
+        if issue.get("owner") and helpers.author_key(issue["owner"]) != helpers.author_key(author):
             raise ValueError(f"source issue is owned by {issue['owner']}")
         source = hooks.formal_source(state)
-        body = {"issue_id": issue_id, "author": _text(author, "author", 100),
-                "explanation": _text(explanation, "explanation", 16000),
-                "evidence": _text(evidence, "evidence", 16000),
-                "replacement": _text(replacement, "replacement", 16000, required=False),
+        body = {"issue_id": issue_id, "author": helpers._text(author, "author", 100),
+                "explanation": helpers._text(explanation, "explanation", 16000),
+                "evidence": helpers._text(evidence, "evidence", 16000),
+                "replacement": helpers._text(replacement, "replacement", 16000, required=False),
                 "source_candidate": source["candidate_id"], "source_sha256": source["sha256"]}
         sha = hooks.digest(body)
         existing = next((item for item in state["source_repairs"].values() if item["sha256"] == sha), None)
@@ -349,19 +375,23 @@ def submit_source_repair(hooks, forum_dir: Path, author: str, issue_id: str,
             if existing["repair_id"] in issue.get("rejected_repair_ids", []):
                 raise ValueError("critic rejected this repair; submit revised evidence or a corrected proposal")
             return deepcopy(existing)
-        repair = {**body, "repair_id": _id("source-repair"), "sha256": sha,
+        repair = {**body, "repair_id": helpers._id("source-repair"), "sha256": sha,
                   "artifact_id": artifact_id, "created_at": time.time()}
         state["source_repairs"][repair["repair_id"]] = repair
         issue["repair_ids"].append(repair["repair_id"])
         issue["status"] = "proposed"
         hooks._invalidate_review(state)
-        _event(state, "source_repair_proposed", issue_id=issue_id, repair_id=repair["repair_id"], author=author)
-        source_diagnosis_current = hooks._source_diagnosis_current_import()
+        helpers._event(state, "source_repair_proposed", issue_id=issue_id, repair_id=repair["repair_id"], author=author)
+        if hooks.PIPELINE == "solve":
+            # Only a reviewed solution can change the accepted paper.
+            repair["status"] = "proposal_only"
+        else:
+            source_diagnosis_current = hooks._source_diagnosis_current_import()
 
-        diagnosis = source_diagnosis_current(state, issue_id)
-        if (diagnosis and diagnosis["verdict"] == "source_defect"
-                and state["phase"] in {"formalizing", "critic"}):
-            hooks._queue_replan(state, author, "Adopt/review source repair " + repair["repair_id"], issue["task_ids"])
+            diagnosis = source_diagnosis_current(state, issue_id)
+            if (diagnosis and diagnosis["verdict"] == "source_defect"
+                    and state["phase"] in {"formalizing", "critic"}):
+                hooks._queue_replan(state, author, "Adopt/review source repair " + repair["repair_id"], issue["task_ids"])
     return deepcopy(repair)
 
 
@@ -908,13 +938,14 @@ def _source_obligations(requirements, spec) -> dict:
 
 def _invalidate_informal_tasks(hooks, invalidate_bindings, state: dict, seeds: set[str], *, reason: str) -> set[str]:
     """Reset the seed tasks, their dependents and their kernel meaning dependents to pending."""
+    helpers = _helpers(hooks, "solve")
 
     tasks = state["formal_tasks"]
-    affected = _dependent_closure(tasks, seeds)
+    affected = helpers._dependent_closure(tasks, seeds)
     contract = state["formalization"]["contract"]
     while True:
         contract, kernel_affected = invalidate_bindings(contract, affected)
-        expanded = _dependent_closure(tasks, affected | set(kernel_affected))
+        expanded = helpers._dependent_closure(tasks, affected | set(kernel_affected))
         if expanded == affected:
             break
         affected = expanded
@@ -936,6 +967,8 @@ def _invalidate_informal_tasks(hooks, invalidate_bindings, state: dict, seeds: s
         if candidate.get("task_id") in affected and candidate.get("status") in {"submitted", "merging"}:
             candidate.update(status="superseded", supersession_reason=reason)
     for strategy in state["strategies"].values():
+        if hooks.PIPELINE == "solve" and strategy.get("phase") != "formalizing":
+            continue
         if strategy.get("target") in affected and strategy.get("status") in hooks._ACTIVE_STRATEGIES:
             strategy.update(status="cancelled", cancellation_reason=reason)
     hooks._invalidate_review(state)
@@ -1283,6 +1316,7 @@ def initialize_formal_tasks(
     revalidation: dict | None = None,
 ) -> dict:
     """Create formal tasks from chunks and a frozen contract during chunking."""
+    helpers = _helpers(hooks, "solve")
     with hooks.transaction(forum_dir) as state:
         if state["phase"] != "chunking":
             raise ValueError("formal tasks can only be initialized during chunking")
@@ -1349,18 +1383,21 @@ def initialize_formal_tasks(
         spec = hooks.normalize_spec(contract.get("spec"), source=source, requirements=requirements, tasks=tasks)
         if contract.get("spec_sha256") != hooks.digest(spec):
             raise ValueError("source specification differs from its frozen digest")
-        adopted_repairs = {key for row in spec["arguments"] for key in row["repair_ids"]}
-        for key in adopted_repairs:
-            repair = state["source_repairs"].get(key)
-            if (not repair or repair.get("source_candidate") != solution_candidate
-                    or repair.get("source_sha256") != solution_sha256):
-                raise ValueError("spec references unknown or stale source repair")
-        for issue in state["source_issues"].values():
-            if (not adopted_repairs.intersection(_live_repair_ids(issue))
-                    or adopted_repairs.intersection(issue.get("rejected_repair_ids", []))):
-                raise ValueError("source issue needs an explicit adopted repair before freezing")
-            issue.update(status="resolved", owner=None, adopted_repairs=sorted(
-                adopted_repairs.intersection(issue["repair_ids"])))
+        if hooks.PIPELINE == "solve":
+            hooks._adopt_repairs(state, spec)
+        else:
+            adopted_repairs = {key for row in spec["arguments"] for key in row["repair_ids"]}
+            for key in adopted_repairs:
+                repair = state["source_repairs"].get(key)
+                if (not repair or repair.get("source_candidate") != solution_candidate
+                        or repair.get("source_sha256") != solution_sha256):
+                    raise ValueError("spec references unknown or stale source repair")
+            for issue in state["source_issues"].values():
+                if (not adopted_repairs.intersection(_live_repair_ids(issue))
+                        or adopted_repairs.intersection(issue.get("rejected_repair_ids", []))):
+                    raise ValueError("source issue needs an explicit adopted repair before freezing")
+                issue.update(status="resolved", owner=None, adopted_repairs=sorted(
+                    adopted_repairs.intersection(issue["repair_ids"])))
         old_tasks = state["formal_tasks"]
         replan = state.get("replan") or {}
         affected = set(replan.get("request", {}).get("task_ids", []))
@@ -1372,7 +1409,7 @@ def initialize_formal_tasks(
                 affected.add(task_id)
         affected |= old_tasks.keys() - tasks.keys()
         while True:
-            expanded = _dependent_closure(tasks, affected) | _dependent_closure(old_tasks, affected)
+            expanded = helpers._dependent_closure(tasks, affected) | helpers._dependent_closure(old_tasks, affected)
             if expanded == affected:
                 break
             affected = expanded
@@ -1397,7 +1434,7 @@ def initialize_formal_tasks(
                 task["revision"] = int((old or {}).get("revision", 0)) + 1
         # A failed carry-forward invalidates dependents too; no old active branch
         # may remain current merely because its own declaration text is unchanged.
-        affected = _dependent_closure(tasks, affected)
+        affected = helpers._dependent_closure(tasks, affected)
         for task_id in affected & tasks.keys():
             task = tasks[task_id]
             task.update(revision=int(old_tasks.get(task_id, {}).get("revision", 0)) + 1,
@@ -1410,6 +1447,8 @@ def initialize_formal_tasks(
             if not hooks.candidate_is_current(state, candidate) and candidate.get("status") in {"submitted", "merging"}:
                 candidate.update(status="superseded", supersession_reason="formal task revision changed")
         for strategy in state["strategies"].values():
+            if hooks.PIPELINE == "solve" and strategy.get("phase") != "formalizing":
+                continue
             if (strategy.get("target") in affected or not strategy.get("target")) and strategy.get("status") in hooks._ACTIVE_STRATEGIES:
                 strategy.update(status="cancelled", cancellation_reason="formal task revision changed")
         state["formalization"] = {
@@ -1428,7 +1467,7 @@ def initialize_formal_tasks(
         if replan:
             replan.update(status="complete", affected_tasks=sorted(affected), carried_tasks=carried)
             state["replan_requests"][replan["request_id"]]["status"] = "complete"
-        _event(state, "formalization_initialized", formalization_revision=revision,
+        helpers._event(state, "formalization_initialized", formalization_revision=revision,
                tasks=ids, solution_candidate=solution_candidate, affected_tasks=sorted(affected), carried_tasks=carried)
     return hooks.load_state(forum_dir)
 
@@ -2782,19 +2821,26 @@ def submit_critic_verdict(
     evidence: str = "",
     representation_repairs: list[dict] | None = None,
 ) -> dict:
-    """Record an approved or lean_reopen critic verdict."""
+    """Check the verdict and update the tasks that the critic identified."""
+    helpers = _helpers(hooks, "bump", "solve")
+    solving = hooks.PIPELINE == "solve"
+    bump = hooks.PIPELINE == "bump"
     verdict = verdict.strip().casefold()
-    if verdict not in {"approved", "lean_reopen"}:
+    if solving:
+        if verdict not in {"approved", "lean_reopen", "reopen_solving"}:
+            raise ValueError("verdict must be approved, lean_reopen, or reopen_solving")
+    elif verdict not in {"approved", "lean_reopen"}:
         raise ValueError("verdict must be approved or lean_reopen")
     review = hooks.SemanticReview.model_validate(review).model_dump()
-    _validate_new_repair_steps(review)
+    if not solving:
+        helpers._validate_new_repair_steps(review)
     if representation_repairs is not None and not isinstance(representation_repairs, list):
         raise ValueError("representation_repairs must be a list")
     repairs = [hooks.RepresentationRepairRequest.model_validate(row).model_dump()
                for row in representation_repairs or []]
     for repair in repairs:
-        repair["task_id"] = _text(repair["task_id"], "repair task_id")
-        repair["reason"] = _text(repair["reason"], "representation repair reason")
+        repair["task_id"] = helpers._text(repair["task_id"], "repair task_id")
+        repair["reason"] = helpers._text(repair["reason"], "representation repair reason")
     repairs.sort(key=lambda row: row["task_id"])
     with hooks.transaction(forum_dir) as state:
         if state["phase"] != "critic" or state["formalization"].get("status") != "review":
@@ -2813,20 +2859,23 @@ def submit_critic_verdict(
         if verdict == "lean_reopen":
             if not task_ids:
                 raise ValueError("lean_reopen requires at least one formal task")
-            unknown = [item for item in task_ids if item not in state["formal_tasks"]]
+            if bump:
+                original, commands, unknown = hooks._reopen_sources(state, task_ids)
+            else:
+                unknown = [item for item in task_ids if item not in state["formal_tasks"]]
             if unknown:
                 raise ValueError("unknown reopen tasks: " + ", ".join(unknown))
         item = {
-            "verdict_id": _id("verdict"),
-            "author": _text(author, "author", 100),
+            "verdict_id": helpers._id("verdict"),
+            "author": helpers._text(author, "author", 100),
             "verdict": verdict,
-            "summary": _text(summary, "summary"),
+            "summary": helpers._text(summary, "summary"),
             "reopen_tasks": task_ids,
-            "evidence": _text(evidence, "evidence", 4000, required=False),
+            "evidence": helpers._text(evidence, "evidence", 4000, required=False),
             "review": review,
             "snapshot_id": report["snapshot_id"],
-            "snapshot_sha256": _report_digest(report),
-            "requirements_sha256": _report_digest(state["formalization"]["requirements"]),
+            "snapshot_sha256": helpers._report_digest(report),
+            "requirements_sha256": helpers._report_digest(state["formalization"]["requirements"]),
             "main_sha": state["formalization"].get("main_sha", ""),
             "timestamp": time.time(),
         }
@@ -2837,6 +2886,8 @@ def submit_critic_verdict(
             state["formalization"]["status"] = "approval_pending"
             state["formalization"]["pending_verdict_id"] = item["verdict_id"]
         elif verdict == "lean_reopen":
+            if bump:
+                task_ids, repairs = hooks._reopen_migration(state, task_ids, item, repairs, original, commands)
             for entry in review["repair_reviews"]:
                 if entry["status"] != "fail":
                     continue
@@ -2844,7 +2895,7 @@ def submit_critic_verdict(
                 issue = state["source_issues"][repair["issue_id"]]
                 issue.update(status="open", owner=None, review_feedback=entry["rationale"])
                 issue["rejected_repair_ids"] = sorted(set(issue.get("rejected_repair_ids", [])) | {entry["repair_id"]})
-                _event(state, "source_repair_rejected", issue_id=issue["issue_id"],
+                helpers._event(state, "source_repair_rejected", issue_id=issue["issue_id"],
                        repair_id=entry["repair_id"], verdict_id=item["verdict_id"])
             reopened = set(task_ids)
             while True:
@@ -2872,6 +2923,8 @@ def submit_critic_verdict(
                 if accepted in state["formal_candidates"] and not incremental:
                     state["formal_candidates"][accepted]["status"] = "superseded"
                 task["status"] = "pending"
+                if bump and task.get("migration"):
+                    task["migration"]["critic_reopen"] = True
                 if not incremental:
                     task["accepted_candidate"] = None
                 task["faithfulness"] = {"status": "changes_requested", "verdict_id": item["verdict_id"],
@@ -2880,7 +2933,7 @@ def submit_critic_verdict(
                 if (strategy.get("phase") == "formalizing" and strategy.get("target") in reopened
                         and strategy.get("status") in hooks._ACTIVE_STRATEGIES):
                     strategy["status"] = "cancelled"
-            _invalidate_review(state)
+            helpers._invalidate_review(state)
             state["formalization"]["status"] = "active"
             state["phase"] = "formalizing"
             for repair in repairs:
@@ -2893,18 +2946,21 @@ def submit_critic_verdict(
                     "snapshot_id": report["snapshot_id"], "snapshot_sha256": item["snapshot_sha256"],
                     "verdict_id": item["verdict_id"],
                 })
-        _event(state, "critic_verdict", verdict_id=item["verdict_id"], author=author,
+        else:
+            hooks._reopen_solution_in_tx(state, author, summary)
+        helpers._event(state, "critic_verdict", verdict_id=item["verdict_id"], author=author,
                verdict=verdict, reopen_tasks=task_ids)
     return {"verdict": item, "state": hooks.load_state(forum_dir)}
 
 
 def critic_feedback_for_task(hooks, state: dict, task_id: str) -> dict:
     """Return historical critic feedback for a task as direct or upstream entries."""
+    helpers = _helpers(hooks, "bump")
     result = {"direct": [], "upstream": []}
     tasks = state.get("formal_tasks", {})
     formal = state.get("formalization", {})
     source = hooks.formal_source(state)
-    if (task_id not in tasks or state.get("phase") == "chunking" or pending_replan(state)
+    if (task_id not in tasks or state.get("phase") == "chunking" or helpers.pending_replan(state)
             or (state.get("replan") or {}).get("status") == "chunking"
             or not source or formal.get("solution_candidate") != source.get("candidate_id")
             or formal.get("solution_sha256") != source.get("sha256")):
@@ -2912,7 +2968,7 @@ def critic_feedback_for_task(hooks, state: dict, task_id: str) -> dict:
     requirements = {row["id"]: row for row in formal.get("requirements", [])}
     spec = formal.get("spec") or {}
     frozen = formal.get("source_obligations")
-    if frozen and _source_obligations(list(requirements.values()), spec) != frozen:
+    if frozen and helpers._source_obligations(list(requirements.values()), spec) != frozen:
         return result
     retired = state.get("retired_tasks", {})
 
@@ -2946,7 +3002,7 @@ def critic_feedback_for_task(hooks, state: dict, task_id: str) -> dict:
         snapshot_id = verdict.get("snapshot_id")
         snapshot = state.get("review_snapshots", {}).get(snapshot_id)
         if (not isinstance(snapshot, dict) or snapshot.get("snapshot_id") != snapshot_id
-                or verdict.get("snapshot_sha256") != _report_digest(snapshot)
+                or verdict.get("snapshot_sha256") != helpers._report_digest(snapshot)
                 or verdict.get("main_sha") != snapshot.get("main_sha")
                 or snapshot.get("solution_candidate") != source["candidate_id"]
                 or snapshot.get("solution_sha256") != source["sha256"]
@@ -2981,7 +3037,14 @@ def critic_feedback_for_task(hooks, state: dict, task_id: str) -> dict:
             original_targets, repair_targets = set(), set()
             for origin in verdict.get("reopen_tasks", []):
                 mapped = successors(origin) & supporting_tasks
-                if origin in snapshot.get("task_statuses", {}) and mapped:
+                new_original_task = False
+                if hooks.PIPELINE == "bump":
+                    original_reopened = set(verdict.get("original_reopen_occurrences", []))
+                    native_originals = set(snapshot.get("migration_review", {}).get("original_occurrences", []))
+                    new_original_task = bool(original_reopened <= native_originals and any(
+                        original_reopened.intersection(tasks[key].get("migration", {}).get("original_ids", []))
+                        for key in mapped))
+                if (origin in snapshot.get("task_statuses", {}) or new_original_task) and mapped:
                     original_targets.add(origin)
                     repair_targets.update(mapped)
             if task_id in repair_targets:
@@ -3002,7 +3065,7 @@ def critic_feedback_for_task(hooks, state: dict, task_id: str) -> dict:
                 "latest_review_status": latest_status[requirement_id],
                 "summary": verdict.get("summary", ""), "evidence": verdict.get("evidence", ""),
                 "scope_rationale": review["scope_rationale"], "scope": scope, "historical": True,
-                "mapping_changed": (verdict.get("requirements_sha256") != _report_digest(formal.get("requirements", []))
+                "mapping_changed": (verdict.get("requirements_sha256") != helpers._report_digest(formal.get("requirements", []))
                                     or snapshot.get("spec_sha256") != hooks.digest(spec)),
                 "shared_guidance": len(requirement_tasks) > 1 or len(repair_targets) > 1,
                 "lineage_inherited": bool(repair_targets - original_targets),
@@ -3014,7 +3077,12 @@ def critic_feedback_for_task(hooks, state: dict, task_id: str) -> dict:
 
 
 def _validate_semantic_review(state: dict, review: dict, *, approved: bool, author: str = "") -> None:
-    """Check a semantic review against the requirements ledger and the spec."""
+    """Check the review against all requirements of the formalization."""
+    _check_review(state, review, approved, author, None, author_key)
+
+
+def _check_review(state, review, approved, author, migration_outputs, key_for):
+    """Check each requirement against the declarations for this project."""
     ledger = {item["id"]: item for item in state["formalization"]["requirements"]}
     seen = set()
     declarations = state["formalization"]["review_snapshot"]["declarations"]
@@ -3055,16 +3123,23 @@ def _validate_semantic_review(state: dict, review: dict, *, approved: bool, auth
         refs = entry["declarations"]
         if len(refs) != len(set(refs)):
             raise ValueError("requirement review has duplicate declaration references")
+        original_outputs = (migration_outputs(state, ledger[requirement_id])
+                            if migration_outputs is not None else None)
         for declaration in refs:
+            if original_outputs is not None:
+                if declaration not in original_outputs:
+                    raise ValueError(f"declaration '{declaration}' is unrelated to original requirement '{requirement_id}'")
+                continue
             if declaration not in declarations:
                 raise ValueError(f"unknown reviewed declaration '{declaration}'")
             if declarations[declaration] not in ledger[requirement_id]["tasks"]:
                 raise ValueError(f"declaration '{declaration}' is unrelated to requirement '{requirement_id}'")
-        if approved and (entry["status"] != "pass" or not refs):
+        if approved and (entry["status"] != "pass" or (not refs and original_outputs != set())):
             raise ValueError("approval requires every requirement to pass with declaration references")
         if approved and state["formalization"]["contract"].get("version") == 3:
-            expected_outputs = {row["declaration"] for task_id in ledger[requirement_id]["tasks"]
-                                for row in state["formal_tasks"][task_id].get("outputs", [])}
+            expected_outputs = (original_outputs if original_outputs is not None else
+                                {row["declaration"] for task_id in ledger[requirement_id]["tasks"]
+                                 for row in state["formal_tasks"][task_id].get("outputs", [])})
             if set(refs) != expected_outputs:
                 raise ValueError("approval must review every adopted output, including definitions, for the requirement")
     if approved and seen != set(ledger):
@@ -3078,7 +3153,7 @@ def _validate_semantic_review(state: dict, review: dict, *, approved: bool, auth
         if key not in adopted or key in reviewed or not entry["rationale"].strip():
             raise ValueError("repair review has unknown/duplicate repair or missing rationale")
         reviewed.add(key)
-        if approved and author_key(state["source_repairs"][key]["author"]) == author_key(author):
+        if approved and key_for(state["source_repairs"][key]["author"]) == key_for(author):
             raise ValueError("source repairs require an independent critic, not their proposal author")
         if approved and entry["status"] != "pass":
             raise ValueError("approval requires every adopted source repair to pass independent review")
@@ -3125,18 +3200,19 @@ def events_after(state: dict, seen: set[str]) -> list[dict]:
 
 def _default_state(hooks, pipeline) -> dict:
     """Return a new default state for the pipeline."""
+    solving = pipeline == "solve"
     return {
         "schema_version": hooks.SCHEMA_VERSION,
         "revision": 0,
         "run_id": "",
         "pipeline": pipeline,
-        "phase": "chunking",
-        "input_source": None,
-        "project_baseline": None,
+        "phase": "solving" if solving else "chunking",
+        **({} if solving else {"input_source": None}),
+        **({"project_baseline": None} if pipeline in {"formalize", "bump"} else {}),
         "problem_sha256": "",
         "solution": {
             "revision": 1,
-            "status": "not_required",
+            "status": "open" if solving else "not_required",
             "current_candidate": None,
             "accepted_candidate": None,
             "previous_candidate": None,
@@ -3154,6 +3230,7 @@ def _default_state(hooks, pipeline) -> dict:
             "pending_verdict_id": None,
             "last_round": None,
         },
+        **({"informal_tasks": {}, "informal_results": {}, "review_issues": {}} if solving else {}),
         "strategies": {},
         "findings": {},
         "obstacles": {},
@@ -3163,16 +3240,17 @@ def _default_state(hooks, pipeline) -> dict:
         "task_yields": {},
         "worker_tasks": {},
         "worktree_checkpoints": {},
-        "manifest_repairs": {},
+        **({} if solving else {"manifest_repairs": {}}),
         "retired_tasks": {},
         "refinements": [],
-        "formal_candidates": {},
+        **({} if solving else {"formal_candidates": {}}),
         "representation_reviews": {},
         "file_reservations": {},
         "source_issues": {},
         "source_repairs": {},
         "replan_requests": {},
         "replan": None,
+        **({"formalization_history": [], "formal_candidates": {}, "manifest_repairs": {}} if solving else {}),
         "chunking_attempts": [],
         "critic_verdicts": [],
         "review_snapshots": {},
@@ -3183,11 +3261,13 @@ def _default_state(hooks, pipeline) -> dict:
 def report_source_issue(hooks, forum_dir: Path, author: str, anchor_ids: list[str],
                         description: str, task_ids: list[str] | None = None) -> dict:
     """Record a source issue with anchors and optional tasks."""
-    anchors = _reference_list(anchor_ids, "anchor_ids")
-    description = _text(description, "description")
+    helpers = _helpers(hooks, "autoformalize", "solve")
+    anchors = helpers._reference_list(anchor_ids, "anchor_ids")
+    description = helpers._text(description, "description")
     with hooks.transaction(forum_dir) as state:
         if state["phase"] not in {"chunking", "formalizing", "critic"}:
-            raise ValueError("source issues require an active formalization")
+            activity = {"solve": "solve formalization", "autoformalize": "autoformalization"}
+            raise ValueError("source issues require an active " + activity.get(hooks.PIPELINE, "formalization"))
         if set(anchors) - hooks._known_anchors(state):
             raise ValueError("unknown source anchors; before freezing use supplied source reference IDs")
         targets = list(dict.fromkeys(task_ids or []))
@@ -3198,15 +3278,15 @@ def report_source_issue(hooks, forum_dir: Path, author: str, anchor_ids: list[st
                     and issue["description"].casefold() == description.casefold()):
                 return deepcopy(issue)
         source = hooks.formal_source(state)
-        identifier = _id("source-issue")
-        issue = {"issue_id": identifier, "author": _text(author, "author", 100),
+        identifier = helpers._id("source-issue")
+        issue = {"issue_id": identifier, "author": helpers._text(author, "author", 100),
                  "anchor_ids": anchors, "task_ids": targets, "description": description,
                  "source_candidate": source["candidate_id"], "source_sha256": source["sha256"],
                  "status": "open", "owner": None, "attempts": [], "repair_ids": [],
                  "created_at": time.time()}
         state["source_issues"][identifier] = issue
-        _invalidate_review(state)
-        _event(state, "source_issue_reported", issue_id=identifier, author=author, task_ids=targets)
+        helpers._invalidate_review(state)
+        helpers._event(state, "source_issue_reported", issue_id=identifier, author=author, task_ids=targets)
     return deepcopy(issue)
 
 
@@ -3391,4 +3471,181 @@ class State:
         return prepare_informal_plan(
             self, self.PIPELINE, state, dag, main_sha=main_sha, contract=contract,
             attempt_id=attempt_id,
+        )
+
+    report_source_issue = report_source_issue
+    finish_source_repair_attempt = finish_source_repair_attempt
+    submit_source_repair = submit_source_repair
+    is_project = False
+    _read_unlocked = _read_unlocked
+    time = time
+    uuid = uuid
+    _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+    _ARTIFACT_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+    _manifest_repair_context = _manifest_repair_context
+    _validate_semantic_review = staticmethod(_validate_semantic_review)
+    all_formal_tasks_complete = staticmethod(all_formal_tasks_complete)
+    task_ready = task_ready
+    begin_formal_merge = begin_formal_merge
+
+    def _default_state(self) -> dict:
+        """Return the initial state of this pipeline."""
+        return _default_state(self, self.PIPELINE)
+
+    def state_path(self, forum_dir: Path) -> Path:
+        return Path(forum_dir) / f"{self.PIPELINE}-state.json"
+
+    def _current_representation_review_import(self):
+        """Get the function that reads the current representation review."""
+        return self.reviews.current_representation_review
+
+    def _policy_hash_import(self):
+        """Get the function that calculates the verification policy hash."""
+        return self.contract.policy_hash
+
+    def _queue_representation_review_import(self):
+        """Load the function that requests a representation review."""
+        return self.reviews.queue_representation_review
+
+    def ready_source_issues(self, state: dict) -> list[dict]:
+        source_diagnosis_current = self.reviews.source_diagnosis_current
+        return ready_source_issues(source_diagnosis_current, state)
+
+    def _attempt_progress(self, state: dict, author: str, task_id: str) -> str:
+        reservations = self.inputs.reservations
+        representation_snapshot = self.reviews.snapshot
+        return _attempt_progress(
+            self, reservations, representation_snapshot, state, author, task_id,
+        )
+
+    def submit_formal_candidate(
+        self, forum_dir: Path,
+        strategy_id: str,
+        author: str,
+        task_id: str,
+        commit_sha: str,
+        base_main_sha: str,
+        diff_sha256: str,
+        *,
+        notes: str = "",
+        supersedes: str = "",
+        stage: str = "complete",
+        outputs: list[dict] | None = None,
+        representation_observation: dict | None = None,
+        failure_observation: dict | None = None,
+        changed_paths: list[str] | None = None,
+        deleted_paths: list[str] | None = None,
+        obsolete_files: list[dict] | None = None,
+        inventory_observation: dict | None = None,
+        submission_context: dict | None = None,
+    ) -> dict:
+        """Check the candidate and record it for the selected task."""
+        return submit_formal_candidate(
+            self, self.inputs, self.PIPELINE,
+            forum_dir, strategy_id, author, task_id, commit_sha, base_main_sha, diff_sha256, notes=notes,
+            supersedes=supersedes, stage=stage, outputs=outputs,
+            representation_observation=representation_observation, failure_observation=failure_observation,
+            changed_paths=changed_paths, deleted_paths=deleted_paths, obsolete_files=obsolete_files,
+            inventory_observation=inventory_observation, submission_context=submission_context,
+        )
+
+    def finish_formal_merge(
+        self, forum_dir: Path,
+        candidate_id: str,
+        *,
+        success: bool,
+        main_sha: str = "",
+        error: str = "",
+        build: dict | None = None,
+        verification: dict | None = None,
+        proposed_contract: dict | None = None,
+        failure_kind: str = "",
+        failure_main_sha: str = "",
+        blockers: list[dict] | None = None,
+        failure_context: dict | None = None,
+    ) -> dict:
+        """Check the evidence and record the result of a merge."""
+        return finish_formal_merge(
+            self, forum_dir, candidate_id, project=self.is_project, bump=self.PIPELINE == "bump",
+            formal_obstacles_only=self.PIPELINE == "solve", success=success,
+            main_sha=main_sha, error=error, build=build, verification=verification,
+            proposed_contract=proposed_contract, failure_kind=failure_kind, failure_main_sha=failure_main_sha,
+            blockers=blockers, failure_context=failure_context,
+        )
+
+    def record_review_snapshot(self, forum_dir: Path, report: dict) -> dict:
+        """Save the checks that the controller completed for this review."""
+        record = project_record_review_snapshot if self.is_project else source_record_review_snapshot
+        return record(self, forum_dir, report)
+
+    def reconcile_rejected_representations(self, forum_dir: Path) -> dict:
+        """Controller-only recovery of persisted rejection; no proof or review rerun."""
+        current_representation_review = self.reviews.current_representation_review
+        return reconcile_rejected_representations(self, current_representation_review, forum_dir)
+
+    def submission_blockers(self, state: dict, task_id: str, stage: str = "complete", *,
+                            outputs: list[dict] | None = None) -> list[dict]:
+        """Check the candidate for missing outputs and prerequisites before submission."""
+        output_manifest_blockers = self.contract.output_manifest_blockers
+        prerequisite_blockers = self.contract.prerequisite_blockers
+        return submission_blockers(
+            output_manifest_blockers, prerequisite_blockers, state, task_id, stage, outputs=outputs,
+        )
+
+    def _validate_snapshot_binding(self, state: dict, report: dict, *, require_passed: bool) -> None:
+        policy_hash = self.contract.policy_hash
+        representation_snapshot = self.reviews.snapshot
+        return _validate_snapshot(
+            self, policy_hash, representation_snapshot, state, report,
+            require_passed=require_passed, project=self.is_project, bump=self.PIPELINE == "bump",
+        )
+
+
+class DocumentState(State):
+    """Store formal tasks for a project or a supplied document."""
+
+    _adopt_repairs = staticmethod(_adopt_repairs)
+    _task_strategies = staticmethod(_task_strategies)
+    _validate_new_repair_steps = staticmethod(_validate_new_repair_steps)
+    assignment_view = staticmethod(assignment_view)
+    formal_source = staticmethod(formal_source)
+    strategy_is_current = staticmethod(strategy_is_current)
+    SCHEMA_VERSION = 7
+    register_strategy = register_strategy
+    claim_strategy = claim_strategy
+    assist_strategy = assist_strategy
+    release_strategy = release_strategy
+    initialize_formal_tasks = initialize_formal_tasks
+    submit_critic_verdict = submit_critic_verdict
+    critic_feedback_for_task = critic_feedback_for_task
+
+    def _source_diagnosis_current_import(self):
+        """Load the function that checks the source diagnosis."""
+        return self.reviews.source_diagnosis_current
+
+    def _invalidate_informal_tasks(self, state: dict, seeds: set[str], *, reason: str) -> set[str]:
+        """Invalidate representations, including actual kernel meaning dependencies."""
+        invalidate_bindings = self.contract.invalidate_bindings
+        return _invalidate_informal_tasks(self, invalidate_bindings, state, seeds, reason=reason)
+
+
+class ProjectState(DocumentState):
+    """Keep the original project and its verification scope with each task."""
+
+    is_project = True
+
+    def _baseline_matches_import(self):
+        """Get the function that checks the original project baseline."""
+        return self.contract._baseline_matches
+
+    def _adopted_output_records_import(self):
+        """Get the function that lists adopted outputs."""
+        return self.contract.adopted_output_records
+
+    def initialize_source(self, forum_dir: Path, problem_sha256: str, main_sha: str,
+                          source: dict, *, reset: bool = False, project_baseline: dict | None = None) -> dict:
+        """Bind supplied documents and start at chunking, without an English review gate."""
+        return initialize_source(
+            self, self.PIPELINE, forum_dir, problem_sha256, main_sha, source, reset=reset,
+            project_baseline=project_baseline,
         )
