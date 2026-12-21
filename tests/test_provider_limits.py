@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import chdir
+from decimal import Decimal
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -11,18 +13,19 @@ from unittest.mock import AsyncMock, patch
 import claude_agent_sdk
 from asyncclick.testing import CliRunner
 
-from unity import cli, orchestrator, spawn
+from unity import cli, measure, orchestrator, spawn
 from unity.autoformalize import autoformalize_spawn
 from unity.config import Agent
 from unity.core import spawn as core
 
 
 class ResultMessage:
-    def __init__(self, cost, *, is_error=False, result=""):
+    def __init__(self, cost, *, is_error=False, result="", usage=None):
         self.is_error = is_error
         self.result = result
         self.total_cost_usd = cost
         self.num_turns = 1
+        self.usage = usage
 
 
 class BudgetTests(unittest.IsolatedAsyncioTestCase):
@@ -35,6 +38,7 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.messages = []
         self.enterContext(patch.object(spawn, "_log"))
         self.enterContext(patch.dict(spawn._last_run_stats, {}, clear=True))
+        self.enterContext(patch.dict(autoformalize_spawn._last_run_stats, {}, clear=True))
 
         async def query(*, prompt, options):
             self.limits.append(options.max_budget_usd)
@@ -103,6 +107,9 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.messages.clear()
         await self.invoke([("A", 0.4)], resume=True)
         self.assertEqual(self.limits, [1, 0.7, 0.4])
+        report = measure.report(self.root, "prove")
+        self.assertEqual([a["status"] for a in report["attempts"]], ["failed", "success", "success"])
+        self.assertEqual(Decimal(report["cost_usd"]), 1)
 
     async def test_unknown_cost_stops_before_the_first_retry(self):
         async def query(*, prompt, options):
@@ -121,7 +128,21 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.agent.budget = None
         await self.invoke([("A", None), ("A", None)])
         self.assertEqual(self.limits, [None, None])
-        self.assertEqual(list((self.root / ".unity").iterdir()), [])
+        directory = self.root / ".unity"
+        self.assertEqual([p for p in directory.rglob("*") if p.is_file()
+                          and not p.is_relative_to(directory / "logs/measure")], [])
+
+    async def test_unlimited_agent_reports_cost_without_a_budget_or_lock(self):
+        self.agent.budget = None
+        await self.invoke([("A", 0.125)])
+        self.assertEqual(measure.report(self.root, "prove")["cost_usd"], "0.125")
+        await self.invoke([("A", None)], resume=True)
+        self.assertEqual(self.limits, [None, None])
+        self.assertEqual(list((self.root / ".unity").rglob("*-budget.*")), [])
+        report = measure.report(self.root, "prove")
+        self.assertIsNone(report["cost_usd"])
+        self.assertEqual(report["known_cost_usd"], "0.125")
+        self.assertEqual([a["cost_usd"] for a in report["attempts"]], ["0.125", None])
 
     async def test_failed_result_consumes_its_reported_cost(self):
         self.messages.append(ResultMessage(0.75, is_error=True, result="partial"))
@@ -131,15 +152,20 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(core.FailedTurn, "Claude"):
             await core.budgeted_command("prove", failed)(continue_=False)
+        report = measure.report(self.root, "prove")
+        self.assertEqual(report["attempts"][0]["status"], "rejected")
+        self.assertEqual(report["cost_usd"], "0.75")
         await self.invoke([("A", 0)], resume=True)
         self.assertEqual(self.limits, [1, 0.25])
 
     async def test_correction_turns_charge_only_the_cumulative_cost(self):
         client = SimpleNamespace(connect=AsyncMock(), disconnect=AsyncMock(), query=AsyncMock())
-        totals = iter((0.25, 0.6))
+        totals = iter(((0.25, 10), (0.6, 40)))
 
         async def response():
-            yield ResultMessage(next(totals))
+            cost, tokens = next(totals)
+            yield ResultMessage(cost, usage={"input_tokens": tokens, "cache_read_input_tokens": 7,
+                                            "api_key": "private"})
 
         client.receive_response = response
 
@@ -154,8 +180,35 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(constructor.call_args.kwargs["options"].max_budget_usd, 0.9)
         self.assertEqual(client.query.await_count, 2)
         client.disconnect.assert_awaited_once()
+        report = measure.report(self.root, "autoformalize")
+        self.assertEqual(report["cost_usd"], "0.7")
+        self.assertEqual(len(report["attempts"]), 2)
+        self.assertEqual(report["attempts"][1]["usage"], {"input_tokens": 40, "cache_read_input_tokens": 7})
+        self.assertNotIn("private", str(report))
         await self.invoke([("A", 0)], command="autoformalize", resume=True)
         self.assertEqual(self.limits, [1, 0.3])
+
+    async def test_a_missing_correction_result_leaves_the_final_session_cost_unknown(self):
+        self.agent.budget = None
+
+        async def response():
+            yield ResultMessage(0.25)
+
+        client = SimpleNamespace(connect=AsyncMock(), disconnect=AsyncMock(), receive_response=response,
+                                 query=AsyncMock(side_effect=[None, TimeoutError()]))
+
+        async def run(continue_):
+            await autoformalize_spawn.spawn(self.agent, "test", "task", self.root, {},
+                                            on_normal_completion=AsyncMock(return_value="repair"))
+
+        with patch.object(claude_agent_sdk, "ClaudeSDKClient", return_value=client), \
+                patch.object(autoformalize_spawn, "_give_up", return_value=True), self.assertRaises(TimeoutError):
+            await core.budgeted_command("autoformalize", run)(continue_=False)
+        report = measure.report(self.root, "autoformalize")
+        self.assertIsNone(report["cost_usd"])
+        self.assertEqual(report["known_cost_usd"], "0.25")
+        self.assertEqual([a["status"] for a in report["attempts"]], ["timeout"])
+        client.disconnect.assert_awaited_once()
 
     async def test_no_correction_after_exhaustion(self):
         async def response():
@@ -174,6 +227,7 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
                 await core.budgeted_command("autoformalize", correct)(continue_=False)
         client.query.assert_awaited_once()
         client.disconnect.assert_awaited_once()
+        self.assertEqual(measure.report(self.root, "autoformalize")["cost_usd"], "1")
 
     async def test_failed_billing_stops_without_a_transport_retry(self):
         self.messages.append(ResultMessage(0, is_error=True, result="insufficient_quota"))
@@ -181,6 +235,7 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(core.ProviderLimit, "quota"):
                 await self.invoke([("A", 0)])
         retry.assert_not_called()
+        self.assertEqual(measure.report(self.root, "prove")["attempts"][0]["status"], "quota")
 
     async def test_concurrent_calls_cannot_spend_the_same_budget(self):
         async def first(continue_):
@@ -208,9 +263,72 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await task
+        report = measure.report(self.root, "prove")
+        self.assertEqual(report["attempts"][0]["status"], "cancelled")
+        self.assertIsNone(report["cost_usd"])
         with self.assertRaisesRegex(core.ProviderLimit, "cost"):
             await self.invoke([("A", 0)], resume=True)
         self.assertFalse(self.limits)
+
+    async def test_codex_uses_the_last_thread_totals_in_both_dispatch_paths(self):
+        self.agent.backend = "codex"
+
+        async def notes(*args):
+            for tokens in (4, 15):
+                total = SimpleNamespace(output_tokens=tokens, reasoning_output_tokens=2)
+                yield SimpleNamespace(method="thread/tokenUsage/updated", payload=SimpleNamespace(
+                    token_usage=SimpleNamespace(total=total)))
+            yield SimpleNamespace(method="turn/completed",
+                                  payload=SimpleNamespace(turn=SimpleNamespace(status="completed")))
+
+        async def run(continue_):
+            return await hooks.spawn(self.agent, "test", "task", self.root, {}, **options)
+
+        for hooks, command, turns in ((spawn, "prove", 1), (autoformalize_spawn, "autoformalize", 2)):
+            options = {} if turns == 1 else {"on_normal_completion": AsyncMock(side_effect=["repair", None])}
+            thread = SimpleNamespace(turn=AsyncMock())
+            client = SimpleNamespace(thread_start=AsyncMock(return_value=thread), close=AsyncMock())
+            with self.subTest(command=command), patch("openai_codex.AsyncCodex", return_value=client), \
+                    patch.object(tempfile, "mkdtemp", return_value=str(self.root)), \
+                    patch.object(hooks, "_write_codex_config", return_value=None), \
+                    patch.object(hooks, "_write_codex_agents"), patch.object(hooks, "_log"), \
+                    patch.object(hooks, "_give_up", return_value=True), \
+                    patch.object(hooks, "_codex_notifications", notes):
+                await core.budgeted_command(command, run)(continue_=False)
+                self.assertEqual(thread.turn.await_count, turns)
+                client.close.assert_awaited_once()
+                report = measure.report(self.root, command)
+                self.assertIsNone(report["cost_usd"])
+                self.assertEqual([a["status"] for a in report["attempts"]], ["success"])
+                self.assertEqual(report["attempts"][0]["turns"], turns)
+                self.assertEqual(report["attempts"][0]["call_id"], report["calls"][0]["call_id"])
+                self.assertEqual(report["usage"], {"output_tokens": 15, "reasoning_output_tokens": 2})
+                log = (self.root / ".unity/logs/run.jsonl").read_text().splitlines()
+                self.assertEqual(json.loads(log[-1])["usage"], report["usage"])
+
+    async def test_antigravity_counts_each_new_session_once_during_correction(self):
+        self.agent.backend = "antigravity"
+
+        def process(tokens):
+            event = {"event": "result", "result": {"status": "SUCCESS", "response": "ok",
+                                                    "usage": {"inputTokens": tokens}}}
+            stdout = SimpleNamespace(readline=AsyncMock(side_effect=[json.dumps(event).encode(), b""]))
+            return SimpleNamespace(stdout=stdout, returncode=0, wait=AsyncMock(return_value=0))
+
+        async def run(continue_):
+            return await autoformalize_spawn.spawn(self.agent, "test", "task", self.root, {},
+                                                   on_normal_completion=AsyncMock(side_effect=["repair", None]))
+
+        with patch("shutil.which", return_value="/test/agy"), patch.object(autoformalize_spawn, "_log"), \
+                patch.object(autoformalize_spawn, "_give_up", return_value=True), \
+                patch.object(asyncio, "create_subprocess_exec", side_effect=[process(7), process(9)]):
+            self.assertEqual(await core.budgeted_command("autoformalize", run)(continue_=False), "ok")
+        report = measure.report(self.root, "autoformalize")
+        self.assertIsNone(report["cost_usd"])
+        self.assertEqual([a["status"] for a in report["attempts"]], ["success", "success"])
+        self.assertEqual([a["usage"]["input_tokens"] for a in report["attempts"]], [7, 9])
+        self.assertEqual(report["usage"], {"input_tokens": 16})
+        self.assertEqual(json.loads((self.root / ".unity/logs/run.jsonl").read_text())["usage"], {"inputTokens": 16})
 
 
 class QuotaTests(unittest.IsolatedAsyncioTestCase):

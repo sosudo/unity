@@ -13,8 +13,9 @@ from pathlib import Path
 
 from rich.console import Console
 
+from . import measure
 from .config import Agent
-from .core.spawn import ExecutionPolicy, FailedTurn, ProviderLimit, check_quota, codex_outcome
+from .core.spawn import ExecutionPolicy, FailedTurn, ProviderLimit, check_quota, codex_outcome, codex_status
 from .core import spawn as _spawn_core
 from .core.spawn import (
     _agent_env, _idle_guard, _max_retries, _process_group_wrapper, _retry_sleep, _ts, _write_codex_agents,
@@ -224,6 +225,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
         interrupt_task = None
         turn_finished = asyncio.Event()
         stream_started = asyncio.Event()
+        meter = measure.attempt(agent)
         try:
             # login_api_key is OpenAI-official auth only; custom providers (base_url set)
             # authenticate via the provider's env_key (CODEX_API_KEY in runtime._agent_env).
@@ -240,13 +242,18 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
             )
             next_prompt = prompt
             thread_usage = None
+            turns = 0
             while True:
                 if execution_policy is not None and (runtime._stop_requested(cwd)
                         or (interrupt_event is not None and interrupt_event.is_set())):
+                    meter.finish(codex_status(interrupt_event, stopped=True))
                     return final
                 turn_finished = asyncio.Event()
                 stream_started = asyncio.Event()
                 final = None
+                if turns:
+                    meter.pending()
+                turns += 1
                 handle = await thread.turn(next_prompt)
 
                 async def interrupt_turn() -> None:
@@ -291,12 +298,14 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                 usage = None
                 successful = False
                 failed = False
+                stopped = False
                 failure_detail = ""
                 notifications = (runtime._codex_notifications(handle, codex, idle_timeout, stream_started, pid_file)
                                  if execution_policy else _codex_notifications(handle, codex, idle_timeout, stream_started))
                 async for note in notifications:
                     runtime._log(agent.name, note, cwd)
                     if runtime._stop_requested(cwd):
+                        stopped = True
                         _console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
                         break
                     method = getattr(note, "method", "") or ""
@@ -315,12 +324,14 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                             usage = {k: getattr(total, k) for k in
                                      ("input_tokens", "cached_input_tokens", "output_tokens",
                                       "reasoning_output_tokens", "total_tokens") if hasattr(total, k)}
+                            meter.sample(usage=usage, turns=turns)
                 thread_usage = usage if usage is not None else thread_usage
                 runtime._last_run_stats[agent.name] = {"cost_usd": None, "usage": thread_usage}
                 if execution_policy is None:
                     if failed and not runtime._stop_requested(cwd) and not (interrupt_event and interrupt_event.is_set()):
                         raise FailedTurn("Codex turn failed: " + failure_detail)
                     _spawn_core.require_review_success("Codex", successful)
+                    meter.finish(codex_status(interrupt_event, stopped=stopped or failed, successful=successful))
                     return final
                 if interrupt_task is not None:
                     interrupt_task.cancel()
@@ -328,6 +339,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                     interrupt_task = None
                 if (runtime._stop_requested(cwd)
                         or (interrupt_event is not None and interrupt_event.is_set())):
+                    meter.finish(codex_status(interrupt_event, stopped=True))
                     return final
                 if not successful:
                     # Codex can report provider errors as a terminal notification
@@ -336,9 +348,11 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                     raise RuntimeError("Codex turn did not complete successfully"
                                        + (": " + failure_detail if failure_detail else ""))
                 if on_normal_completion is None:
+                    meter.finish("success")
                     return final
                 next_prompt = await runtime._completion_feedback(on_normal_completion, final, cwd)
                 if not next_prompt:
+                    meter.finish("success")
                     return final
         except (asyncio.CancelledError, ProviderLimit, FailedTurn):
             raise
@@ -351,9 +365,11 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
         except Exception as e:
             check_quota(e)
             if interrupt_event is not None and interrupt_event.is_set():
+                meter.finish("interrupted")
                 return final
             if runtime._give_up(e, attempt):
                 raise
+            meter.finish(measure.status(e))
             wait = runtime._retry_sleep(e)
             runtime._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
             await asyncio.sleep(wait)
@@ -467,7 +483,8 @@ async def spawn(agent: Agent, system_prompt: str, prompt: str, cwd: Path,
             kwargs["mcp_profile"] = mcp_profile
         elif agent.backend == "antigravity":
             kwargs["mcp_profile"] = mcp_profile
-        return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
+        with measure.call(agent, log_context):
+            return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
     except BaseException as exc:
         cleanup_failed = bool(execution_policy is not None and
                               isinstance(exc, execution_policy.cleanup_error))

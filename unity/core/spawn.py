@@ -20,6 +20,7 @@ from typing import Any, Protocol
 
 import asyncclick as click
 
+from .. import measure
 from ..artifacts import _atomic_write
 from ..config import Agent, require_unity_dir
 
@@ -60,6 +61,15 @@ def codex_outcome(method, payload, previous):
     return successful, failed, str(detail)[:1000]
 
 
+def codex_status(interrupt_event, *, stopped=False, successful=False):
+    """Identify an interruption even if the provider sends a final message."""
+    if interrupt_event is not None and interrupt_event.is_set():
+        return "interrupted"
+    if stopped:
+        return "stopped"
+    return "success" if successful else "unknown"
+
+
 def _amount(value):
     """Return an exact dollar amount. Stop if the cost is unknown."""
     try:
@@ -88,6 +98,7 @@ def budgeted_command(command, callback):
         with ExitStack() as stack:
             token = _budget.set(_Costs(command, kwargs.get("continue_", False), stack, Path.cwd()))
             try:
+                stack.enter_context(measure.record(command, Path.cwd(), kwargs))
                 return await callback(*args, **kwargs)
             finally:
                 _budget.reset(token)
@@ -147,8 +158,9 @@ def _reserve(agent, options, *, first=True):
     return spent
 
 
-def _claude_result(agent, msg, start):
+def _claude_result(agent, msg, start, meter, turns):
     """Record the cumulative session cost, including the cost of a failed turn."""
+    meter.sample(cost=getattr(msg, "total_cost_usd", None), usage=getattr(msg, "usage", None), turns=turns)
     if start is not None:
         _budget.get().save(agent.name, start + _amount(getattr(msg, "total_cost_usd", None)))
     if getattr(msg, "is_error", False) or getattr(msg, "subtype", "") == "error_max_budget_usd":
@@ -544,6 +556,7 @@ async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *,
         while True:
             attempt += 1
             sdk_closed = True
+            meter = None
             try:
                 if on_normal_completion is not None:
                     sdk_closed = False
@@ -557,6 +570,7 @@ async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *,
                     )
                 start = _reserve(agent, options)
                 result = final = None
+                meter = measure.attempt(agent)
                 stream = query(prompt=prompt, options=options)
                 sdk_closed = False
                 try:
@@ -569,11 +583,12 @@ async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *,
                                 "cost_usd": getattr(msg, "total_cost_usd", None),
                                 "num_turns": getattr(msg, "num_turns", None),
                             }
-                            _claude_result(agent, msg, start)
+                            _claude_result(agent, msg, start, meter, getattr(msg, "num_turns", None))
                         if runtime._stop_requested(cwd):
                             # Safe stop: wind down at the next stream item instead of being killed
                             # mid-write; abandoning the iterator disconnects the SDK client cleanly.
                             display._console.print(f"[yellow]{clock()} \\[{agent.name}] safe stop — ending turn[/yellow]")
+                            meter.finish("stopped")
                             return final
                 finally:
                     close = getattr(stream, "aclose", None)
@@ -585,6 +600,7 @@ async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *,
                 if getattr(result, "is_error", False):
                     raise FailedTurn("Claude turn failed: " + str(getattr(result, "subtype", "error")))
                 require_review_success("Claude", getattr(result, "is_error", None) is False)
+                meter.finish("success" if getattr(result, "is_error", None) is False else "unknown")
                 return final
             except callback_error as exc:
                 raise exc.error
@@ -597,6 +613,8 @@ async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *,
                     raise ProviderLimit("The Claude cost is unknown after an interrupted request.") from e
                 if runtime._give_up(e, attempt):
                     raise
+                if meter is not None:
+                    meter.finish(measure.status(e))
                 wait = runtime._retry_sleep(e)
                 runtime._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
                 await close_group()
@@ -627,11 +645,19 @@ async def continue_claude(runtime, agent, options, prompt, cwd, callback, idle_t
 
     start = _reserve(agent, options)
     client = ClaudeSDKClient(options=options)
-    await client.connect()
+    meter = measure.attempt(agent)
+    try:
+        await client.connect()
+    except BaseException as exc:
+        meter.finish(measure.status(exc))
+        raise
     total_turns = 0
     response_closed = True
+    result = None
     try:
         while not runtime._stop_requested(cwd):
+            if result is not None:
+                meter.pending()
             await client.query(prompt)
             result = None
             stream = client.receive_response()
@@ -647,8 +673,9 @@ async def continue_claude(runtime, agent, options, prompt, cwd, callback, idle_t
                             "cost_usd": getattr(msg, "total_cost_usd", None),
                             "num_turns": total_turns,
                         }
-                        _claude_result(agent, msg, start)
+                        _claude_result(agent, msg, start, meter, total_turns)
                     if runtime._stop_requested(cwd):
+                        meter.finish("stopped")
                         return getattr(result, "result", None)
             finally:
                 await stream.aclose()
@@ -662,8 +689,13 @@ async def continue_claude(runtime, agent, options, prompt, cwd, callback, idle_t
             final = getattr(result, "result", None)
             prompt = await runtime._completion_feedback(callback, final, cwd)
             if not prompt:
+                meter.finish("success")
                 return final
             _reserve(agent, options, first=False)
+        meter.finish("stopped")
+    except BaseException as exc:
+        meter.finish(measure.status(exc))
+        raise
     finally:
         await client.disconnect()
         if response_closed and on_sdk_closed is not None:
@@ -1062,6 +1094,7 @@ async def _run_codex(
         interrupt_task = None
         turn_finished = runtime.asyncio.Event()
         stream_started = runtime.asyncio.Event()
+        meter = measure.attempt(agent)
         try:
             # login_api_key is OpenAI-official auth only; custom providers (base_url set)
             # authenticate via the provider's env_key (CODEX_API_KEY in _agent_env).
@@ -1081,13 +1114,18 @@ async def _run_codex(
             )
             next_prompt = prompt
             thread_usage = None
+            turns = 0
             while True:
                 if (hooks._stop_requested(cwd)
                         or (interrupt_event is not None and interrupt_event.is_set())):
+                    meter.finish(codex_status(interrupt_event, stopped=True))
                     return final
                 turn_finished = runtime.asyncio.Event()
                 stream_started = runtime.asyncio.Event()
                 final = None
+                if turns:
+                    meter.pending()
+                turns += 1
                 handle = await thread.turn(next_prompt)
 
                 async def interrupt_turn() -> None:
@@ -1152,6 +1190,7 @@ async def _run_codex(
                             usage = {k: getattr(total, k) for k in
                                      ("input_tokens", "cached_input_tokens", "output_tokens",
                                       "reasoning_output_tokens", "total_tokens") if hasattr(total, k)}
+                            meter.sample(usage=usage, turns=turns)
                 thread_usage = usage if usage is not None else thread_usage
                 hooks._last_run_stats[agent.name] = {"cost_usd": None, "usage": thread_usage}
                 if interrupt_task is not None:
@@ -1161,6 +1200,7 @@ async def _run_codex(
                 if bump:
                     if (hooks._stop_requested(cwd)
                             or (interrupt_event is not None and interrupt_event.is_set())):
+                        meter.finish(codex_status(interrupt_event, stopped=True))
                         return final
                     if not successful:
                         if (mcp_profile == "bump"
@@ -1172,18 +1212,22 @@ async def _run_codex(
                         raise RuntimeError("Codex turn did not complete successfully"
                                            + (": " + failure_detail if failure_detail else ""))
                     if on_normal_completion is None:
+                        meter.finish("success")
                         return final
                 else:
                     if hooks._stop_requested(cwd) or (interrupt_event is not None and interrupt_event.is_set()):
+                        meter.finish(codex_status(interrupt_event, stopped=True))
                         return final
                     if on_normal_completion is None:
                         if failed:
                             raise FailedTurn("Codex turn failed: " + failure_detail)
+                        meter.finish("success" if successful else "unknown")
                         return final
                     if not successful:
                         raise hooks._UnsuccessfulTurnError("Codex turn did not complete successfully")
                 next_prompt = await hooks._completion_feedback(on_normal_completion, final, cwd)
                 if not next_prompt:
+                    meter.finish("success")
                     return final
         except (runtime.asyncio.CancelledError, ProviderLimit, FailedTurn):
             raise
@@ -1195,9 +1239,11 @@ async def _run_codex(
         except Exception as e:
             check_quota(e)
             if interrupt_event is not None and interrupt_event.is_set():
+                meter.finish("interrupted")
                 return final
             if hooks._give_up(e, attempt):
                 raise
+            meter.finish(measure.status(e))
             wait = hooks._retry_sleep(e)
             hooks._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
             await runtime.asyncio.sleep(wait)
@@ -1283,6 +1329,7 @@ async def run_antigravity(hooks, agent, cwd, cmd, full, pid_file, *, env_overrid
             stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL,
             env=hooks._agent_env(agent, env_overrides=env_overrides),
             start_new_session=not managed and own_process_group and os.name == "posix")
+        meter = measure.attempt(agent)
 
         async def _lines():
             while True:
@@ -1296,6 +1343,7 @@ async def run_antigravity(hooks, agent, cwd, cmd, full, pid_file, *, env_overrid
             usage = None
             failed = None
             successful = False
+            stopped = False
             async for raw in hooks._idle_guard(_lines(), idle_timeout):
                 try:
                     e = json.loads(raw)
@@ -1316,10 +1364,12 @@ async def run_antigravity(hooks, agent, cwd, cmd, full, pid_file, *, env_overrid
                     successful = r.get("status") == "SUCCESS"
                     final = r.get("response") or final
                     usage = r.get("usage")
+                    meter.sample(cost=r.get("total_cost_usd", r.get("cost_usd")), usage=usage)
                     if r.get("status") not in (None, "SUCCESS"):
                         failed = r.get("status")
                         display._console.print(f"[red]{clock()} \\[{agent.name}] ✗ agy result: {failed}[/red]")
                 if hooks._stop_requested(cwd):
+                    stopped = True
                     display._console.print(f"[yellow]{clock()} \\[{agent.name}] safe stop — ending turn[/yellow]")
                     if policy is not None and pid_file is not None:
                         await hooks._drain_spawn_cleanup(hooks._terminate_process_group(pid_file))
@@ -1340,6 +1390,8 @@ async def run_antigravity(hooks, agent, cwd, cmd, full, pid_file, *, env_overrid
             display._console.print(f"[green]{clock()} \\[{agent.name}] ✓ turn complete[/green]")
             total_usage = hooks._sum_usage(total_usage, usage) if tracked else usage
             hooks._last_run_stats[agent.name] = {"cost_usd": None, "usage": total_usage}
+            meter.finish("stopped" if stopped else "success" if successful and rc == 0
+                         else "failed" if rc else "unknown")
             if on_normal_completion is not None and not hooks._stop_requested(cwd):
                 if not successful or rc != 0:
                     raise unsuccessful_error("Antigravity turn did not complete successfully")
@@ -1362,6 +1414,7 @@ async def run_antigravity(hooks, agent, cwd, cmd, full, pid_file, *, env_overrid
                 proc.kill()
             if hooks._give_up(e, attempt):
                 raise
+            meter.finish(measure.status(e))
             wait = hooks._retry_sleep(e)
             hooks._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
             await asyncio.sleep(wait)
@@ -1493,7 +1546,8 @@ async def spawn(hooks, _pipeline_external_tools_prompt, bind_runtime_env, pipeli
             kwargs["mcp_profile"] = mcp_profile
         elif agent.backend == "antigravity":
             kwargs["mcp_profile"] = mcp_profile
-        return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
+        with measure.call(agent, log_context):
+            return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
     except (hooks.SpawnCleanupError if bump else ()):
         cleanup_failed = True
         raise

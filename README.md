@@ -331,6 +331,73 @@ references. If recovery fails, keep the worktree and inspect the reported error.
 
 `--targets` narrows a run's scope (default: everything in scope). For `prove`, pass exact unresolved declaration names or Lean file paths, separated by commas or newlines; its target DAG is extracted mechanically rather than interpreted by a model. `--continue` re-orients from the previous run's state before continuing — the web UI sets it automatically when prior state exists. Except for `formalize`, fresh (non-`--continue`) runs start with a bootstrap step that adds LeanArchitect when a toolchain-matching release exists. Formalize keeps the existing project's dependencies and configuration unchanged.
 
+## Run measurements
+
+Each of the eight pipelines writes a local record in
+`.unity/logs/measure/<command>/<run-id>/`. A fresh command starts a new record.
+`--continue` adds an invocation to the latest run of that command. If Unity
+rejects a fresh start before work begins, its record stays separate from the
+run that you can continue. Use the Python environment that
+contains Unity. Run the following commands in the project.
+
+```bash
+python -m unity.measure prove
+python -m unity.measure prove --run-id "$RUN_ID"
+```
+
+The JSON report lists each invocation, worker call and provider attempt.
+It gives the model, elapsed seconds, outcome, reported token counts and
+charges. A retry starts another attempt. A new cumulative reading for the
+same provider session replaces the previous reading. The run time is the
+sum of invocation times. It excludes the interval between invocations.
+
+- `cost_usd` is the total reported charge in dollars. `null` means unknown.
+  `known_cost_usd` is the sum of available charges. A subtotal of zero does
+  not establish that the run was free. Unity does not estimate missing prices.
+- `history_complete` is false if the original run record is missing or an
+  invocation or attempt did not finish. The report keeps the available data.
+- `initial` and `final` identify the Git revisions, project inputs and saved
+  decisions when available. Bump also identifies the source and owned target.
+  Each invocation includes a hash of the installed Unity code and prompts.
+- Measurement is separate from the budget record. A log error does not stop a
+  pipeline. A missing or damaged record can prevent a complete report.
+
+### Optional independent check
+
+The normal command and report never start a checker. To check a completed
+result, put a trusted program and its arguments after `--check`. The checker
+runs with your permissions in the project directory. It can execute project
+code. Its result does not change Unity's decision or resume the pipeline.
+
+```bash
+python -m unity.measure prove --check python /path/to/unity/docs/check-lean.py /path/to/reference.json
+```
+
+For this [Prove example](docs/check-lean.py), prepare the reference outside
+the project before the run. Include the original Git commit, the exact target
+selection and each expected theorem. The example compiles the listed modules
+from the recorded commit in a temporary directory. It checks theorem types
+and their axiom dependencies with the same Lean kernel. It cannot establish
+that the target list is complete. The script gives the reference format and
+the limits on supported Lean declarations.
+
+For any pipeline, the checker receives one JSON object on standard input
+with `command`, `run_id`, `invocation_id`, `selection`, `initial`, `final` and
+`outcome`. Hash the exact input bytes with SHA-256. Exit with code zero and
+return one JSON object on standard output with exactly these three fields.
+
+| Field | Value |
+|---|---|
+| `request_sha256` | Lowercase hexadecimal digest of the input bytes |
+| `status` | `pass`, `fail` or `unknown` |
+| `scope` | A description of the check in 1 to 160 printable characters |
+
+Unity compares the current project and decision with the recorded result
+before and after the check. A change invalidates the check. Only a pass
+gives exit code zero for `--check`. The next report shows the last check
+for that invocation under `independent`. A missing check or a stale result
+has status `unknown`. The local records are not signed.
+
 ## Roster Configuration
 
 Your roster lives in `.unity/agents.yaml` — one entry per agent. The easiest way to build it is the agents tab in the webview (presets + a form), but here's what the fields mean if you're filling them in yourself:
