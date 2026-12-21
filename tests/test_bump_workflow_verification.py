@@ -328,6 +328,41 @@ class VerificationTests(unittest.TestCase):
         rows = v._parse_diagnostics(output, self.root)
         self.assertTrue(any(row["path"] is None and str(missing) in row["message"] for row in rows))
 
+    def test_missing_source_and_import_can_use_an_alias_of_the_project_root(self):
+        root = self.root.resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            alias = Path(tmp) / "linked"
+            alias.symlink_to(root, target_is_directory=True)
+            for prefix in ("", ".lake/packages/pkg"):
+                missing = alias / prefix / "Project/Old/Module.lean"
+                output = (f"error: no such file or directory (error code: 2)\n  file: {missing}\n"
+                          f"error: {alias}/Example.lean: bad import 'Project.Old.Module'\n")
+                with self.subTest(prefix=prefix):
+                    rows = v._parse_diagnostics(output, root)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["path"], "Example.lean")
+                    self.assertEqual(rows[0]["related_missing_files"], [str(missing)])
+
+    def test_missing_source_rejects_aliases_that_change_the_import_or_escape_the_cache(self):
+        root = self.root.resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            alias = outer / "linked"
+            alias.symlink_to(root, target_is_directory=True)
+            (root / "Project").mkdir()
+            (outer / "Project").symlink_to(root / "Project", target_is_directory=True)
+            packages = root / ".lake/packages"
+            packages.mkdir(parents=True)
+            (packages / "pkg").symlink_to(outer, target_is_directory=True)
+            for prefix in (outer, alias / ".unity", alias / "../linked", alias / ".lake/packages/pkg"):
+                missing = prefix / "Project/Old/Module.lean"
+                output = (f"error: no such file or directory (error code: 2)\n  file: {missing}\n"
+                          "error: Example.lean: bad import 'Project.Old.Module'\n")
+                with self.subTest(prefix=prefix):
+                    rows = v._parse_diagnostics(output, root)
+                    self.assertEqual([row["kind"] for row in rows], ["environment", "import"])
+                    self.assertIn(str(missing), rows[0]["message"])
+
     def test_missing_local_source_does_not_follow_symlink_outside_project(self):
         (self.root / "Project").symlink_to(self.root.parent, target_is_directory=True)
         missing = self.root / "Project/Old/Module.lean"

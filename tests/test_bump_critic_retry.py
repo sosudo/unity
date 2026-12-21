@@ -1,4 +1,4 @@
-"""Real command/state accounting and critic gates; no providers or Lean builds."""
+"""Check Bump review attempts with local workers and simulated builds."""
 
 from contextlib import ExitStack
 from dataclasses import replace
@@ -9,15 +9,16 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import asyncclick as click
-from asyncclick.testing import CliRunner
 
-from unity.bump import bump_state as state, bump_bootstrap
 from unity import bump as command
+from unity.bump import bump_state as state
 from unity.config import Paths
 from test_bump_manifest_repair import ManifestStateFixture, machine_snapshot, semantic_evidence
 
 
 class BumpCriticRetryTests(unittest.IsolatedAsyncioTestCase):
+    """Check the earlier declaration loop with its own saved state and critic rules."""
+
     def setUp(self):
         self.fixture = ManifestStateFixture("runTest")
         self.fixture.setUp()
@@ -76,60 +77,43 @@ class BumpCriticRetryTests(unittest.IsolatedAsyncioTestCase):
             return [None]
 
         with ExitStack() as stack:
-            for name, value in {
-                "load_paths": self.paths, "bump_paths": self.paths,
-                "load_roster": self.roster, "resume_point": "critic",
-                "build_bump_mcp": {}, "load_prompt": "critic prompt",
-            }.items():
-                stack.enter_context(patch.object(command, name, return_value=value))
-            # Only external/filesystem preparation is substituted. Real state,
-            # command accounting, verdict validation and acceptance still run.
-            for name in ("_prepare_bump_environment", "recover_interrupted_formal_merges",
-                         "require_source_matches", "persist_report"):
-                stack.enter_context(patch.object(command, name))
-            # The declaration bootstrap is tested independently. These cases
-            # resume a prepared target to exercise the unchanged critic loop.
-            stack.enter_context(patch.object(bump_bootstrap, "resume", return_value=self.paths))
-            stack.enter_context(patch.object(command.bump_jobs, "terminate"))
-            stack.enter_context(patch.object(command.bump_project, "_require_clean"))
-            stack.enter_context(patch.object(command.bump_project, "require_original_branch"))
-            stack.enter_context(patch.object(command.bump_project, "require_pinned_inputs"))
-            stack.enter_context(patch.object(command.bump_contract, "_project_context_issues", return_value=[]))
-            stack.enter_context(patch.object(command.worktree, "main_commit",
-                                              return_value=self.current()["formalization"]["main_sha"]))
+            stack.enter_context(patch.object(command, "build_bump_mcp", return_value={}))
+            stack.enter_context(patch.object(command, "load_prompt", return_value="critic prompt"))
+            stack.enter_context(patch.object(command, "require_source_matches"))
+            stack.enter_context(patch.object(command, "persist_report"))
             stack.enter_context(patch.object(command.worktree, "role_view", return_value=self.paths.project_root))
             stack.enter_context(patch.object(command.bump_contract, "snapshot_is_current", return_value=True))
             stack.enter_context(patch.object(command.bump_contract, "verify_final_project", side_effect=self.report))
             stack.enter_context(patch.object(command, "dispatch", side_effect=dispatch))
-            formal = stack.enter_context(patch.object(command, "run_formalizing_runtime",
-                                                       new=AsyncMock(side_effect=formalizing)))
-            done = stack.enter_context(patch.object(command, "mark_done"))
+            self.formal = stack.enter_context(patch.object(command, "run_formalizing_runtime",
+                                                            new=AsyncMock(side_effect=formalizing)))
+            self.done = stack.enter_context(patch.object(command, "mark_done"))
             retrospective = stack.enter_context(patch.object(command, "_run_retrospective"))
             stack.enter_context(patch.dict(os.environ, {"MAX_ATTEMPTS": limit, "RETROSPECTIVE": "false"}))
-            result = await CliRunner().invoke(command.command, ["--continue"])
-        retrospective.assert_not_called()
-        return result, done, formal
+            try:
+                await command._run_migration_loop(self.roster, self.paths, command._attempt_limit())
+            finally:
+                retrospective.assert_not_called()
 
     async def test_missing_verdict_retries_then_approval_completes(self):
-        result, done, formal = await self.invoke(["missing", "approved"])
-        self.assertEqual(result.exit_code, 0, result.output + repr(result.exception))
+        await self.invoke(["missing", "approved"])
         self.assertEqual(self.calls, [("Ada", 1), ("Ada", 2)])
         self.assertEqual(self.current()["phase"], "complete")
-        done.assert_called_once_with(self.paths, "bump")
-        formal.assert_not_awaited()
+        self.done.assert_called_once_with(self.paths, "bump")
+        self.formal.assert_not_awaited()
 
     async def test_critic_exhaustion_rotates_with_independent_attempt_budget(self):
-        result, _, _ = await self.invoke(["missing", "missing", "approved"])
-        self.assertEqual(result.exit_code, 0, result.output + repr(result.exception))
+        await self.invoke(["missing", "missing", "approved"])
         self.assertEqual(self.calls, [("Ada", 1), ("Ada", 2), ("Bert", 1)])
+        self.assertEqual(self.current()["phase"], "complete")
+        self.done.assert_called_once_with(self.paths, "bump")
 
     async def test_every_critic_exhausts_without_acceptance(self):
-        result, done, _ = await self.invoke(["missing"] * 4)
-        self.assertEqual(result.exit_code, 1, result.output)
-        self.assertIn("every configured agent exhausted", result.output)
+        with self.assertRaisesRegex(click.ClickException, "every configured agent exhausted"):
+            await self.invoke(["missing"] * 4)
         self.assertEqual(self.calls, [("Ada", 1), ("Ada", 2), ("Bert", 1), ("Bert", 2)])
         self.assertEqual(self.current()["phase"], "critic")
-        done.assert_not_called()
+        self.done.assert_not_called()
 
     async def test_empty_round_stops_without_budget_or_unchanged_critic_on_resume(self):
         self.submit("lean_reopen")
@@ -141,15 +125,14 @@ class BumpCriticRetryTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             with patch.object(command, "_prepare_critic_snapshot") as critic, \
                  patch.object(command, "_save_incomplete_report") as incomplete:
-                result, done, formal = await self.invoke(limit="1", formalizing=formalizing)
-            self.assertEqual(result.exit_code, 1, result.output)
-            self.assertIn("formalization blocked", result.output)
-            self.assertIn("no proof attempt was charged", result.output)
-            self.assertNotIn("exhausted MAX_ATTEMPTS", result.output)
+                with self.assertRaisesRegex(click.ClickException, "formalization blocked") as blocked:
+                    await self.invoke(limit="1", formalizing=formalizing)
+            self.assertIn("no proof attempt was charged", str(blocked.exception))
+            self.assertNotIn("exhausted MAX_ATTEMPTS", str(blocked.exception))
             critic.assert_not_called()
             incomplete.assert_called_once_with(self.paths)
-            formal.assert_awaited_once()
-            done.assert_not_called()
+            self.formal.assert_awaited_once()
+            self.done.assert_not_called()
             self.assertEqual(self.current()["formalization"]["last_round"]["outcome"], "blocked")
             self.assertEqual(len(self.current()["critic_verdicts"]), 1)
 
@@ -163,10 +146,9 @@ class BumpCriticRetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(command._formal_round_attempted(result, None))
             return result
 
-        result, done, formal = await self.invoke(["approved"], limit="1", formalizing=formalizing)
-        self.assertEqual(result.exit_code, 0, result.output + repr(result.exception))
-        formal.assert_awaited_once()
-        done.assert_called_once_with(self.paths, "bump")
+        await self.invoke(["approved"], limit="1", formalizing=formalizing)
+        self.formal.assert_awaited_once()
+        self.done.assert_called_once_with(self.paths, "bump")
 
     async def test_open_source_issue_cannot_hide_empty_blocked_round(self):
         self.submit("lean_reopen")
@@ -182,12 +164,11 @@ class BumpCriticRetryTests(unittest.IsolatedAsyncioTestCase):
             return state.record_round_end(paths.forum, blocked_launches={}, activity={})
 
         with patch.object(command, "_prepare_critic_snapshot") as critic:
-            result, done, formal = await self.invoke(limit="1", formalizing=formalizing)
-        self.assertEqual(result.exit_code, 1, result.output)
-        self.assertIn("formalization blocked", result.output)
-        formal.assert_awaited_once()
+            with self.assertRaisesRegex(click.ClickException, "formalization blocked"):
+                await self.invoke(limit="1", formalizing=formalizing)
+        self.formal.assert_awaited_once()
         critic.assert_not_called()
-        done.assert_not_called()
+        self.done.assert_not_called()
 
     async def test_round_accounting_uses_actual_dispatch_and_preserves_legacy_records(self):
         self.submit("lean_reopen")

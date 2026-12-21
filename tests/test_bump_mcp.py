@@ -111,10 +111,21 @@ class BumpMcpTests(unittest.IsolatedAsyncioTestCase):
         self.mocks["bump_build_server"].assert_called_once_with("formalizing")
 
     async def test_unknown_run_phase_defaults_to_chunking(self):
-        self.set_run(phase="preparing")
+        self.set_run(phase="unrecognized")
         result = await self.invoke()
         self.assertEqual(result.exit_code, 0, result.output)
         self.mocks["bump_build_server"].assert_called_once_with("chunking")
+
+    async def test_compiler_phases_keep_their_own_profiles(self):
+        for phase in ("preparing", "repairing", "assisting"):
+            with self.subTest(phase=phase):
+                self.set_run(phase=phase)
+                self.mocks["bump_configure"].reset_mock()
+                self.mocks["bump_build_server"].reset_mock()
+                result = await self.invoke()
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.mocks["bump_configure"].assert_called_once_with(self.paths.forum / "bump", self.root, phase)
+                self.mocks["bump_build_server"].assert_called_once_with(phase)
 
     async def test_linked_worktree_resolves_shared_bump_forum(self):
         worktree = self.root / "worker"

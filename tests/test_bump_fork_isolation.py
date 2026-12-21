@@ -13,10 +13,10 @@ from unity.formalize import (
     formalize_spec as formalize_input, formalize_workspace as formalize_jobs, formalize_state,
 )
 from unity.bump import (
-    bump_spec as bump_input, bump_workspace as bump_jobs, bump_orchestrator, bump_spawn, bump_state,
+    bump_spec as bump_input, bump_workspace as bump_jobs, bump_orchestrator, bump_spawn, bump_state, bump_tasks,
 )
 from unity.config import Paths
-from unity.forum import formalize_server, bump_server
+from unity.forum import formalize_server, bump_server, bump_workflow_server
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "unity"
@@ -91,33 +91,63 @@ class BumpForkIsolationTests(unittest.TestCase):
             self.assertEqual(formalize_jobs._jobs_dir(root), root / ".unity/jobs/formalize")
             self.assertIsNot(bump_jobs._cancellation, formalize_jobs._cancellation)
 
+    def isolate_forums(self):
+        """Restore both Bump servers and their shared discussion settings after the test."""
+        for service in (bump_server, bump_workflow_server):
+            self.enterContext(patch.multiple(service, FORUM_DIR=Path("forum"), PROJECT_ROOT=None,
+                                             PROFILE=service.PROFILE))
+        self.enterContext(patch.object(bump_server, "_COMPILER_WORKFLOW", False))
+        self.enterContext(patch.multiple(bump_server.discussion, FORUM_DIR=Path("forum"),
+                                         PROJECT_ROOT=None, ICRL_ENABLED=False))
+
     def test_phase_tools_are_bump_owned_without_cross_workflow_tools(self):
-        for profile in bump_server.PROFILES:
-            with self.subTest(profile=profile):
-                server = bump_server.build_server(profile)
-                names = {tool.name for tool in asyncio.run(server.list_tools())}
-                self.assertTrue({"bump_task", "bump_brief"}.issubset(names))
-                self.assertFalse(any(name.startswith(("formalize_", "autoformalize_", "solve_", "prove_")) for name in names))
-                self.assertNotIn("submit_solution_candidate", names)
-                self.assertNotIn("prepare_formal_worktree", names)
-                self.assertEqual("submit_formalization_verdict" in names, profile == "critic")
-                self.assertEqual("finalize_formalization" in names, profile == "formalizing")
-                for tool in bump_server.PROFILE_TOOLS[profile]:
-                    self.assertEqual(tool.__module__, "unity.forum.bump_server")
+        self.isolate_forums()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        forum = root / ".unity/forum/bump"
+        self.assertEqual(bump_server.PROFILES, bump_server.PROFILE_TOOLS.keys() | bump_workflow_server.PROFILES)
+        for service in (bump_server, bump_workflow_server):
+            compiler = service is bump_workflow_server
+            if compiler:
+                bump_tasks.initialize(forum, root, run_id="bump-test", base_sha="base", version="v4.34.1")
+            for profile in sorted(bump_server.PROFILES):
+                with self.subTest(service=service.__name__, profile=profile):
+                    if profile not in service.PROFILE_TOOLS:
+                        with self.assertRaises(ValueError):
+                            bump_server.configure(forum, root, profile)
+                            bump_server.build_server(profile)
+                        continue
+                    bump_server.configure(forum, root, profile)
+                    self.assertEqual(bump_server._COMPILER_WORKFLOW, compiler)
+                    self.check_phase_tools(service, profile)
+
+    def check_phase_tools(self, service, profile):
+        """Check the tools that the Bump server actually advertises."""
+        server = bump_server.build_server(profile)
+        names = {tool.name for tool in asyncio.run(server.list_tools())}
+        self.assertEqual(names, {tool.__name__ for tool in service.PROFILE_TOOLS[profile]})
+        self.assertTrue({"bump_task", "bump_brief"}.issubset(names))
+        self.assertFalse(any(name.startswith(("formalize_", "autoformalize_", "solve_", "prove_")) for name in names))
+        self.assertNotIn("submit_solution_candidate", names)
+        self.assertNotIn("prepare_formal_worktree", names)
+        self.assertEqual("submit_formalization_verdict" in names, service is bump_server and profile == "critic")
+        self.assertEqual("finalize_formalization" in names, profile == "formalizing")
+        self.assertEqual("submit_migration_verdict" in names, service is bump_workflow_server and profile == "critic")
+        self.assertEqual("submit_repair" in names, profile in {"preparing", "repairing"})
+        self.assertEqual("answer_assistance" in names, profile == "assisting")
+        self.assertEqual("request_assistance" in names, profile == "repairing")
+        for tool in service.PROFILE_TOOLS[profile]:
+            self.assertEqual(tool.__module__, service.__name__)
 
     def test_bump_server_configuration_does_not_mutate_formalize(self):
+        self.isolate_forums()
         before = (formalize_server.FORUM_DIR, formalize_server.PROJECT_ROOT,
                   formalize_server.PROFILE)
-        own_before = (bump_server.FORUM_DIR, bump_server.PROJECT_ROOT, bump_server.PROFILE)
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                bump_server.configure(root / ".unity/forum/bump", root, "critic")
-                self.assertEqual(bump_server.PROFILE, "critic")
-                self.assertEqual(before, (formalize_server.FORUM_DIR, formalize_server.PROJECT_ROOT,
-                                          formalize_server.PROFILE))
-        finally:
-            bump_server.FORUM_DIR, bump_server.PROJECT_ROOT, bump_server.PROFILE = own_before
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bump_server.configure(root / ".unity/forum/bump", root, "critic")
+            self.assertEqual(bump_server.PROFILE, "critic")
+            self.assertEqual(before, (formalize_server.FORUM_DIR, formalize_server.PROJECT_ROOT,
+                                      formalize_server.PROFILE))
 
     def test_mcp_configuration_uses_own_server_and_runtime_environment(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):

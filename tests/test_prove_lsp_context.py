@@ -55,7 +55,10 @@ class CheckoutMappingTests(unittest.TestCase):
 class ProveLaunchBindingTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_worker_checkouts_and_primary_phases_receive_separate_contexts(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve() / 'project'
+            root.mkdir()
+            alias = Path(directory) / 'link'
+            alias.symlink_to(root, target_is_directory=True)
             def git(*args):
                 return subprocess.check_output(['git', '-C', str(root), *args],
                                                stderr=subprocess.PIPE, text=True).strip()
@@ -67,8 +70,6 @@ class ProveLaunchBindingTests(unittest.IsolatedAsyncioTestCase):
             git('commit', '-m', 'fixture')
             unity = root / '.unity'
             unity.mkdir()
-            paths = SimpleNamespace(project_root=root, unity=unity, forum=unity / 'forum',
-                                    unity_md=unity / 'UNITY.md', agents_yaml=unity / 'agents.yaml')
             agents = [SimpleNamespace(name='Terra1', backend='codex'),
                       SimpleNamespace(name='Luna1', backend='codex')]
             roster = SimpleNamespace(agents=agents, primary=agents[0])
@@ -84,7 +85,7 @@ class ProveLaunchBindingTests(unittest.IsolatedAsyncioTestCase):
             async def worker(agent, system, task, cwd, mapping, **kwargs):
                 launches.append((agent.name, cwd, mapping))
                 if len(launches) == len(agents):
-                    with prove_state.transaction(paths.forum) as state:
+                    with prove_state.transaction(unity / 'forum') as state:
                         state['declarations']['target']['status'] = 'solved'
             async def primary(*args, **kwargs):
                 primary_phases.append((args[2], args[4], args[5]))
@@ -92,8 +93,9 @@ class ProveLaunchBindingTests(unittest.IsolatedAsyncioTestCase):
                     (unity / 'critic.json').write_text(json.dumps({
                         'approved': True, 'verdict': 'proven', 'reopen': []}))
             with ExitStack() as stack:
+                stack.enter_context(chdir(alias))
                 replacements = {
-                    'load_paths': lambda: paths, 'load_roster': lambda *a, **k: roster,
+                    'load_roster': lambda *a, **k: roster,
                     'build_mcp': lambda *a, **k: mcp, 'resume_point': lambda *a: None,
                     'architect': lambda *a: None, 'build_prove_dag': build,
                     'toposort': lambda *a: None, 'mark_phase': lambda *a: None,

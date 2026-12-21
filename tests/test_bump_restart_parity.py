@@ -11,11 +11,13 @@ import inspect
 import math
 import os
 from pathlib import Path
+import tempfile
 import textwrap
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
-from unity.bump import bump_runtime, bump_spawn
+from unity.bump import bump_runtime, bump_spawn, bump_tasks, bump_workflow
 from unity.formalize import formalize_runtime, formalize_spawn
 
 
@@ -58,30 +60,46 @@ def worker_exit_blocks(module):
 
 class BumpRestartParityTests(unittest.TestCase):
     def test_migration_role_prompts_preserve_declaration_strategy_and_final_gate(self):
-        root = Path(bump_spawn.__file__).parent / "prompts"
-        worker = (root / "bump/FORMALIZING.md").read_text()
-        planner = (root / "bump/CHUNKING.md").read_text()
-        critic = (root / "bump/CRITIC.md").read_text()
-        tools = (root / "BUMP_FORMALIZING_TOOLS.md").read_text()
-        for text in (worker, planner, critic, tools):
-            with self.subTest(prefix=text[:60]):
-                self.assertIn("original", text)
-                self.assertIn("declaration", text)
-                self.assertIn("selected", text)
-                self.assertIn("provisional", text.lower())
-                self.assertIn("independent", text)
+        """Check the instructions that the compiler controller sends to each role."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        paths = bump_workflow.paths_for(root)
+        bump_tasks.initialize(paths.forum, root, run_id="test", base_sha="base", version="v4.34.1")
+        primary = SimpleNamespace(name="Ada")
+        controller = bump_workflow.Controller(paths, SimpleNamespace(agents=[primary], primary=primary))
+        prompts = Path(bump_spawn.__file__).parent / "prompts"
+        tools = (prompts / "BUMP_WORKFLOW_TOOLS.md").read_text()
+        roles = {}
+        for profile in ("preparing", "repairing", "critic"):
+            with patch.object(bump_workflow, "spawn") as spawn:
+                asyncio.run(controller.worker(primary, "fixture", root, profile, asyncio.Event()))
+            spawn.assert_awaited_once()
+            system = spawn.await_args.args[1]
+            roles[profile] = (prompts / "bump" / (profile.upper() + ".md")).read_text()
+            self.assertIn(roles[profile], system)
+            self.assertIn(tools, system)
+        for name in ("bump/CHUNKING.md", "bump/FORMALIZING.md", "BUMP_FORMALIZING_TOOLS.md"):
+            roles[name] = (prompts / name).read_text()
+        for name, text in {**roles, "tools": tools}.items():
+            with self.subTest(prompt=name):
                 self.assertNotIn("project_scope=changes", text)
                 self.assertNotIn("Prefer one module per independent task", text)
                 self.assertNotIn("proof holes are allowed", text)
                 self.assertNotIn("may contain theorem proof holes", text)
-        self.assertIn("immutable original Lean", " ".join(worker.split()))
-        self.assertIn("A failing file is not a whole-module assignment", worker)
-        self.assertIn("Another declaration in the same", worker)
-        self.assertIn("No new holes", tools)
-        self.assertIn("compiler-driven", planner)
-        self.assertIn("no need\nfor a repair assignment", planner)
-        self.assertIn("compiled unchanged", critic)
-        self.assertIn("migration_review.native_complete", critic)
+        self.assertIn("compiler-driven", roles["preparing"])
+        self.assertIn("Do not silently drop failing modules, introduce new holes/axioms, or weaken declarations",
+                      roles["preparing"])
+        self.assertIn("Every source declaration is tracked as a chunk, including declarations that already compile",
+                      roles["repairing"])
+        self.assertIn("Only chunks needing work consume repair assignments", roles["repairing"])
+        self.assertIn("Do not replace claims by weaker statements, insert new `sorry`/`admit`/axioms", roles["repairing"])
+        self.assertIn("a declaration error in the same file lies strictly after that range", roles["repairing"])
+        self.assertIn("merged partial progress is not final acceptance", roles["repairing"])
+        self.assertIn("request_repair_scope", tools)
+        self.assertIn("Approval requires the identical current passed snapshot with no queued issues", tools)
+        self.assertIn("required default and supplemental modules were built", roles["critic"])
+        self.assertIn("new holes, unexplained new axioms, or omissions are not valid repairs", roles["critic"])
+        self.assertIn("requires all required current builds and the current audit snapshot to pass", roles["critic"])
+        self.assertIn("Do not approve stale snapshots, failed machine evidence, missing selected coverage", roles["critic"])
 
     def test_retry_decisions_and_backoff_remain_copied_from_formalize(self):
         self.assertEqual(bump_spawn._PERMANENT, formalize_spawn._PERMANENT)

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from unity import bump as command
 from unity.bump import (
     bump_bootstrap, bump_migration, bump_representation as bump_report, bump_project as bump_scope,
     bump_spec,
@@ -45,12 +46,15 @@ class ProjectScopeCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scope_mismatch_stops_before_jobs_and_recovery(self):
         self.resume.side_effect = ValueError("--continue cannot change the saved scope")
-        result = await self.invoke("--continue", "--project-scope", "all")
+        with patch.object(command, "_assert_resume_jobs_closed") as jobs:
+            result = await self.invoke("--continue", "--project-scope", "all")
+        self.resume.assert_called_once_with(self.source, None, {}, project_scope="all", modules=None, lake_args=None)
+        jobs.assert_not_called()
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("cannot change the saved scope", result.output)
         self.terminate.assert_not_called()
         self.recover_interrupted_formal_merges.assert_not_called()
-        self._run_migration_loop.assert_not_awaited()
+        self.run.assert_not_awaited()
 
     async def test_unknown_and_removed_scope_policies_reject_before_loading_project(self):
         for mode in ("executables", "libraries", "changes"):
@@ -70,7 +74,16 @@ class ProjectScopeCommandTests(unittest.IsolatedAsyncioTestCase):
                                    "--architect", "off")
         self.assertEqual(result.exit_code, 0, result.output)
         self.resume.assert_called_once_with(self.source, "v4.34.1", {"mathlib": "a" * 40},
-                                            project_scope=None, architect="off")
+                                            project_scope=None, modules=None, lake_args=None)
+        self.run.assert_awaited_once_with(self.target, self.roster, max_attempts=command._attempt_limit())
+
+    async def test_continue_rejects_automatic_architect_before_resume(self):
+        result = await self.invoke("--continue", "--architect", "auto")
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("no longer automatically installs", result.output)
+        self.load_paths.assert_not_called()
+        self.resume.assert_not_called()
+        self.run.assert_not_awaited()
 
 
 class SavedMigrationBoundaryTests(unittest.TestCase):

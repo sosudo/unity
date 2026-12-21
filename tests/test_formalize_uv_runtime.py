@@ -1,7 +1,6 @@
 """Offline regressions for uvx scratch inside Formalize's worker sandbox.
 
-The stdio integration uses only an in-process fixture server, no uv downloads,
-external services, model calls, credentials, or changes to writable roots.
+The test starts a local FastMCP server for each service. It uses no external services.
 """
 
 import asyncio
@@ -144,7 +143,7 @@ class FormalizeUvStdioTests(unittest.IsolatedAsyncioTestCase):
 
         fixture = (
             "import os\n"
-            "from mcp.server.fastmcp import FastMCP\n"
+            "from fastmcp import FastMCP\n"
             "server = FastMCP('offline-runtime-probe')\n"
             "@server.tool()\n"
             "def runtime_probe() -> str:\n"

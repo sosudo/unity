@@ -5747,6 +5747,17 @@ changes."""
     def _parse_diagnostics(self, output: 'str', root: 'Path') -> 'list[dict]':
         lines = self._ANSI.sub("", output).splitlines()
         root = Path(root).resolve()
+
+        def import_path(path: Path) -> Path:
+            """Accept an alias of the project root. Keep the exact module path."""
+            if not path.is_absolute():
+                return path
+            if not path.is_relative_to(root) and ".." not in path.parts:
+                for parent in reversed(path.parents):
+                    if parent.resolve() == root:
+                        return path.relative_to(parent)
+            return path.relative_to(root)
+
         path_import = re.compile(r"^error:\s*(.+?\.lean):\s*bad import '([A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*)'\s*$")
         missing = "error: no such file or directory (error code: 2)"
         imports = {}
@@ -5758,12 +5769,12 @@ changes."""
                 continue
             path = Path(match[1])
             try:
-                relative = path.relative_to(root) if path.is_absolute() else path
+                relative = import_path(path)
                 if (not relative.parts or ".." in relative.parts or any(part in self._RUNTIME for part in relative.parts)
                         or not (root / relative).resolve().is_relative_to(root)
                         or not (root / relative).is_file()):
                     continue
-            except (ValueError, OSError):
+            except (ValueError, OSError, RuntimeError):
                 continue
             imports[index] = (relative.as_posix(), match[2])
         related = {}
@@ -5775,7 +5786,9 @@ changes."""
             if not filename.is_absolute() or ".." in filename.parts:
                 continue
             try:
-                relative = filename.relative_to(root)
+                relative = import_path(filename)
+            except (OSError, RuntimeError):
+                continue
             except ValueError:
                 # Source integration worktrees explicitly link this exact cache to
                 # the parent. Accept only paths inside its resolved target, never
@@ -5797,6 +5810,13 @@ changes."""
             else:
                 parts = relative.parts
                 if len(parts) >= 5 and parts[:2] == (".lake", "packages"):
+                    # For an alias, check the cache boundary before accepting the new match.
+                    if not filename.is_relative_to(root):
+                        try:
+                            if not filename.resolve().is_relative_to((root / ".lake/packages").resolve()):
+                                continue
+                        except (OSError, RuntimeError):
+                            continue
                     module_file = Path(*parts[3:]).as_posix()
                 elif parts and not any(part in self._RUNTIME for part in parts) and relative.as_posix() not in self._CONFIG:
                     try:

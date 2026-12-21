@@ -11,6 +11,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from asyncclick.testing import CliRunner
+
+from unity import bump
+from unity.config import Paths
 from unity.bump import bump_setup, bump_tasks, bump_verification, bump_workflow, bump_spawn
 from unity.forum import bump_workflow_server as forum
 
@@ -2327,6 +2331,50 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["tasks"][target]["status"], "pending")
         self.assertEqual(state["tasks"][sibling]["status"], "complete")
         self.assertNotIn("final_report", state)
+
+    async def test_continue_retries_only_the_primary_and_requires_its_verdict(self):
+        """Check the current command with a saved compiler migration and a real Git repository."""
+        source = Paths.from_unity_dir(self.temp / ".unity")
+        target = self.paths
+        records = target.unity / "bump"
+        records.mkdir(parents=True, exist_ok=True)
+        (records / "setup.json").write_text(json.dumps({"schema": bump_setup.SCHEMA, "phase": "ready"}))
+        (records / "migration.json").write_text(json.dumps({"run_id": "test", "target_version": "v4.34.1"}))
+        snapshot = self.passed_snapshot()
+        build = self.authoritative_build_result([], checked=snapshot["checked_files"])
+        calls = []
+
+        async def worker(agent, task_id, tree, profile, interrupt):
+            calls.append((agent.name, profile))
+            if len(calls) == 4:
+                forum.submit_migration_verdict(agent.name, snapshot["snapshot_id"], True, "Checked the migration.")
+
+        self.enterContext(patch.dict(os.environ, MAX_ATTEMPTS="2", UNITY_AGENT_NAME="Alice"))
+        self.enterContext(patch.object(bump, "load_paths", return_value=source))
+        self.enterContext(patch.object(bump, "load_roster", return_value=self.roster))
+        self.enterContext(patch.object(bump_setup, "resume", return_value=target))
+        self.enterContext(patch.multiple(forum, FORUM_DIR=target.forum, PROFILE="critic"))
+        self.enterContext(patch.multiple(bump_workflow.Controller, prepare=AsyncMock(),
+                                         build=AsyncMock(return_value=build), worker=AsyncMock(side_effect=worker)))
+        self.enterContext(patch.object(bump_verification, "verify_final", return_value=snapshot))
+        self.enterContext(patch.object(bump_verification, "source_identity",
+                                       return_value=snapshot["source_identity"]))
+        result = await CliRunner().invoke(bump.command, ["--continue"])
+        self.assertEqual(result.exit_code, 1, result.output + repr(result.exception))
+        self.assertIn("Critic attempts ended without acceptance", result.output)
+        self.assertEqual(calls, [("Alice", "critic")] * 2)
+        self.assertEqual(self.controller.state()["phase"], "stopped")
+        self.assertEqual(json.loads((source.unity / "state.json").read_text())["phase"], "stopped")
+        self.assertNotIn("final_report", self.controller.state())
+
+        result = await CliRunner().invoke(bump.command, ["--continue"])
+        self.assertEqual(result.exit_code, 0, result.output + repr(result.exception))
+        self.assertEqual(calls, [("Alice", "critic")] * 4)
+        accepted = self.controller.state()
+        self.assertEqual(accepted["phase"], "complete")
+        self.assertEqual(json.loads((source.unity / "state.json").read_text())["phase"], "done")
+        self.assertEqual(accepted["review"]["verdict"]["snapshot_sha256"], snapshot["sha256"])
+        self.assertTrue(accepted["final_report"])
 
     async def test_review_detects_source_change_after_critic(self):
         snapshot = {"snapshot_id": "offline-snapshot", "main_sha": self.base, "config_revision": 0,
