@@ -79,6 +79,7 @@ class ProveWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             }.items():
                 stack.enter_context(patch.object(command, name, value))
             stack.enter_context(patch.object(command, 'dispatch', new=AsyncMock(side_effect=critic)))
+            final = stack.enter_context(patch.object(command.prove_contract, 'verify_final'))
             stack.enter_context(patch.object(prove_runtime, 'spawn', side_effect=spawn))
             stack.enter_context(patch.object(prove_runtime, 'load_prompt', lambda n: n))
             stack.enter_context(patch.object(prove_runtime, '_preamble', lambda *a, **k: ''))
@@ -89,6 +90,7 @@ class ProveWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 'MAX_ATTEMPTS': '2', 'UNITY_PROVE_CODEX_REASONING_EFFORT': '{"worker":"high"}',
             }))
             await command.prove.callback(targets='All', continue_=False)
+        final.assert_called_once()
         self.assertEqual(decisions, [False, True])
         self.assertEqual(len(invocations), 2)
         tree = self.root / '.worktrees' / 'worker'

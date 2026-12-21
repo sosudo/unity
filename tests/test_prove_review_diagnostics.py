@@ -48,6 +48,16 @@ class ProveReviewDiagnosticTests(unittest.TestCase):
         self.assertIn('target declaration type differs from the original prove target',
                       review['issues'])
 
+    def test_absent_dependency_cannot_receive_a_clean_review(self):
+        kernel = self.kernel()
+        kernel['Fixture.target']['deps'] = ['Fixture.proof_missing']
+        review = self.review(result=(kernel, {'passed': True}))
+        self.assertEqual(review['status'], 'failed')
+        self.assertIn('target has an unresolved project dependency', review['issues'])
+        self.assertEqual(review['unsafe_dependencies'], [
+            {'name': 'Fixture.proof_missing', 'kind': 'missing', 'sorried': False},
+        ])
+
     def test_contract_decode_error_is_not_reported_as_a_type_mismatch(self):
         review = self.review(result=(self.kernel(), {
             'passed': False, 'error': 'malformed frozen expression',

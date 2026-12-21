@@ -139,6 +139,95 @@ class PreparationTests(SetupFixture):
         (paths.project_root / "Fixture.lean").write_text("def changed := 1\n")
         self.assertEqual(setup.resume(self.paths).project_root, paths.project_root)
 
+    def test_resume_finishes_interrupted_preparation_in_same_target(self):
+        active = self.paths.unity / "bump/active.json"
+        pins = {"dep": A}
+        with patch.object(setup, "verify_toolchain", side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            setup.prepare(self.paths, VERSION, pins, modules=["Extra"], project_scope="all",
+                          lake_args=["-Kenv=dev"])
+        pointer = json.loads(active.read_text())
+        target = Path(pointer["target_path"])
+        self.assertEqual(pointer["status"], "preparing")
+        self.assertFalse((target / ".unity/bump/setup.json").exists())
+        with patch.object(setup, "verify_toolchain", return_value={}), \
+             patch.object(deps, "resolve_dependencies", side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            setup.resume(self.paths)
+        self.assertEqual(json.loads((target / ".unity/bump/setup.json").read_text())["phase"], "preparing")
+        with patch.object(setup, "verify_toolchain", return_value={}), \
+             patch.object(deps, "resolve_dependencies", return_value={"status": "resolved"}) as resolve, \
+             patch.object(setup, "discover_scope", side_effect=self.fake_scope) as scope:
+            paths = setup.resume(self.paths)
+            self.assertEqual(paths.project_root, target)
+            self.assertEqual(setup.read_setup(paths)["phase"], "ready")
+            self.assertEqual(json.loads(active.read_text()), {**pointer, "status": "ready"})
+            setup.resume(self.paths)
+            resolve.assert_called_once_with(target, VERSION, pins, lake_args=["-Kenv=dev"])
+            scope.assert_called_once_with(target, modules=["Extra"], project_scope="all", lake_args=["-Kenv=dev"])
+        self.assertIn("v4.28.0", (self.root / "lean-toolchain").read_text())
+
+    def test_resume_checks_ownership_and_processes_before_retrying_missing_setup(self):
+        # Older versions published ready before they wrote the first receipt.
+        paths = self.prepare()
+        (paths.unity / "bump/setup.json").unlink()
+        with patch.object(setup, "prepare_environment") as prepare:
+            with self.assertRaisesRegex(ValueError, "modules"):
+                setup.resume(self.paths, modules=["Extra"])
+            with patch("unity.bump._assert_resume_jobs_closed", side_effect=ValueError("worker active")), \
+                 self.assertRaisesRegex(ValueError, "worker active"):
+                setup.resume(self.paths)
+            prepare.assert_not_called()
+        with patch.object(setup, "verify_toolchain", return_value={}), \
+             patch.object(deps, "resolve_dependencies", return_value={"status": "resolved"}), \
+             patch.object(setup, "discover_scope", side_effect=self.fake_scope):
+            self.assertEqual(setup.resume(self.paths), paths)
+            self.assertEqual(setup.read_setup(paths)["phase"], "ready")
+
+    def test_resume_after_setup_commit_only_finishes_publishing_pointer(self):
+        active = self.paths.unity / "bump/active.json"
+        publish = setup._json
+
+        def interrupt(path, record):
+            if path == active and record["status"] == "ready":
+                raise KeyboardInterrupt
+            publish(path, record)
+
+        with patch.object(setup, "_json", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.prepare()
+        with patch.object(setup, "prepare_environment") as prepare:
+            paths = setup.resume(self.paths)
+            prepare.assert_not_called()
+        self.assertEqual(json.loads(active.read_text())["status"], "ready")
+        self.assertEqual(setup.read_setup(paths)["phase"], "ready")
+
+    def test_resume_does_not_replace_missing_receipt_after_workflow_started(self):
+        paths = self.prepare()
+        (paths.unity / "bump/setup.json").unlink()
+        (paths.forum / "bump-workflow.json").write_text("{}")
+        with patch.object(setup, "prepare_environment") as prepare, self.assertRaises((ValueError, OSError)):
+            setup.resume(self.paths)
+        prepare.assert_not_called()
+
+    def test_preparing_receipt_from_later_configuration_work_belongs_to_the_workflow(self):
+        paths = self.prepare()
+        receipt = paths.unity / "bump/setup.json"
+        interrupted = {**setup.read_setup(paths), "phase": "preparing", "configuration_revision": 2}
+        receipt.write_text(json.dumps(interrupted))
+        (paths.forum / "bump-workflow.json").write_text("{}")
+        with patch.object(setup, "prepare_environment") as prepare:
+            self.assertEqual(setup.resume(self.paths), paths)
+        prepare.assert_not_called()
+        self.assertEqual(setup.read_setup(paths), interrupted)
+
+    def test_resume_does_not_repeat_initial_setup_on_a_later_commit(self):
+        paths = self.prepare()
+        (paths.unity / "bump/setup.json").unlink()
+        self.git("commit", "-qam", "new work after the interruption", root=paths.project_root)
+        with patch.object(setup, "prepare_environment") as prepare, self.assertRaisesRegex(ValueError, "changed"):
+            setup.resume(self.paths)
+        prepare.assert_not_called()
+
     def test_resume_rejects_origin_or_request_mismatch(self):
         paths = self.prepare()
         with self.assertRaisesRegex(ValueError, "Lean version"):

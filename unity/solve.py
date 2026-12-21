@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Mapping
@@ -110,6 +111,42 @@ class Spec(spec.Spec):
         """Solving and formalizing share solve's existing Forum and source tree."""
         return paths
 
+    def problem_digest(self, paths) -> str:
+        """Check the instructions and the names and contents of the supplied files."""
+        try:
+            scope = hashlib.sha256(paths.unity_md.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ValueError("solve requires the original UNITY.md problem") from exc
+        root = paths.unity / "source"
+        if root.is_symlink():
+            raise ValueError("Solve cannot use a symbolic link as the source directory")
+        documents = {}
+        for path in root.rglob("*"):
+            name = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                raise ValueError(f"Solve cannot use a source link: {name}")
+            if path.is_dir() or path.name == ".DS_Store":
+                continue
+            if name == "PROOF.tex" or re.fullmatch(r"drafts/[^/]+/PROOF\.tex", name):
+                continue
+            if not path.is_file():
+                raise ValueError(f"Solve requires a regular source file: {name}")
+            with path.open("rb") as stream:
+                documents[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        # Preserve the previous identity for problems supplied in UNITY.md alone.
+        return self.digest({"UNITY.md": scope, "source": documents}) if documents else scope
+
+    def require_problem_matches(self, paths, state: dict) -> None:
+        """Stop if the supplied problem changed during the run."""
+        try:
+            digest = self.problem_digest(paths)
+        except OSError as exc:
+            raise ValueError("Solve requires the original UNITY.md and source documents") from exc
+        if digest != state.get("problem_sha256"):
+            if digest == hashlib.sha256(paths.unity_md.read_bytes()).hexdigest():
+                raise ValueError("solve UNITY.md changed; start a fresh run without --continue")
+            raise ValueError("Solve instructions or source documents changed. Start a fresh run without --continue.")
+
     def source_digest(self, paths) -> 'str':
         """Digest only canonical accepted paper bytes, not changing agent drafts."""
         return hashlib.sha256((paths.unity / "source" / "PROOF.tex").read_bytes()).hexdigest()
@@ -123,30 +160,34 @@ class Spec(spec.Spec):
         self.require_source_matches(paths, state)
         return formal_source(state)
 
+    def _checked_artifact(self, paths, item: dict) -> bytes:
+        """Read the artifact and check its recorded hash."""
+        payload = self.artifacts.artifact_bytes(paths.artifacts, item["artifact_id"])
+        if hashlib.sha256(payload).hexdigest() != item["sha256"]:
+            raise ValueError("accepted solution artifact hash does not match candidate state")
+        return payload
+
+    def checked_paper(self, paths, candidate: dict) -> bytes:
+        """Check the accepted components and the complete paper before publication."""
+        for item in candidate.get("components", ()):
+            self._checked_artifact(paths, item)
+        return self._checked_artifact(paths, candidate)
+
     def source_matches(self, paths, state: 'dict') -> 'bool':
         """Check accepted immutable artifact/components and canonical paper bytes."""
-        formal_source = solve_state.formal_source
-
         try:
-            source = formal_source(state)
+            source = solve_state.formal_source(state)
             if not source or self.source_digest(paths) != source["sha256"]:
                 return False
             for item in source["source_refs"]:
-                payload = self.artifacts.artifact_bytes(paths.artifacts, item["artifact_id"])
-                if hashlib.sha256(payload).hexdigest() != item["sha256"]:
-                    return False
+                self._checked_artifact(paths, item)
             return True
         except (KeyError, OSError, ValueError):
             return False
 
     def require_source_matches(self, paths, state: 'dict') -> 'None':
         """Formalization requires the same problem and independently accepted paper."""
-        try:
-            problem = paths.unity_md.read_bytes()
-        except OSError as exc:
-            raise ValueError("solve requires the original UNITY.md problem") from exc
-        if hashlib.sha256(problem).hexdigest() != state.get("problem_sha256"):
-            raise ValueError("solve UNITY.md changed; start a fresh run without --continue")
+        self.require_problem_matches(paths, state)
         if not self.source_matches(paths, state):
             raise ValueError("solve formalization requires exact accepted PROOF.tex and artifacts; "
                              "restore the accepted paper or use propose_source_fix/reopen_solving")
@@ -1239,6 +1280,13 @@ class Contract(_contract_core.SourceContract):
     _EXCLUDED = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
     _CONFIGS = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
 
+    def _problem_matches(self, paths, state: 'dict') -> 'bool':
+        """Compare all supplied files with the problem that the verifier checked."""
+        try:
+            return solve_spec.problem_digest(paths) == state.get("problem_sha256")
+        except (OSError, ValueError):
+            return False
+
     def policy_hash(self) -> 'str':
         """Bind reuse to the current solve checking implementation."""
         directory = Path(__file__).parent
@@ -1572,6 +1620,9 @@ class Representation(_representation_core.Representation):
         except asyncio.CancelledError:
             error = "source repair interrupted"
             raise
+        except _spawn_core.ProviderLimit as exc:
+            error = str(exc)
+            raise
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -1767,16 +1818,55 @@ class Runtime:
         """Use a private directory for the search."""
         return _runtime_core._scratch_env(_runtime_core._worker_scratch(paths, state, agent_name))
 
+    def _owned_outputs(self, paths, *, drafts: bool) -> list[Path]:
+        """Check each existing output against the recorded paper or draft before a write."""
+        source = paths.unity / "source"
+        if source.is_symlink():
+            raise ValueError("Solve cannot use a symbolic link as the source directory")
+        paper = source / "PROOF.tex"
+        state = self.solve_state.load_state(paths.forum)
+        solution = state.get("solution", {})
+        accepted = {solution.get("accepted_candidate"), solution.get("previous_candidate")}
+        outputs = []
+        candidates = state.get("solution_candidates", {})
+        targets = [paper]
+        if drafts:
+            targets.extend(source.glob("drafts/*/PROOF.tex"))
+        for path in targets:
+            if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
+                raise ValueError(f"Solve cannot replace a symbolic link at {path}")
+            if not path.exists():
+                continue
+            if not path.is_file():
+                raise ValueError(f"Solve requires a regular file at {path}")
+            data = path.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            if path != paper and state.get("draft_sha256", {}).get(path.parent.name) == digest:
+                outputs.append(path)
+                continue
+            for key, row in candidates.items():
+                if row.get("sha256") != digest:
+                    continue
+                if path == paper:
+                    if key not in accepted or row.get("status") != "accepted":
+                        continue
+                elif row.get("source_path") != str(path.resolve()):
+                    continue
+                if self.artifacts.artifact_bytes(paths.artifacts, row["artifact_id"]) == data:
+                    outputs.append(path)
+                    break
+            else:
+                raise ValueError(f"Solve cannot replace a supplied or changed file at {path}")
+        return outputs
+
     def reset_solve_workspace(self, paths) -> 'None':
         """Clear only solve-owned transient documents on a fresh solve run."""
-        drafts = paths.unity / "source" / "drafts"
-        if drafts.exists():
-            shutil.rmtree(drafts)
+        for path in self._owned_outputs(paths, drafts=True):
+            path.unlink()
         scratch = paths.unity / "tmp"
         if scratch.exists():
             shutil.rmtree(scratch)
         (paths.unity / "source").mkdir(parents=True, exist_ok=True)
-        (paths.unity / "source" / "PROOF.tex").unlink(missing_ok=True)
         (paths.unity / "dag.json").unlink(missing_ok=True)
         (paths.unity / "formalization-plan.json").unlink(missing_ok=True)
         for path in paths.forum.glob("solve-*.json"):
@@ -1785,14 +1875,36 @@ class Runtime:
 
     def materialize_solution(self, paths, candidate: 'dict') -> 'Path':
         """Write the exact accepted solution artifact to the canonical PROOF.tex."""
-        payload = self.artifacts.artifact_bytes(paths.artifacts, candidate["artifact_id"])
-        digest = hashlib.sha256(payload).hexdigest()
-        if digest != candidate["sha256"]:
-            raise ValueError("accepted solution artifact hash does not match candidate state")
+        payload = solve_spec.checked_paper(paths, candidate)
         target = paths.unity / "source" / "PROOF.tex"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(payload)
+        if self._owned_outputs(paths, drafts=False):
+            self.artifacts._atomic_write(target, payload)
+        else:
+            self._publish_missing(target, payload)
         return target
+
+    def restore_missing_paper(self, paths, state: dict) -> None:
+        """Finish an interrupted publication. Keep any file that already exists."""
+        target = paths.unity / "source" / "PROOF.tex"
+        if target.exists() or target.is_symlink():
+            return
+        source = self.solve_state.formal_source(state)
+        candidate = state["solution_candidates"].get(state["solution"].get("accepted_candidate"))
+        if (not source or not candidate or source["candidate_id"] != state["solution"]["accepted_candidate"]
+                or len(self.solve_state.independent_reviewers(candidate, "approve")) < _review_quorum()
+                or any(review.get("verdict") == "object" for review in candidate["reviews"])):
+            raise ValueError("Solve cannot restore a paper without its independent approvals")
+        self._publish_missing(target, solve_spec.checked_paper(paths, candidate))
+
+    @staticmethod
+    def _publish_missing(target: Path, payload: bytes) -> None:
+        """Publish complete bytes only if the output path is still free."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent.parent) as temporary:
+            temporary.write(payload)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            os.link(temporary.name, target)
 
     async def run_solving_runtime(self, roster, paths, mcp: 'dict', base_prompt: 'str') -> 'dict':
         """Swarm informal solving until a candidate interrupts the phase or workers quiesce."""
@@ -1804,6 +1916,7 @@ class Runtime:
         agents = {agent.name: agent for agent in roster.agents}
         agent_names = {self.solve_state.author_key(name): name for name in agents}
         tasks: 'dict[str, asyncio.Task]' = {}
+        drafts = set()
         interrupts: 'dict[str, asyncio.Event]' = {}
         worker_targets: 'dict[str, str]' = {}
         reviewer_results: 'dict[str, str]' = {}
@@ -1827,6 +1940,7 @@ class Runtime:
                 return
             agent = agents[name]
             draft = self._draft_path(paths, name)
+            drafts.add(draft)
             current = self.solve_state.load_state(paths.forum)
             task_context = ""
             if target_task:
@@ -1961,6 +2075,8 @@ class Runtime:
                         task.result()
                     except asyncio.CancelledError:
                         pass
+                    except _spawn_core.ProviderLimit:
+                        raise
                     except Exception as exc:
                         self._console.print(f"[red]informal solver {name} failed: {exc!r}[/red]")
                     tasks.pop(name, None)
@@ -2125,6 +2241,14 @@ class Runtime:
                         paths.project_root)
                 for name, task in list(tasks.items())
             ))
+            # Keep incomplete worker drafts usable after a stop. Check these exact
+            # bytes before another run can write to the same paths.
+            saved = {path.parent.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                     for path in drafts if path.is_file() and not path.is_symlink()}
+            if saved:
+                with self.solve_state.transaction(paths.forum) as current:
+                    if current.get("run_id") == state.get("run_id"):
+                        current.setdefault("draft_sha256", {}).update(saved)
 
 
 solve_runtime = Runtime()
@@ -2263,6 +2387,8 @@ async def _review_current_solution(roster, paths, max_attempts: int | float) -> 
             "before the required verdicts were submitted"
         )
 
+    solve_spec.require_problem_matches(paths, state)
+    solve_runtime._owned_outputs(paths, drafts=False)
     accepted = solve_state.accept_solution_candidate(paths.forum, candidate_id, "Unity")
     materialize_solution(paths, accepted)
     click.echo(f"accepted informal solution {candidate_id} ({accepted['sha256']})")
@@ -2315,6 +2441,10 @@ async def solve(continue_):
     fresh = resume is None and not continue_
     if not fresh:
         _command_core.recover_sources(_hooks, solve_jobs, solve_state, paths, root)
+    try:
+        solve_runtime._owned_outputs(paths, drafts=True)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
     if fresh:
         mark_phase("solve", "architect")
     persisted = solve_state.load_state(paths.forum) if not fresh else {}
@@ -2330,19 +2460,21 @@ async def solve(continue_):
         root, run_architect=fresh, validate_project=persisted_phase != "chunking",
     )
 
-    problem = paths.unity_md.read_bytes() if paths.unity_md.exists() else b""
-    problem_sha = hashlib.sha256(problem).hexdigest()
-    reset = resume is None and not continue_
-    if reset:
-        reset_solve_workspace(paths)
     try:
-        solve_state.initialize(
+        problem_sha = solve_spec.problem_digest(paths)
+        if fresh:
+            reset_solve_workspace(paths)
+        elif persisted.get("run_id") and persisted.get("problem_sha256") != problem_sha:
+            solve_spec.require_problem_matches(paths, persisted)
+        state = solve_state.initialize(
             paths.forum,
             problem_sha,
             worktree.main_commit(root),
-            reset=reset,
+            reset=fresh,
         )
-    except ValueError as exc:
+        if not fresh and state["phase"] == "chunking":
+            solve_runtime.restore_missing_paper(paths, state)
+    except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     # Count solving/formalizing outer loops here. Chunking and critic helpers
@@ -2353,10 +2485,12 @@ async def solve(continue_):
         while not stop_requested(root):
             state = solve_state.load_state(paths.forum)
             phase = state.get("phase", "solving")
-            if phase == "complete":
-                break
             if phase in {"chunking", "formalizing", "critic"}:
                 require_source_matches(paths, state)
+            else:
+                solve_spec.require_problem_matches(paths, state)
+            if phase == "complete":
+                break
             if phase in attempts and attempts[phase] >= max_attempts:
                 raise click.ClickException(
                     f"solve exhausted MAX_ATTEMPTS={max_attempts} in the {phase} loop "

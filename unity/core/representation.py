@@ -13,6 +13,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .spawn import ProviderLimit
+
 
 class Review(BaseModel):
     """Reject extra fields and values of the wrong type."""
@@ -613,6 +615,8 @@ async def source_repair_turn(
         raise
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, ProviderLimit):
+            raise
     finally:
         issue = state_api.finish_source_repair_attempt(
             paths.forum, issue_id, agent.name, claim["attempt_id"], error=error,
@@ -740,6 +744,8 @@ class Representation:
             raise
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, ProviderLimit):
+                raise
         finally:
             record = self.finish_representation_attempt(paths.forum, record["input_sha256"], agent.name,
                 [row.name for row in roster.agents], error,

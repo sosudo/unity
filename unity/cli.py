@@ -13,12 +13,14 @@ import asyncclick as click
 from . import __version__, artifacts, autoformalize, bump, formalize, lake, optimize, prove, solve
 from .config import UNITY_DIRNAME, Paths, find_unity_dir, load_paths, load_roster, require_unity_dir
 from .core import command as _command_core
+from .core.spawn import budgeted_command
 from .forum import web
 from .interactive import run_interactive
 from .library import ensure_library, library_context, library_dir, library_subagents
 from .orchestrator import (
-    _preamble, build_mcp, dispatch, load_prompt, mark_done, mark_phase, read_finalized,
-    resume_point, run_worktree_phase, stop_requested, toposort,
+    _preamble, build_mcp, critic_result, dispatch, load_prompt, mark_done, mark_phase, read_finalized,
+    resume_point, review_identity, run_worktree_phase, stop_requested, toposort,
+    verify_evidence, verify_inputs, verify_properties,
 )
 from .worktree import ensure_git_excludes
 
@@ -231,10 +233,21 @@ async def create(continue_):
 @click.option("--continue", "continue_", is_flag=True, default=False, help="Run a reprompt cycle first.")
 async def verify(targets, continue_):
     """For software/program verification"""
+    ctx = click.get_current_context(silent=True)
+    if continue_ and ctx and ctx.get_parameter_source("targets") == click.core.ParameterSource.DEFAULT:
+        targets = None
     await _run("verify", continue_, targets)
 
 
 async def _run(pipeline, continue_, targets=None):
+    """Keep a failed review available for correction on continuation."""
+    try:
+        await _run_reviewed(pipeline, continue_, targets)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+async def _run_reviewed(pipeline, continue_, targets):
     """Run the selected phases and ask the primary agent to review each result."""
     creating = pipeline == "create"
     paths = load_paths()
@@ -255,17 +268,57 @@ async def _run(pipeline, continue_, targets=None):
         click.echo(f"resuming from phase: {resume}")
     root = paths.project_root
     max_attempts = float(os.getenv("MAX_ATTEMPTS") or "inf")  # blank/unset = indefinite
+    receipt = paths.unity / f"{pipeline}-approval.json"
+    scope = paths.unity / "verify-input.json"
+    if not creating:
+        if continue_ and (scope.exists() or resume):
+            saved = json.loads(scope.read_bytes())
+            if not isinstance(saved, dict) or not isinstance(saved.get("inputs"), dict):
+                raise ValueError("Verify requires the original input record")
+            targets = targets if targets is not None else saved["inputs"].get("targets")
+            if verify_inputs(paths, targets) != saved["inputs"]:
+                raise ValueError("Verify sources, goals or targets changed. Start a fresh run.")
+        else:
+            targets = targets or "All"
+            saved = {"inputs": verify_inputs(paths, targets)}
+            artifacts._atomic_write(scope, json.dumps(saved).encode())
+        if not _do("semiformalization") and not saved.get("properties"):
+            raise ValueError("Verify requires the original property list. Start a fresh run.")
+    if resume != "retrospective":
+        receipt.unlink(missing_ok=True)
+
+    def _approved(record):
+        return record.get("approved") is True and record.get("verdict") == ("created" if creating else "verified")
+
+    def _check_inputs():
+        if not creating and (json.loads(scope.read_bytes()) != saved
+                             or verify_inputs(paths, targets) != saved["inputs"]):
+            raise ValueError("Verify sources, goals or targets changed during the run")
+
+    def _check_stop():
+        if stop_requested(root):
+            raise click.ClickException(f"{pipeline} stopped before completion")
+
+    async def _run_phase(operation, *args):
+        """Keep the current phase if an agent fails or the user stops the run."""
+        _check_stop()
+        results = await operation(*args)
+        _check_stop()
+        for result in results or ():
+            if isinstance(result, BaseException):
+                raise click.ClickException(f"{pipeline} worker failed: {result}") from result
+        _check_inputs()
 
     if resume is None:
         if continue_:
-            await dispatch([roster.primary], roster, load_prompt(f"{pipeline}/PREPARATION"),
+            await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/PREPARATION"),
                            "Analyze the current project state and latest logs; update .unity/UNITY.md with context for continuing.",
                            root, mcp)
         else:
             # Fresh run: bootstrap LeanArchitect (version-guarded; skips cleanly when no
             # toolchain-matching release exists or the dependency breaks the build).
             mark_phase(pipeline, "architect")
-            await dispatch([roster.primary], roster, load_prompt("ARCHITECT"),
+            await _run_phase(dispatch, [roster.primary], roster, load_prompt("ARCHITECT"),
                            "Fresh-run bootstrap: add LeanArchitect as a project dependency pinned to the "
                            "ref matching lean-toolchain, verify with lake build (revert + skip on any "
                            "breakage), so later phases can annotate declarations with @[blueprint].",
@@ -273,34 +326,36 @@ async def _run(pipeline, continue_, targets=None):
 
     if creating:
         if _do("exploration"):
-            await dispatch(roster.agents, roster, load_prompt("create/EXPLORATION"),
+            await _run_phase(dispatch, roster.agents, roster, load_prompt("create/EXPLORATION"),
                            "Research the library described in .unity/UNITY.md — its domain, relevant existing Mathlib "
                            "APIs, prior art, and design/formalization strategies — to inform the specification and build.",
                            root, mcp)
 
         if _do("creation"):
-            await dispatch(roster.agents, roster, load_prompt("create/CREATION"),
+            await _run_phase(dispatch, roster.agents, roster, load_prompt("create/CREATION"),
                            "Collaboratively design the library described in .unity/UNITY.md and write its full "
                            "specification to .unity/source/SPEC.md.",
                            root, mcp)
 
         if _do("chunking"):
-            await dispatch(roster.agents, roster, load_prompt("create/CHUNKING"),
+            await _run_phase(dispatch, roster.agents, roster, load_prompt("create/CHUNKING"),
                            "Separate .unity/source/SPEC.md into chunks — each definition/structure/theorem/etc. a "
                            "node with its dependencies; write .unity/dag.json.",
                            root, mcp)
             toposort(paths)
     else:
         if _do("semiformalization"):
-            await dispatch(roster.agents, roster, load_prompt("verify/SEMIFORMALIZATION"),
+            await _run_phase(dispatch, roster.agents, roster, load_prompt("verify/SEMIFORMALIZATION"),
                            f"Model the source code in .unity/source/ and the verification goals in .unity/UNITY.md "
                            f"(scope: {targets}) as a dependency DAG of chunks — data structures, function behaviors, "
                            f"specifications, and the correctness properties to verify; write .unity/dag.json.",
                            root, mcp)
+            saved["properties"] = verify_properties(paths, saved["inputs"]["files"], saved.get("properties"))
+            artifacts._atomic_write(scope, json.dumps(saved).encode())
             toposort(paths)
 
         if _do("exploration"):
-            await dispatch(roster.agents, roster, load_prompt("verify/EXPLORATION"),
+            await _run_phase(dispatch, roster.agents, roster, load_prompt("verify/EXPLORATION"),
                            "Resolve external dependencies and gather helper material (relevant Lean/Mathlib libraries, "
                            "semantics models, prior verifications) for the chunks.",
                            root, mcp)
@@ -309,41 +364,72 @@ async def _run(pipeline, continue_, targets=None):
         i = 0
         approved = False   # formalization accepted [critic.json]
         if creating:
-            finalized = True   # specification accepted as-is [finalized.json]
+            finalized = resume not in ("recreation", "rechunking") and (
+                resume not in ("formalizing", "critic") or read_finalized(paths))
         while (not approved) and (i < max_attempts) and not stop_requested(root):
             if creating:
                 if not finalized:
-                    await dispatch(roster.agents, roster, load_prompt("create/RECREATION"),
+                    await _run_phase(dispatch, roster.agents, roster, load_prompt("create/RECREATION"),
                                    "Revise the specification in .unity/source/SPEC.md to address the issues raised during formalization.",
                                    root, mcp)
-                    await dispatch(roster.agents, roster, load_prompt("create/RECHUNKING"),
+                    await _run_phase(dispatch, roster.agents, roster, load_prompt("create/RECHUNKING"),
                                    "Re-chunk the revised .unity/source/SPEC.md into .unity/dag.json, keeping dependencies correct.",
                                    root, mcp)
                     toposort(paths)
                 (paths.unity / "finalized.json").write_text(json.dumps({"finalized": True}))
-                await run_worktree_phase(roster, paths, mcp, load_prompt("create/FORMALIZING"), "Formalize")
+                await _run_phase(run_worktree_phase, roster, paths, mcp, load_prompt("create/FORMALIZING"), "Formalize")
             else:
-                await run_worktree_phase(roster, paths, mcp, load_prompt("verify/VERIFYING"), "Verify")
+                await _run_phase(run_worktree_phase, roster, paths, mcp, load_prompt("verify/VERIFYING"), "Verify")
             (paths.unity / "critic.json").write_text(json.dumps({"approved": False, "verdict": "stalled"}))
-            await dispatch([roster.primary], roster, load_prompt(f"{pipeline}/CRITIC"),
-                           "Review the project. Spot-fix trivial issues; write .unity/CRITIC.md with the remaining "
-                           "issues; set .unity/critic.json to {\"approved\": true} only if every target is fully "
-                           "proven (no sorry/axiom in scope, builds clean, no cheating), otherwise false.",
+            await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/CRITIC"),
+                           "Review the project. Write remaining issues to .unity/CRITIC.md. "
+                           "Write the decision and all required evidence to .unity/critic.json. "
+                           "Approve only when every target meets the critic instructions.",
                            root, mcp)
-            try:
-                _c = json.loads((paths.unity / "critic.json").read_text())
-            except (OSError, json.JSONDecodeError):
-                _c = {}
-            approved = bool(_c.get("approved", False))
-            verdict = _c.get("verdict", "stalled")
-            click.echo(f"critic verdict: {verdict} (approved={approved})")
+            decision = critic_result(paths)
+            verdict = decision.get("verdict", "stalled")
+            approved = _approved(decision)
+            if decision.get("approved") is True and not approved:
+                raise ValueError(f"{pipeline} approval conflicts with the critic verdict")
             if creating:
                 finalized = read_finalized(paths)
+                approved = approved and finalized
+            click.echo(f"critic verdict: {verdict} (approved={approved})")
             i += 1
 
-    await dispatch([roster.primary], roster, load_prompt(f"{pipeline}/RETROSPECTIVE"),
+    _check_stop()
+    if resume == "retrospective":
+        decision = critic_result(paths)
+        approved = _approved(decision) and (not creating or read_finalized(paths))
+    if not approved:
+        raise click.ClickException(f"{pipeline} ended without critic approval")
+
+    identity = review_identity(paths, pipeline, decision)
+    if resume == "retrospective":
+        previous = json.loads(receipt.read_bytes())
+        if not isinstance(previous, dict) or previous.get("identity") != identity:
+            raise ValueError("The original review no longer matches this project")
+    lake.build(root)
+    report = {"identity": identity}
+    if not creating:
+        properties = verify_properties(paths, saved["inputs"]["files"], saved["properties"])
+        evidence = verify_evidence(root, properties, decision)
+        report.update(inputs=saved["inputs"], properties=properties, correspondence=evidence)
+    _check_inputs()
+    _check_stop()
+    if review_identity(paths, pipeline, critic_result(paths)) != identity:
+        raise ValueError("The project changed during the final checks")
+    report_bytes = json.dumps(report, indent=2).encode()
+    artifacts._atomic_write(receipt, report_bytes)
+    await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/RETROSPECTIVE"),
                    "Distill lessons from this run into the library.",
                    root, mcp)
+    if receipt.read_bytes() != report_bytes or review_identity(paths, pipeline, critic_result(paths)) != identity:
+        raise ValueError("The project changed during the retrospective")
+    if not creating:
+        for key, entry in evidence.items():
+            click.echo(f"{key}  {entry['kind']}  (critic review)")
+        click.echo(f"Verify evidence in {receipt}")
     mark_done(paths, pipeline)
 
 
@@ -861,6 +947,8 @@ def cli():
 
 
 for _command in _COMMANDS:
+    if any(param.name == "continue_" for param in _command.params):
+        _command.callback = budgeted_command(_command.name, _command.callback)
     cli.add_command(_command)
 
 

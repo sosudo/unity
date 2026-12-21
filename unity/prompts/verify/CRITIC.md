@@ -16,10 +16,34 @@ Check:
 Spot-fix trivial issues yourself. Write `.unity/CRITIC.md` listing the remaining issues (empty / "none"
 if clean) for the next verifying attempt to address.
 
-Then set the approval flag — **only you (the primary) write it**, and only after weighing the team's
-forum discussion: write `.unity/critic.json` as `{"approved": true}` **only if** every in-scope property
-is fully and faithfully verified (builds clean, no sorry/axiom, no cheating, model faithful to the code)
-— or is rigorously shown false with a valid counterexample; otherwise `{"approved": false}`.
+Read the original files, goals and target selection. Compare them with the properties
+in `.unity/verify-input.json`. Reject omissions, vacuous conditions and weakened claims.
+Check the integer bounds, exceptions, state changes and other applicable program behavior.
+Do not run the supplied software. Only the primary writes `.unity/critic.json`.
+
+For approval, give one entry in `correspondence` for every property ID in the graph.
+Include nonempty `rationale` and `assumptions` in each entry. State the limits of the result.
+Use one of these values for `kind`.
+
+- `model_proof` requires the full Lean `theorem` name. The proof applies to the model.
+- `tested` also requires recorded `cases`. Each case has `input`, `program` and `model`.
+  Check the original test records. Agreement applies only to those inputs.
+- `proved` requires the model theorem and a separate Lean `bridge` theorem.
+  Check that this theorem connects the property to the specified program semantics.
+- `counterexample` requires a concrete `witness` that shows the requested property is false.
+
+For example, a decision for one property can have this form.
+
+```json
+{"approved":true,"verdict":"verified","correspondence":{
+  "chunk-2":{"kind":"model_proof","theorem":"Example.invariant",
+  "rationale":"The invariant holds for the Lean transition function.",
+  "assumptions":"The transfer to the program requires matching integer bounds."}
+}}
+```
+
+Reject a result if it does not meet the requested guarantee. A model proof alone cannot
+establish the behavior of the program. Never invent test records or correspondence evidence.
 
 Be rigorous and skeptical — approving an unfaithful model or a weakened property defeats the entire
 purpose of verification.

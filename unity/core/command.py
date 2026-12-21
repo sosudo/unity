@@ -1091,6 +1091,8 @@ class Orchestrator:
         else:
             results = await asyncio.gather(*(spawn_one(agent) for agent in agents), return_exceptions=True)
         for agent, result in zip(agents, results):
+            if isinstance(result, (shared.ProviderLimit, shared.FailedTurn)):
+                raise result
             if isinstance(result, Exception):
                 self._console.print(f"[red]agent {agent.name} failed: {result!r}[/red]")
         return results

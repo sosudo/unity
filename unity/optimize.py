@@ -3328,7 +3328,7 @@ class Controller:
             if not worker.done():
                 continue
             error = None if worker.cancelled() else worker.exception()
-            if isinstance(error, optimize_workflow.SpawnCleanupError):
+            if isinstance(error, (optimize_workflow.SpawnCleanupError, _spawn_core.ProviderLimit)):
                 raise error
             with optimize_workflow.tasks.transaction(self.paths.forum) as state:
                 for row in state["assignments"].values():

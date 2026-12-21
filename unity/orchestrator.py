@@ -1,6 +1,7 @@
 """Assign agents to each phase and record the progress of the run."""
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -9,8 +10,9 @@ from pathlib import Path
 
 from rich.console import Console
 
-from .spawn import solve_mcp_with_runtime_env, spawn
+from .spawn import FailedTurn, ProviderLimit, solve_mcp_with_runtime_env, spawn
 from . import worktree, library
+from .core import spec
 
 _console = Console()
 _PROMPTS = Path(__file__).parent / "prompts"
@@ -279,30 +281,138 @@ async def dispatch(
         return_exceptions=True,
     )
     for a, r in zip(agents, results):
+        if isinstance(r, (ProviderLimit, FailedTurn)):
+            raise r
         if isinstance(r, Exception):
             _console.print(f"[red]agent {a.name} failed: {r!r}[/red]")
     return results
 
 
+def verify_inputs(paths, targets):
+    """Bind Verify to the original scope, file names and file contents."""
+    source = paths.unity / "source"
+    files = {p.relative_to(source).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+             for p in spec._source_files(paths)}
+    return {"targets": targets, "goal": hashlib.sha256(spec.scope_bytes(paths)).hexdigest(), "files": files}
+
+
+def verify_properties(paths, files, original=None):
+    """Identify the requested properties and their source files in the graph."""
+    graph = json.loads((paths.unity / "dag.json").read_text())
+    properties = {}
+    seen = set()
+    for row in spec._rows(graph.get("chunks") if isinstance(graph, dict) else None, "chunks"):
+        if not isinstance(row, dict):
+            raise ValueError("Verify requires a property graph")
+        identifier = spec._text(row.get("id"), "chunk ID")
+        if identifier in seen:
+            raise ValueError(f"duplicate chunk ID: {identifier}")
+        seen.add(identifier)
+        if row.get("type") not in ("property", "theorem"):
+            continue
+        sources = spec._rows(row.get("source_files"), "source_files")
+        if not sources or any(not isinstance(p, str) or p not in files for p in sources):
+            raise ValueError(f"{identifier} must cite the supplied source files")
+        properties[identifier] = {"summary": spec._text(row.get("summary"), "property summary"),
+                                  "source_files": sorted(sources)}
+        if "statement" in row:
+            properties[identifier]["statement"] = row["statement"]
+    if not properties:
+        raise ValueError("Verify requires at least one property in dag.json")
+    if original is not None and (not isinstance(original, dict)
+                                 or any(properties.get(key) != value for key, value in original.items())):
+        raise ValueError("The original Verify properties changed during verification")
+    return properties
+
+
+def verify_evidence(root, properties, decision):
+    """Check each reported outcome. Do not execute the supplied program."""
+    from .prove import prove_contract
+
+    evidence = decision.get("correspondence")
+    if not isinstance(evidence, dict) or evidence.keys() != properties.keys():
+        raise ValueError("Verify requires correspondence evidence for each property")
+    proofs = set()
+    for key, entry in evidence.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"invalid evidence for {key}")
+        kind = entry.get("kind")
+        spec._text(entry.get("rationale"), f"{key} correspondence rationale")
+        spec._text(entry.get("assumptions"), f"{key} assumptions")
+        if kind == "counterexample":
+            spec._text(entry.get("witness"), f"{key} counterexample")
+            continue
+        if kind not in ("model_proof", "tested", "proved"):
+            raise ValueError(f"unknown correspondence result for {key}")
+        theorem = spec._text(entry.get("theorem"), f"{key} model theorem")
+        proofs.add(theorem)
+        if kind == "proved":
+            bridge = spec._text(entry.get("bridge"), f"{key} correspondence theorem")
+            if theorem == bridge:
+                raise ValueError(f"{key} must identify a separate correspondence theorem")
+            proofs.add(bridge)
+        if kind == "tested":
+            cases = spec._rows(entry.get("cases"), f"{key} test cases")
+            if not cases or any(not isinstance(case, dict) or not {"input", "program", "model"} <= case.keys()
+                                or spec.digest(case["program"]) != spec.digest(case["model"])
+                                for case in cases):
+                raise ValueError(f"{key} requires matching recorded program and model results")
+    if proofs:
+        kernel, _ = prove_contract.inspect(root)
+        targets = {}
+        for name in sorted(proofs):
+            row = kernel.get(name, {})
+            if row.get("kind") != "theorem" or not row.get("contract"):
+                raise ValueError(f"missing or ambiguous Lean theorem: {name}")
+            targets[name] = {"type_contract": prove_contract.freeze_contract(row["contract"], name)}
+        prove_contract.verify_final(root, targets)
+    return evidence
+
+
+def review_identity(paths, command, decision):
+    """Detect changes to the reviewed project during a stop or a retrospective."""
+    from .blueprint import _project_lean_files
+
+    root = paths.project_root
+    files = _project_lean_files(root)
+    if command == "create":
+        plan = json.loads((paths.unity / "dag.json").read_bytes())
+        if (not files or not (paths.unity / "source/SPEC.md").read_text().strip()
+                or not isinstance(plan, dict) or not spec._rows(plan.get("chunks"), "chunks")):
+            raise ValueError("Create requires a specification, a task graph and Lean source files")
+    files.extend(root / name for name in ("lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"))
+    files.append(paths.unity / "dag.json")
+    if command == "create":
+        files.extend([paths.unity / "source/SPEC.md", paths.unity / "finalized.json"])
+    else:
+        files.append(paths.unity / "verify-input.json")
+    return spec.digest({"command": command, "decision": decision,
+                        "goal": hashlib.sha256(spec.scope_bytes(paths)).hexdigest(),
+                        "files": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                  for p in files if p.is_file()}})
+
+
+def critic_result(paths) -> dict:
+    """Return the critic record. Treat an invalid record as a missing decision."""
+    try:
+        value = json.loads((paths.unity / "critic.json").read_text())
+        return value if isinstance(value, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
 def read_approved(paths) -> bool:
-    """Read the critic's approval flag from .unity/critic.json (False if absent/invalid)."""
-    f = paths.unity / "critic.json"
-    if not f.exists():
-        return False
-    try:
-        return bool(json.loads(f.read_text()).get("approved", False))
-    except (json.JSONDecodeError, OSError):
-        return False
-    
+    """Accept only the JSON Boolean true."""
+    return critic_result(paths).get("approved") is True
+
+
 def read_finalized(paths) -> bool:
-    """Read the finalized flag from .unity/finalized.json (True if absent/invalid)."""
-    f = paths.unity / "finalized.json"
-    if not f.exists():
-        return True
+    """Require the explicit decision that the specification is final."""
     try:
-        return bool(json.loads(f.read_text()).get("finalized", True))
-    except (json.JSONDecodeError, OSError):
-        return True
+        data = json.loads((paths.unity / "finalized.json").read_bytes())
+        return isinstance(data, dict) and data.get("finalized") is True
+    except (ValueError, OSError):
+        return False
 
 
 def toposort(paths) -> None:
@@ -374,7 +484,7 @@ async def run_worktree_phase(roster, paths, mcp, base_prompt, verb):
     )
     contract = load_prompt("FORUM_CONTRACT")
     try:
-        await dispatch(roster.agents, roster, base_prompt + "\n\n" + contract, task, worktrees, mcp)
+        return await dispatch(roster.agents, roster, base_prompt + "\n\n" + contract, task, worktrees, mcp)
     finally:
         for a in roster.agents:
             worktree.cleanup_worktree(a.name, worktrees[a.name], root)

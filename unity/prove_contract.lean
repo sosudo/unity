@@ -1,5 +1,8 @@
 /- Prove-only structural kernel target contracts and exact candidate assignments. -/
-import Lean
+import Lean.Environment
+import Lean.Util.FoldConsts
+import Lean.Util.ForEachExpr
+import Lean.Util.InstantiateLevelParams
 open Lean
 set_option maxRecDepth 8192
 private def tag (s : String) (xs : Array Json := #[]) : Json := Json.arr (#[Json.str s] ++ xs)
@@ -119,12 +122,36 @@ private def referencedNames (e : Expr) : IO (Array Name) := do
         if seen.contains n then (seen, names) else (seen.insert n, names.push n)
   return (← found.get).2
 
-private def contractOrigins (env : Environment) (targets : NameSet) (e : Expr) : IO Json := do
+private def constructors : ConstantInfo → Array Name
+  | .inductInfo info => info.ctors.toArray
+  | _ => #[]
+
+private def definitionValue : ConstantInfo → Option Expr
+  | .defnInfo info => some info.value
+  | .opaqueInfo info => some info.value
+  | _ => none
+
+/-- Record the type of each project dependency. Keep the values of completed definitions. -/
+private def bindingJson (ci : ConstantInfo) : Json :=
+  let value := (definitionValue ci).filter fun body => !body.getUsedConstants.contains ``sorryAx
+  Json.mkObj [("name", nameJson ci.name), ("type", exprJson ci.type),
+    ("level_params", Json.arr (ci.levelParams.toArray.map nameJson)),
+    ("constructors", Json.arr ((constructors ci).map nameJson)),
+    ("value", (value.map exprJson).getD Json.null)]
+
+private def contractOrigins (env : Environment) (targets : NameSet) (e : Expr)
+    (holes : NameSet := {}) : IO (Json × Array ConstantInfo) := do
   let mut pending ← referencedNames e
   let mut seen : NameSet := {}
   let mut out : Array Json := #[]
+  let mut project := #[]
+  let mut extra : Array Name := #[]
   let mut index := 0
-  while index < pending.size do
+  while index < pending.size || !extra.isEmpty do
+    -- Append constructor dependencies after the original ordered list.
+    if index == pending.size then
+      pending := pending ++ extra
+      extra := #[]
     let n := pending[index]!
     index := index + 1
     if seen.contains n then continue
@@ -132,13 +159,39 @@ private def contractOrigins (env : Environment) (targets : NameSet) (e : Expr) :
     let some ci := env.find? n | throw (IO.userError s!"type dependency missing: {n}")
     out := out.push <| Json.mkObj [("name", nameJson n), ("module", originJson env n)]
     if (moduleOf env n).map targets.contains |>.getD false then
+      project := project.push ci
       pending := pending ++ (← referencedNames ci.type)
-      -- Trace computational definitions, not opaque theorem proof bodies.
-      match ci with
-      | .defnInfo value => pending := pending ++ (← referencedNames value.value)
-      | .opaqueInfo value => pending := pending ++ (← referencedNames value.value)
-      | _ => pure ()
-  return Json.arr out
+      extra := extra ++ constructors ci
+      unless holes.contains n do
+        if let some value := definitionValue ci then
+          pending := pending ++ (← referencedNames value)
+  return (Json.arr out, project)
+
+/-- Compare the original expressions after mapping universe parameters by position. -/
+private def checkBindings (env : Environment) (bindings : Array Json)
+    (required : Array ConstantInfo) : Except String Unit := do
+  let mut checked : NameSet := {}
+  for entry in bindings do
+    let n ← parseName (← entry.getObjVal? "name")
+    let some ci := env.find? n | throw s!"frozen dependency missing: {n}"
+    if checked.contains n then throw s!"duplicate frozen dependency: {n}"
+    checked := checked.insert n
+    let params ← (← (← entry.getObjVal? "level_params").getArr?).toList.mapM parseName
+    unless params.length == ci.levelParams.length &&
+        (← entry.getObjVal? "constructors") == Json.arr ((constructors ci).map nameJson) do
+      throw s!"frozen dependency changed: {n}"
+    let compare (field : String) (current : Expr) : Except String Unit := do
+      let original ← parseExpr (← entry.getObjVal? field)
+      let actual := current.instantiateLevelParams ci.levelParams (params.map Level.param)
+      if original.hasLooseBVars || !Kernel.isDefEqGuarded env {} original actual then
+        throw s!"frozen dependency {field} changed: {n}"
+    compare "type" ci.type
+    if (← entry.getObjVal? "value") != Json.null then
+      let some value := definitionValue ci | throw s!"frozen definition missing: {n}"
+      compare "value" value
+  for ci in required do
+    unless checked.contains ci.name do
+      throw s!"missing original definition for {ci.name}. Start a fresh Prove run from the original sources."
 
 private partial def projectionNames (e : Expr) (names : NameSet := {}) : NameSet :=
   match e with
@@ -168,6 +221,14 @@ private def checkOrigins (env : Environment) (target : Name) (expected : Expr)
       unless seen.contains n do throw s!"frozen type constant origin unavailable: {n}"
   | _, _ => throw "incomplete frozen module/origin metadata"
 
+/-- Check the declaration with the kernel interface for this Lean version. -/
+private def addCheckedDeclaration (env : Environment) (decl : Declaration) :
+    Except Kernel.Exception Environment := by
+  -- Newer kernels require a recursion limit. Both calls check the declaration.
+  first
+  | exact env.addDeclCore 0 8192 decl none
+  | exact env.addDeclCore 0 decl none
+
 def checkContract (env : Environment) (c : Json)
     (requiredOrigins : Json := Json.null) : Except String Bool := do
   let name ← (← c.getObjVal? "decl").getStr?
@@ -196,22 +257,27 @@ def checkContract (env : Environment) (c : Json)
     hints := .opaque
     safety := .safe
   }
-  match env.addDeclCore 0 decl none with
+  match addCheckedDeclaration env decl with
   | .ok _ => return true
   | .error _ => return false
 
 private def checkContractInModule (env : Environment) (targets : NameSet)
     (c : Json) : IO (Except String Bool) := do
-  if (c.getObjVal? "module").isOk then
-    match (c.getObjVal? "type").bind parseExpr with
-    | .error e => return .error e
-    | .ok expected =>
-      try
-        -- Recompute the closure of the frozen expression, not the candidate's
-        -- type, so adding a definitionally equal alias remains permitted.
-        return checkContract env c (← contractOrigins env targets expected)
-      catch e => return .error s!"frozen type origins unavailable: {e}"
-  return checkContract env c
+  match (c.getObjVal? "type").bind parseExpr with
+  | .error e => return .error e
+  | .ok expected =>
+    try
+      let bindings := ((c.getObjValD "bindings").getArr?).toOption.getD #[]
+      -- A completed hole can use new names. Check its current proof separately.
+      let mut holes : NameSet := {}
+      for entry in bindings do
+        if entry.getObjValD "value" == Json.null then
+          if let .ok n := parseName (entry.getObjValD "name") then holes := holes.insert n
+      let (origins, project) ← contractOrigins env targets expected holes
+      return do
+        checkBindings env bindings project
+        checkContract env c (if (c.getObjVal? "module").isOk then origins else Json.null)
+    catch e => return .error s!"frozen type origins unavailable: {e}"
 
 def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
@@ -227,6 +293,9 @@ def main (args : List String) : IO UInt32 := do
     | _ => throw (IO.userError "invalid arguments")
   let mut out : Array Json := #[]
   let mut ownedNames : Array Json := #[]
+  let contracts := match contract? with
+    | some c => c.getArr?.toOption.getD #[c]
+    | none => #[]
   let mut checks : Array (String × Json) := #[]
   for module in modules do
     -- Independent Lean modules may legitimately define the same name. Importing
@@ -237,41 +306,55 @@ def main (args : List String) : IO UInt32 := do
       unless moduleOf env n == some module.toName do continue
       ownedNames := ownedNames.push <| Json.mkObj [
         ("name", Json.str n.toString), ("module", Json.str module)]
-      if isNoise n then continue
-      let used := ci.type.getUsedConstants ++ (((ci.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[])
+      -- Omit auxiliary names only from the list of tasks. Keep all proof edges.
+      if contract?.isNone && isNoise n then continue
+      let used ← if contract?.isSome then do
+          let mut names ← referencedNames ci.type
+          if let some value := ci.value? (allowOpaque := true) then
+            names := names ++ (← referencedNames value)
+          pure (names ++ constructors ci)
+        else pure (ci.type.getUsedConstants ++ (((ci.value? (allowOpaque := true)).map (·.getUsedConstants)).getD #[]))
       let typeDeps := ci.type.getUsedConstants.filter fun d => d != n && !isNoise d
-      let deps := (used.filter fun d => isTarget d && d != n && !isNoise d).toList.eraseDups
-      let origins ← contractOrigins env targets ci.type
-      out := out.push <| Json.mkObj [
+      let deps := (used.filter fun d => isTarget d && d != n && (contract?.isSome || !isNoise d)).toList.eraseDups
+      let mut fields := [
         ("name", Json.str n.toString), ("kind", Json.str (kindOf ci)),
         ("module", Json.str module),
-        ("type_repr", Json.str (toString ci.type)),
-        ("type_deps", Json.arr (typeDeps.toList.eraseDups.toArray.map fun d => Json.str d.toString)),
         ("sorried", Json.bool (used.contains ``sorryAx)),
         ("deps", Json.arr (deps.toArray.map fun d => Json.str d.toString)),
-        ("dependency_modules", Json.mkObj (deps.map fun d => (d.toString, originJson env d))),
-        ("contract", Json.mkObj [("decl", Json.str n.toString),
-          ("level_params", Json.arr (ci.levelParams.toArray.map nameJson)), ("type", exprJson ci.type),
-          ("module", Json.str module), ("origins", origins)])]
-    if let some contract := contract? then
+        ("dependency_modules", Json.mkObj (deps.map fun d => (d.toString, originJson env d)))]
+      if !isNoise n then
+        let (origins, project) ← contractOrigins env targets ci.type
+        let bindings := if project.isEmpty then [] else [("bindings", Json.arr (project.map bindingJson))]
+        fields := fields ++ [
+          ("type_repr", Json.str (toString ci.type)),
+          ("type_deps", Json.arr (typeDeps.toList.eraseDups.toArray.map fun d => Json.str d.toString)),
+          ("contract", Json.mkObj (bindings ++ [("decl", Json.str n.toString),
+            ("level_params", Json.arr (ci.levelParams.toArray.map nameJson)), ("type", exprJson ci.type),
+            ("module", Json.str module), ("origins", origins)]))]
+      out := out.push (Json.mkObj fields)
+    for contract in contracts do
       let name ← match (contract.getObjVal? "decl").bind Json.getStr? with
         | .ok name => pure name
         | .error e => throw (IO.userError e)
+      if let .ok owner := (contract.getObjVal? "module").bind Json.getStr? then
+        if owner != module then continue
       if moduleOf env name.toName == some module.toName then
         let result ← checkContractInModule env targets contract
         let checked := match result with
           | .ok valid => Json.mkObj [("passed", Json.bool valid), ("module", Json.str module)]
           | .error e => Json.mkObj [("passed", Json.bool false), ("module", Json.str module), ("error", Json.str e)]
-        checks := checks.push (module, checked)
-  let mut check : Json := Json.null
-  if let some contract := contract? then
-    let selected := match (contract.getObjVal? "module").bind Json.getStr? with
-      | .ok owner => checks.filter fun (entry : String × Json) => entry.1 == owner
-      | .error _ => checks
-    check := if selected.size == 1 then selected[0]!.2 else
+        checks := checks.push (name, checked)
+  let mut results := #[]
+  for contract in contracts do
+    let selected := checks.filter fun entry => Json.str entry.1 == contract.getObjValD "decl"
+    let check := if selected.size == 1 then selected[0]!.2 else
       Json.mkObj [("passed", Json.bool false), ("error", Json.str
         (if selected.isEmpty then "candidate declaration missing from its owning module"
          else "candidate declaration is ambiguous across modules"))]
+    results := results.push ((contract.getObjValD "decl").getStr?.toOption.getD "", check)
+  let output := match contract? with
+    | some (.arr _) => ("signature_checks", Json.mkObj results.toList)
+    | _ => ("signature_check", (results[0]?.map Prod.snd).getD Json.null)
   IO.println (Json.mkObj [("declarations", Json.arr out),
-    ("owned_names", Json.arr ownedNames), ("signature_check", check)]).compress
+    ("owned_names", Json.arr ownedNames), output]).compress
   return 0

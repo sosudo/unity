@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
+from pydantic import TypeAdapter, ValidationError
 
+from unity.forum.optimize_server import ScoreValue
 from unity.optimize import (
     optimize_metrics as metrics, optimize_tasks as tasks, optimize_verification as verification,
     optimize_spawn,
@@ -19,6 +21,17 @@ from unity.optimize import (
 
 
 class OptimizeScoreTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_score_boundary_keeps_json_types_when_the_transport_allows_conversion(self):
+        adapter = TypeAdapter(ScoreValue)
+        for raw in (False, True, None, [], {}):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValidationError, "raw_value"):
+                adapter.validate_python(raw, strict=False)
+        for raw in (0, 1, 0.0, 1.0, "1", "clearer"):
+            with self.subTest(raw=raw):
+                result = adapter.validate_python(raw, strict=False)
+                self.assertIs(type(result), type(raw))
+                self.assertEqual(result, raw)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="optimize-score-stdio-")
         self.addCleanup(temporary.cleanup)

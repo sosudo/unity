@@ -7,9 +7,10 @@ import json
 import os
 from pathlib import Path
 import re
+from typing import Annotated
 
 from fastmcp import FastMCP
-from pydantic import StrictFloat, StrictInt, StrictStr
+from pydantic import BeforeValidator, StrictFloat, StrictInt, StrictStr
 
 from .. import artifacts
 from ..optimize import optimize_tasks as tasks
@@ -23,9 +24,16 @@ PROFILES = {"preparation", "architect", "exploration", "chunking", "optimizing",
 # Bound the actual JSON data before FastMCP copies it into text and structured
 # content. Full evidence stays in immutable artifacts and in workflow state.
 MAX_RESPONSE_BYTES = 64 * 1024
-# Preserve the received scalar type until metric-aware parsing. In particular,
-# bool must not be coerced to int by tool argument validation.
-ScoreValue = StrictInt | StrictFloat | StrictStr
+
+
+def _score_input(value):
+    """Check the JSON type before FastMCP can convert a Boolean to a number."""
+    if type(value) not in (int, float, str):
+        raise ValueError("raw_value must be a number or a string")
+    return value
+
+
+ScoreValue = Annotated[StrictInt | StrictFloat | StrictStr, BeforeValidator(_score_input)]
 
 
 def configure(forum_dir: Path, project_root: Path, profile: str = "optimizing", author: str = "") -> None:

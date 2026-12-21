@@ -44,6 +44,7 @@ class ProveCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.stack.enter_context(patch.object(command.prove_state, 'apply_critic_reopens',
                                               lambda *a: {'reopened': [], 'rejected': []}))
         self.done = self.stack.enter_context(patch.object(command, 'mark_done'))
+        self.final = self.stack.enter_context(patch.object(command.prove_contract, 'verify_final'))
         self.runtime = self.stack.enter_context(patch.object(command, 'run_prove_runtime', new=AsyncMock()))
         self.dispatch = self.stack.enter_context(patch.object(command, 'dispatch', new=AsyncMock(side_effect=self._dispatch)))
         self.stack.enter_context(patch.dict('os.environ', {'MAX_ATTEMPTS': '1'}))
@@ -75,7 +76,21 @@ class ProveCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.decision = {'approved': True, 'verdict': 'proven', 'reopen': []}
         await self.run_command()
         self.assertEqual(self.dispatch.await_count, 2)
+        self.final.assert_called_once_with(self.paths.project_root, self.state['declarations'])
         self.done.assert_called_once_with(self.paths, 'prove')
+
+    async def test_replay_rejects_a_defect_after_retrospective_even_on_resume(self):
+        self.state['declarations']['target']['status'] = 'solved'
+        self.decision = {'approved': True, 'verdict': 'proven', 'reopen': []}
+        self.final.side_effect = ValueError('target: unsafe final dependency')
+        with self.assertRaisesRegex(click.ClickException, 'unsafe final dependency'):
+            await self.run_command()
+        self.assertEqual(self.dispatch.await_args.args[2], 'prove/RETROSPECTIVE')
+        with patch.object(command, 'resume_point', return_value='retrospective'):
+            with self.assertRaisesRegex(click.ClickException, 'unsafe final dependency'):
+                await command.prove.callback(targets='All', continue_=True)
+        self.assertEqual(self.final.call_count, 2)
+        self.done.assert_not_called()
 
     async def test_critic_and_retrospective_forward_primary_effort(self):
         self.roster.primary.name = 'Terra1'

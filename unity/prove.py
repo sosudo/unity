@@ -158,7 +158,8 @@ class State:
                     "file": chunk.get("lean_file", ""),
                     "statement": chunk.get("statement", ""),
                     "kernel_type_repr": chunk.get("kernel_type_repr", ""),
-                    "type_contract": chunk.get("type_contract"),
+                    # A later discovery must not replace the original goal on resume.
+                    "type_contract": current.get("type_contract", chunk.get("type_contract")),
                     "type_dependencies": list(chunk.get("type_dependencies", [])),
                     "declaration_kind": chunk.get("type", ""),
                     "dependencies": list(chunk.get("dependencies", [])),
@@ -1316,6 +1317,7 @@ class Contract:
 
     _LEGACY_FIELDS = {'decl', 'level_params', 'type'}
     _MODULE_FIELDS = _LEGACY_FIELDS | {'module', 'origins'}
+    _CONTRACT_FIELDS = (_LEGACY_FIELDS, _MODULE_FIELDS, _MODULE_FIELDS | {'bindings'})
 
     def _digest(self, payload: 'dict') -> 'str':
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'),
@@ -1344,7 +1346,7 @@ class Contract:
         return True
 
     def _payload(self, value: 'dict', decl: 'str') -> 'dict':
-        if not isinstance(value, dict) or set(value) not in (self._LEGACY_FIELDS, self._MODULE_FIELDS):
+        if not isinstance(value, dict) or set(value) not in self._CONTRACT_FIELDS:
             raise ValueError('invalid structural prove target contract')
         if (not isinstance(decl, str) or not decl or value['decl'] != decl
                 or not isinstance(value['level_params'], list) or not isinstance(value['type'], list)):
@@ -1365,6 +1367,16 @@ class Contract:
                 if identity in seen:
                     raise ValueError('duplicate constant origin in structural prove target contract')
                 seen.add(identity)
+            bindings = value.get('bindings', [])
+            if not isinstance(bindings, list):
+                raise ValueError('invalid frozen project definitions')
+            for item in bindings:
+                if (not isinstance(item, dict)
+                        or set(item) != {'name', 'type', 'level_params', 'constructors', 'value'}
+                        or not self._valid_name(item['name']) or item['name'] == ['anonymous']
+                        or not all(isinstance(item[key], list) for key in ('type', 'level_params', 'constructors'))
+                        or (item['value'] is not None and not isinstance(item['value'], list))):
+                    raise ValueError('invalid frozen project definition')
         return dict(value)
 
     def freeze_contract(self, value: 'dict', decl: 'str') -> 'dict':
@@ -1372,8 +1384,8 @@ class Contract:
         return {**payload, 'sha256': self._digest(payload)}
 
     def _validate(self, contract: 'dict', decl: 'str') -> 'dict':
-        if (not isinstance(contract, dict)
-                or set(contract) not in (self._LEGACY_FIELDS | {'sha256'}, self._MODULE_FIELDS | {'sha256'})):
+        if (not isinstance(contract, dict) or 'sha256' not in contract
+                or set(contract) - {'sha256'} not in self._CONTRACT_FIELDS):
             raise ValueError('missing or malformed structural prove target contract')
         payload = self._payload({key: value for key, value in contract.items() if key != 'sha256'}, decl)
         if not isinstance(contract['sha256'], str) or contract['sha256'] != self._digest(payload):
@@ -1445,22 +1457,21 @@ class Contract:
         return {name: sorted(values) for name, values in owners.items() if len(values) > 1}
 
     def inspect(self, project_root: 'Path', *, decl: 'str | None' = None, contract: 'dict | None' = None) -> 'tuple[dict, dict | None]':
-        """Extract project kernel metadata, optionally checking a frozen exact target contract.
+        """Read the kernel data. Check one original contract if supplied."""
+        if (decl is None) != (contract is None):
+            raise ValueError('declaration and contract must be provided together')
+        kernel, checks = self._inspect(project_root, {} if decl is None else {decl: contract})
+        return kernel, checks.get(decl)
 
-    Returns (declarations, check). check is None for discovery, otherwise a dict
-    with boolean ``passed``. Failures to inspect raise ValueError and never fall
-    back to source or printed types. Build exactly the complete module inventory
-    that the inspector imports, including modules outside default Lake targets.
-    """
+    def _inspect(self, project_root: Path, contracts: dict) -> tuple[dict, dict]:
+        """Build all project modules once. Check each target in its own module."""
         from . import blueprint
         root = Path(project_root)
         modules = ['.'.join(path.relative_to(root).with_suffix('').parts)
                    for path in blueprint._project_lean_files(root)]
         if not modules:
             raise ValueError('no Lean modules found for prove contract inspection')
-        if (decl is None) != (contract is None):
-            raise ValueError('declaration and contract must be provided together')
-        payload = self._validate(contract, decl) if decl is not None else None
+        payloads = {name: self._validate(contract, name) for name, contract in contracts.items()}
         script = Path(__file__).with_name("prove_contract.lean")
         environment = dict(os.environ)
         environment['PATH'] = environment.get('PATH', '') + os.pathsep + str(Path.home() / '.elan' / 'bin')
@@ -1477,9 +1488,9 @@ class Contract:
                 raise ValueError('Lean prove inspection module build failed: ' + output[-4000:])
             with tempfile.TemporaryDirectory(prefix='unity-prove-contract-') as temp:
                 args = ['lake', 'env', 'lean', '--run', str(script), *modules]
-                if payload is not None:
+                if payloads:
                     input_path = Path(temp) / 'contract.json'
-                    input_path.write_text(json.dumps(payload, ensure_ascii=False))
+                    input_path.write_text(json.dumps(list(payloads.values()), ensure_ascii=False))
                     args += ['--', str(input_path)]
                 result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=300, env=environment)
             if result.returncode != 0:
@@ -1490,18 +1501,23 @@ class Contract:
                 raise ValueError('invalid declaration metadata')
             kernel, _ = self._merge_rows(rows, modules)
             duplicates = self._validate_owned_names(data['owned_names'], modules, kernel)
-            if payload is not None and 'module' not in payload and duplicates:
+            if duplicates and any('module' not in payload for payload in payloads.values()):
                 detail = '; '.join(f'{name} ({", ".join(owners)})' for name, owners in sorted(duplicates.items()))
                 raise ValueError('legacy prove contract requires a collision-free project: ' + detail)
-            check = data.get('signature_check')
-            if decl is not None and (not isinstance(check, dict) or not isinstance(check.get('passed'), bool)):
+            checks = data.get('signature_checks', {})
+            if not isinstance(checks, dict) or checks.keys() != payloads.keys():
                 raise ValueError('invalid kernel signature check result')
-            if decl is not None and check.get('passed') is True:
+            for decl, payload in payloads.items():
+                check = checks[decl]
+                if not isinstance(check, dict) or not isinstance(check.get('passed'), bool):
+                    raise ValueError('invalid kernel signature check result')
+                if not check['passed']:
+                    continue
                 matches = [row for row in kernel.values() if row['name'] == decl
                            and ('module' not in payload or row['module'] == payload['module'])]
                 if len(matches) != 1 or (check.get('module') is not None and check['module'] != matches[0]['module']):
                     raise ValueError('kernel signature check does not identify the exact owning module')
-            return kernel, check
+            return kernel, checks
         except (OSError, subprocess.TimeoutExpired, IndexError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise ValueError(f'Lean prove contract inspection failed: {type(exc).__name__}') from exc
 
@@ -1509,6 +1525,26 @@ class Contract:
         """Return a kernel assignment check for an exact target and frozen contract."""
         _, check = self.inspect(project_root, decl=decl, contract=contract)
         return check
+
+    def verify_final(self, project_root: Path, declarations: dict) -> None:
+        """Recheck every solved declaration and its proof dependencies in the final build."""
+        from .candidate_review import _kernel_declaration, _unsafe_dependency_closure
+
+        if not declarations:
+            raise ValueError('missing original Prove targets')
+        kernel, checks = self._inspect(project_root, {
+            name: item.get('type_contract') for name, item in declarations.items()
+        })
+        for name, item in declarations.items():
+            check = checks[name]
+            if not check['passed'] or check.get('error'):
+                raise ValueError(f"{name}: {check.get('error') or 'target declaration type changed'}")
+            target = _kernel_declaration(kernel, {**item, 'decl': name})
+            if target is None or target[1].get('sorried') or target[1].get('kind') == 'axiom':
+                raise ValueError(f'{name}: missing or incomplete final declaration')
+            unsafe = _unsafe_dependency_closure(kernel, target[0])
+            if unsafe:
+                raise ValueError(f'{name}: unsafe final dependency {unsafe[0]["name"]}')
 
 
 prove_contract = Contract()
@@ -2030,6 +2066,8 @@ class Runtime:
                         task.result()
                     except asyncio.CancelledError:
                         pass
+                    except _shared_spawn.ProviderLimit:
+                        raise
                     except Exception as exc:
                         self._console.print(f"[red]agent {name} failed: {exc!r}[/red]")
                     del tasks[name]
@@ -2414,11 +2452,17 @@ async def prove(targets, continue_):
             "prove did not reach an approved proven result; inspect the critic and Forum state"
         )
 
+    original = prove_state.load_state(paths.forum)["declarations"]
     if _retrospective_enabled():
         await dispatch([roster.primary], roster, load_prompt("prove/RETROSPECTIVE"),
                        "Distill lessons from this run into the library.",
                        root, mcp, tools_prompt="PROVE_TOOLS", icrl_enabled=False,
                        agent_env_overrides=primary_env)
+    _check_stop(root)
+    try:
+        prove_contract.verify_final(root, original)
+    except ValueError as exc:
+        raise click.ClickException(f"Final Prove check failed: {exc}") from exc
     _check_stop(root)
     mark_done(paths, "prove")
 

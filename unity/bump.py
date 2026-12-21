@@ -3834,8 +3834,10 @@ dependencies."""
                      "lake_args": list(lake_args)}
         self._json(paths.unity / "bump-origin.json", identity)
         self._json(paths.unity / "bump" / "migration.json", migration)
-        self._json(active, {**identity, "status": "ready", "runtime_hashes": config})
+        pointer = {**identity, "status": "preparing", "runtime_hashes": config}
+        self._json(active, pointer)
         self.prepare_environment(target, version, pins, modules=modules, project_scope=project_scope, lake_args=lake_args)
+        self._json(active, {**pointer, "status": "ready"})
         return paths
 
     def resume(self, source_paths: 'Paths', version: 'str | None' = None, pins: 'dict | None' = None, *,
@@ -3851,14 +3853,19 @@ dependencies."""
         target = source / ".unity" / "bump" / run_id / "target"
         identity = {"schema": self.SCHEMA, "run_id": run_id, "source_root": str(source), "project_root": str(source),
                     "target_path": str(target)}
-        if (any(pointer.get(key) != value for key, value in identity.items()) or pointer.get("status") != "ready"
+        if (any(pointer.get(key) != value for key, value in identity.items())
+                or pointer.get("status") not in {"preparing", "ready"}
                 or target.resolve() != target or any(p.is_symlink() for p in (target, *target.parents))):
             raise ValueError("saved Bump workspace is not the exact owned compiler migration")
         paths = self._paths(target)
         origin_path = paths.unity / "bump-origin.json"
         if origin_path.is_symlink() or json.loads(origin_path.read_text()) != identity:
             raise ValueError("Bump origin disagrees with the source pointer")
-        migration = json.loads((paths.unity / "bump" / "migration.json").read_text())
+        migration_path = paths.unity / "bump" / "migration.json"
+        receipt = migration_path.with_name("setup.json")
+        if any(p.is_symlink() for p in (paths.unity, migration_path.parent, migration_path, receipt)):
+            raise ValueError("Bump setup records must belong to the saved target")
+        migration = json.loads(migration_path.read_text())
         if any(migration.get(key) != value for key, value in identity.items()) or migration.get("target_root") != str(target):
             raise ValueError("Bump migration disagrees with workspace ownership")
         if version and self.bump_dependencies.normalize_version(version) != migration["target_version"]:
@@ -3878,7 +3885,21 @@ dependencies."""
             path = paths.unity / name
             if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise ValueError("saved Bump runtime configuration changed: " + name)
-        self.read_setup(paths)
+        # Earlier versions wrote ready before the first setup record. Repeat
+        # unfinished preparation only before the workflow takes ownership.
+        started = (paths.forum / bump_tasks.STATE_FILE).exists()
+        setup = self.read_setup(paths) if started or receipt.exists() else None
+        if not started and (setup is None or setup.get("phase") == "preparing"):
+            if (self._git(target, "rev-parse", "HEAD") != migration["original_commit"]
+                    or self._git(target, "branch", "--show-current") != "unity/" + run_id):
+                raise ValueError("Bump target changed before initial preparation finished")
+            _assert_resume_jobs_closed(target)
+            (paths.unity / "stop-requested").unlink(missing_ok=True)
+            self.prepare_environment(target, migration["target_version"], migration["dependency_pins"],
+                                     modules=migration["modules"], project_scope=migration["project_scope"],
+                                     lake_args=migration["lake_args"])
+        if pointer["status"] == "preparing":
+            self._json(pointer_path, {**pointer, "status": "ready"})
         return paths
 
 
@@ -6908,7 +6929,7 @@ class Controller:
                 await bump_workflow.stop_worker(task, record["interrupt"])
             if not task.done(): continue
             error = task.exception() if not task.cancelled() else None
-            if isinstance(error, bump_workflow.SpawnCleanupError): raise error
+            if isinstance(error, (bump_workflow.SpawnCleanupError, _spawn_core.ProviderLimit)): raise error
             if isinstance(error, bump_workflow.BumpProviderCapacityError): self.record_capacity(author, request["task_id"])
             with bump_tasks.transaction(self.paths.forum) as current:
                 bump_tasks._event(current, "assistance_finished", "controller", task_id=request["task_id"],
@@ -7058,7 +7079,7 @@ class Controller:
             if not task.done():
                 continue
             error = task.exception() if not task.cancelled() else None
-            if isinstance(error, bump_workflow.SpawnCleanupError):
+            if isinstance(error, (bump_workflow.SpawnCleanupError, _spawn_core.ProviderLimit)):
                 raise error
             if isinstance(error, bump_workflow.BumpProviderCapacityError):
                 self.record_capacity(author, record["task_id"])

@@ -14,7 +14,7 @@ from pathlib import Path
 from rich.console import Console
 
 from .config import Agent
-from .core.spawn import ExecutionPolicy
+from .core.spawn import ExecutionPolicy, FailedTurn, ProviderLimit, check_quota, codex_outcome
 from .core import spawn as _spawn_core
 from .core.spawn import (
     _agent_env, _idle_guard, _max_retries, _process_group_wrapper, _retry_sleep, _ts, _write_codex_agents,
@@ -290,6 +290,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                 # stream and assemble the final response from agentMessage items ourselves.
                 usage = None
                 successful = False
+                failed = False
                 failure_detail = ""
                 notifications = (runtime._codex_notifications(handle, codex, idle_timeout, stream_started, pid_file)
                                  if execution_policy else _codex_notifications(handle, codex, idle_timeout, stream_started))
@@ -300,18 +301,10 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                         break
                     method = getattr(note, "method", "") or ""
                     payload = getattr(note, "payload", None)
-                    if execution_policy is not None and method in {"error", "turn/failed"}:
-                        error = getattr(payload, "error", None)
-                        failure_detail = str(getattr(error, "message", None)
-                                             or getattr(payload, "message", None) or failure_detail)[:1000]
                     if method == "turn/completed":
                         turn_finished.set()
-                        if execution_policy is not None:
-                            turn = getattr(payload, "turn", None)
-                            status = getattr(turn, "status", None)
-                            successful = getattr(status, "value", status) == "completed"
-                            error = getattr(turn, "error", None)
-                            failure_detail = str(getattr(error, "message", None) or failure_detail)[:1000]
+                    if method in {"error", "turn/failed", "turn/completed"}:
+                        successful, failed, failure_detail = codex_outcome(method, payload, failure_detail)
                     if method == "item/completed":
                         root = getattr(getattr(payload, "item", None), "root", None)
                         if getattr(root, "type", "") == "agentMessage":
@@ -325,6 +318,9 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                 thread_usage = usage if usage is not None else thread_usage
                 runtime._last_run_stats[agent.name] = {"cost_usd": None, "usage": thread_usage}
                 if execution_policy is None:
+                    if failed and not runtime._stop_requested(cwd) and not (interrupt_event and interrupt_event.is_set()):
+                        raise FailedTurn("Codex turn failed: " + failure_detail)
+                    _spawn_core.require_review_success("Codex", successful)
                     return final
                 if interrupt_task is not None:
                     interrupt_task.cancel()
@@ -344,7 +340,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                 next_prompt = await runtime._completion_feedback(on_normal_completion, final, cwd)
                 if not next_prompt:
                     return final
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ProviderLimit, FailedTurn):
             raise
         except CallbackError as exc:
             raise exc.error
@@ -353,6 +349,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
         except UnsuccessfulTurnError:
             raise
         except Exception as e:
+            check_quota(e)
             if interrupt_event is not None and interrupt_event.is_set():
                 return final
             if runtime._give_up(e, attempt):

@@ -62,6 +62,11 @@ The below subsections will get you quickly started with using any of the command
 
 ### Autoformalize
 
+Use exact excerpts for text sources. Include a distinct excerpt for each labeled claim.
+Unity checks UTF-8 text, explicit line ranges, numbered claims and common LaTeX environments.
+The critic checks the complete inventory, including unnumbered claims and binary documents.
+An older approval without this evidence can require a new run.
+
 First, go to the sources tab and add the documents you want formalized.
 
 Next, go to the agents tab and set up your agent roster. There are some presets you can use to quickly add common agents (e.g. Claude via your Claude Code subscription, GPT via your Codex subscription, OpenRouter API models); if you want to use a model without a preset, you can press the `new` button and fill the fields in yourself. Check [Roster Configuration](#roster-configuration) for more information on how to fill them in yourself.
@@ -169,6 +174,11 @@ provider-backed Formalize run has not yet been validated.
 
 ### Prove
 
+Unity checks the original statements and the project definitions that give them meaning.
+It checks the final proofs again, including dependencies that the task list hides.
+An older contract can lack the original definitions. If this occurs, preserve your work and
+start from the original problem revision to obtain a new contract.
+
 First, go to the agents tab and set up your agent roster. There are some presets you can use to quickly add common agents (e.g. Claude via your Claude Code subscription, GPT via your Codex subscription, OpenRouter API models); if you want to use a model without a preset, you can press the `new` button and fill the fields in yourself. Check [Roster Configuration](#roster-configuration) for more information on how to fill them in yourself.
 Make sure to save your agents before continuing!
 
@@ -179,6 +189,11 @@ Finally, press the settings icon in the top right, and set your max attempts (ho
 When you're ready, hover over the `run` button, press `prove`, and press the `start` button. In the `targets` box, you can put in any specific Lean declarations you want proven (you can also leave it blank and the agents will treat every `sorry` and `axiom` as a target).
 
 ### Solve
+
+Keep supplied documents separate from the generated `PROOF.tex` and agent drafts.
+Solve stops if an output path contains an unknown file or a changed copy of an earlier output.
+It checks the supplied documents on continuation. If publication stopped after approval,
+Solve can restore the missing paper from the checked artifacts.
 
 First, go to the sources tab and add any documents with the problem you're trying to solve or any auxiliary information. If you don't have any documents, it's ok to skip this step!
 
@@ -207,6 +222,10 @@ their files remain preserved, but continuing requires a fresh solve run.
 
 ### Create
 
+Create requires a final specification, a task graph, Lean sources, critic approval and
+a successful build. A stop, a worker error or an exhausted attempt limit leaves the run
+incomplete. The controller checks that the retrospective preserves the reviewed files.
+
 First, go to the agents tab and set up your agent roster. There are some presets you can use to quickly add common agents (e.g. Claude via your Claude Code subscription, GPT via your Codex subscription, OpenRouter API models); if you want to use a model without a preset, you can press the `new` button and fill the fields in yourself. Check [Roster Configuration](#roster-configuration) for more information on how to fill them in yourself.
 Make sure to save your agents before continuing!
 
@@ -217,6 +236,21 @@ Finally, press the settings icon in the top right, and set your max attempts (ho
 When you're ready, hover over the `run` button, press `create`, and press the `start` button.
 
 ### Verify
+
+Verify saves the selected targets, input file hashes and property list in
+`.unity/verify-input.json`. Keep these inputs unchanged when you use `--continue`.
+Read `.unity/verify-approval.json` for the evidence and assumptions for each property.
+
+| Result | Evidence |
+|---|---|
+| `model_proof` | Lean checked a theorem about the model. |
+| `tested` | A model proof and matching results for the recorded test inputs. |
+| `proved` | A model proof and a separate correspondence theorem that the critic reviewed. |
+| `counterexample` | The critic reviewed a witness that contradicts the property. |
+
+Unity does not run the supplied program to obtain these results. It builds the Lean project
+and checks the cited theorems. The critic assesses the connection to the original program.
+Test agreement applies only to the recorded inputs.
 
 First, go to the sources tab and add the code sources you want verified.
 
@@ -230,6 +264,9 @@ Finally, press the settings icon in the top right, and set your max attempts (ho
 Once you're ready, hover over the `run` button, press `verify`, and press the `start` button! In the `targets` box, you can put in specific functions/files from your source code you want verified (you can also leave it blank and the agents will treat everything as a target).
 
 ### Bump
+
+If initial preparation stops, use `unity bump --continue`. Unity checks the saved target,
+Git revision and active jobs before it repeats incomplete setup in the same workspace.
 
 First, go to the agents tab and set up your agent roster. There are some presets you can use to quickly add common agents (e.g. Claude via your Claude Code subscription, GPT via your Codex subscription, OpenRouter API models); if you want to use a model without a preset, you can press the `new` button and fill the fields in yourself. Check [Roster Configuration](#roster-configuration) for more information on how to fill them in yourself.
 Make sure to save your agents before continuing!
@@ -269,6 +306,10 @@ Metric Markdown and custom helper files remain supported; they are not automatic
 
 ## CLI Commands
 
+If Unity must recover work before it removes an agent worktree, it saves a Git reference
+under `refs/unity/recovery/`. Use `git for-each-ref refs/unity/recovery/` to list these
+references. If recovery fails, keep the worktree and inspect the reported error.
+
 | Command | Flags | What it does |
 |---|---|---|
 | `unity autoformalize` | `--continue` | whole paper/book (in `.unity/source/`) → Lean, faithfully |
@@ -300,9 +341,13 @@ Your roster lives in `.unity/agents.yaml` — one entry per agent. The easiest w
 | `model` | the model this agent runs (e.g. `claude-opus-4-6`, `gpt-5.5-codex`, `qwen/qwen3-coder:free`) |
 | `backend` | which API the agent speaks: `anthropic` (Claude Code runtime) or `openai` (Codex runtime) |
 | `primary` | `true` marks this agent as the primary (defaults to the first agent) |
-| `budget` | USD cap for this agent per run (optional; only enforced on the `anthropic` backend) |
+| `budget` | Optional USD limit for each named Claude agent in a pipeline run (`anthropic` or `claude_code`). |
 | `base_url` | a custom endpoint, for providers like OpenRouter, FreeInference, or a self-hosted vLLM server (optional) |
 | `api_key` / `auth_token` | credentials for the model (optional — see below); `${VAR}` references resolve from your environment or `.unity/.env` |
+
+Unity gives each Claude session the remaining allowance for that agent. It uses the costs that the SDK reports, including costs for failed turns. The SDK can finish a turn above the limit. Unity blocks further calls when the agent uses its allowance.
+
+`--continue` reuses the costs in `.unity/logs/<command>-budget.json`. A fresh run starts a new cost record on its first budgeted call. For older runs without this record, Unity can only count new charges. If an interruption leaves a charge unknown, Unity blocks the next call for that agent. Check the provider account before starting a new run.
 
 The **primary** agent leads the run: it prepares context on continuations, acts as the critic, merges consensus results, and writes the retrospective — so make it your strongest model.
 

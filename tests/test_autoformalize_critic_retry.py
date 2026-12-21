@@ -31,6 +31,10 @@ class AutoformalizeCriticRetryTests(unittest.IsolatedAsyncioTestCase):
         self.fixture.accept("beta")
         with state.transaction(self.forum) as current:
             current["problem_sha256"] = hashlib.sha256(self.paths.unity_md.read_bytes()).hexdigest()
+            text = current["formalization"]["spec"]["anchors"][0]["excerpt"]
+            artifact = command.artifacts.store_text(self.paths.artifacts, text, kind="source")
+            current["input_source"]["source_refs"][0].update(
+                artifact_id=artifact["artifact_id"], sha256=artifact["sha256"])
         self.calls = []
         self.ada = SimpleNamespace(name="Ada", is_primary=True)
         self.bert = SimpleNamespace(name="Bert", is_primary=False)
@@ -101,6 +105,16 @@ class AutoformalizeCriticRetryTests(unittest.IsolatedAsyncioTestCase):
             result = await CliRunner().invoke(command.command, ["--continue"])
         retrospective.assert_not_called()
         return result, done, formal
+
+    async def test_missing_source_artifact_blocks_review_on_continuation(self):
+        with state.transaction(self.forum) as current:
+            del current["input_source"]["source_refs"][0]["artifact_id"]
+        result, done, formal = await self.invoke()
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("no saved artifact", result.output)
+        self.assertEqual(self.calls, [])
+        done.assert_not_called()
+        formal.assert_not_called()
 
     async def test_missing_verdict_retries_then_approval_completes(self):
         result, done, formal = await self.invoke(["missing", "approved"])

@@ -13,6 +13,19 @@ from unity.prove import prove_contract, prove_state
 
 
 class ProveDiscoveryTests(unittest.TestCase):
+    def test_continuation_keeps_the_original_goal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dag = root / 'dag.json'
+            for value in ['original', 'edited']:
+                dag.write_text(json.dumps({'chunks': [{
+                    'lean_decl': 'target', 'type_contract': {'sha256': value},
+                }]}))
+                state = prove_state.initialize_from_dag(root, dag, value)
+                self.assertEqual(state['declarations']['target']['type_contract'], {'sha256': 'original'})
+            fresh = prove_state.initialize_from_dag(root, dag, 'edited', reset=True)
+            self.assertEqual(fresh['declarations']['target']['type_contract'], {'sha256': 'edited'})
+
     def test_failed_build_does_not_inspect_stale_oleans(self):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(blueprint.subprocess, 'run', return_value=SimpleNamespace(returncode=1)), \
@@ -112,6 +125,43 @@ end Fixture
         finally:
             (self.root / 'Fixture.lean').write_text(original)
             self.build()
+
+
+class ProveNewKernelApiTests(unittest.TestCase):
+    def test_checked_assignment_on_lean_434(self):
+        toolchain = Path.home() / '.elan/toolchains/leanprover--lean4---v4.34.1/bin'
+        if not (toolchain / 'lake').is_file():
+            self.skipTest('Lean 4.34.1 toolchain is not installed')
+        with tempfile.TemporaryDirectory(prefix='unity-prove-new-kernel-') as tmp, \
+             patch.dict(os.environ, {'PATH': str(toolchain) + os.pathsep + os.environ.get('PATH', '')}):
+            root = Path(tmp)
+            (root / 'lean-toolchain').write_text('leanprover/lean4:v4.34.1\n')
+            (root / 'lakefile.toml').write_text(
+                'name = "NewKernelFixture"\ndefaultTargets = ["NewKernelFixture"]\n'
+                '[[lean_lib]]\nname = "NewKernelFixture"\n'
+            )
+            source = root / 'NewKernelFixture.lean'
+            def write_goal(number, statement, proof):
+                source.write_text(f'def bound : Nat := {number}\ndef wrap := bound\n'
+                                  f'theorem target (n : Nat) : {statement} := by {proof}\n')
+
+            goal = 'n + wrap = n + wrap'
+            write_goal(2, goal, 'sorry')
+            dag = blueprint.build_prove_dag(root, root / '.unity')
+            contract = dag['chunks'][0]['type_contract']
+            declarations = {'target': {'file': source.name, 'type_contract': contract}}
+            for number, statement, proof, expected in [
+                (2, goal, 'rfl', True),
+                (2, goal + ' ∧ True', 'exact ⟨rfl, trivial⟩', False),
+                (1, goal, 'rfl', False),
+            ]:
+                with self.subTest(statement=statement, number=number):
+                    write_goal(number, statement, proof)
+                    if expected:
+                        prove_contract.verify_final(root, declarations)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'target: .*changed'):
+                            prove_contract.verify_final(root, declarations)
 
 
 if __name__ == '__main__':

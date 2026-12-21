@@ -86,6 +86,12 @@ An adopted representation alone
 is neither a completed proof nor source approval. A verified implementation can still be unfaithful;
 reject its correspondence with precise evidence without claiming that its kernel check failed.
 
+Read each original document independently. List its claims before you compare the list with
+the plan. Include unnumbered claims, images, tables and PDF pages. For each source reference,
+record all checked anchor IDs, including references and exclusions. Explain how the inventory
+matches the requested scope. List any missing claims. If you cannot inspect a source or a
+claim is missing, withhold approval and identify the required correction.
+
 Submit one structured verdict with `submit_formalization_verdict`. Use `approved` only with a passed
 current machine snapshot and only if all in-scope
 requirements are completely and faithfully formalized. Use `lean_reopen` with exact task IDs and evidence
@@ -95,6 +101,13 @@ the exact `snapshot_id` from the brief and `requirements`, for example:
 ```json
 {
   "snapshot_id": "<current snapshot ID>",
+  "source_coverage": {
+    "source:paper.tex": {
+      "checked_anchor_ids": ["A1", "A2"],
+      "missing_claims": [],
+      "rationale": "I checked both results and the boundary case in the appendix."
+    }
+  },
   "scope_rationale": "Why the selected targets, references and exclusions match the actual requested scope",
   "requirements": [
     {

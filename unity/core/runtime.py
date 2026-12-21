@@ -19,6 +19,8 @@ from copy import deepcopy
 from pathlib import Path
 from threading import Event
 
+from .spawn import ProviderLimit
+
 
 async def _cancel(
     hooks, jobs,
@@ -1512,6 +1514,8 @@ class Runtime:
                 except asyncio.CancelledError:
                     pass
                 except cleanup_error:
+                    raise
+                except ProviderLimit:
                     raise
                 except Exception as exc:
                     self._console.print(f"[red]worker {name} failed: {exc!r}[/red]")

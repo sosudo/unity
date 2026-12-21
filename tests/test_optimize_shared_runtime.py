@@ -170,7 +170,7 @@ class SharedExecutionAdapterTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
-    async def test_codex_default_failed_status_and_sdk_options_are_unchanged(self):
+    async def test_codex_rejects_failed_status_and_keeps_the_sdk_options(self):
         clients, events = [], []
         class Handle:
             async def stream(self):
@@ -200,8 +200,8 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(spawn, "_stop_requested", return_value=False), \
                 patch.object(spawn, "_log"), \
                 patch.object(spawn, "_terminate_process_group", new_callable=AsyncMock) as cleanup:
-            result = await spawn.codex_spawner(agent("codex"), "system", "task", Path("/fixture"), {})
-        self.assertEqual(result, "partial result")
+            with self.assertRaisesRegex(spawn.FailedTurn, "fixture failure"):
+                await spawn.codex_spawner(agent("codex"), "system", "task", Path("/fixture"), {})
         self.assertEqual(len(clients), 1)
         self.assertEqual(vars(clients[0].config), {
             "cwd": "/fixture", "env": {"ONLY": "fixture"}, "codex_bin": "/fixture/codex"})
@@ -288,7 +288,7 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(events.index("transport close"), events.index("stream closed"))
         self.assertLess(events.index("stream closed"), events.index("group cleanup"))
 
-    async def test_claude_default_sdk_options_and_result_semantics_are_unchanged(self):
+    async def test_claude_rejects_error_results_and_keeps_the_sdk_options(self):
         import claude_agent_sdk
         captured = []
         closed = []
@@ -309,9 +309,9 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(spawn, "_stop_requested", return_value=False), \
                 patch.object(spawn, "_log"), \
                 patch.object(spawn, "_terminate_process_group", new_callable=AsyncMock):
-            result = await spawn.claude_spawner(agent(), "system", "task", Path("/fixture"), {},
-                                               permission="bypassPermissions")
-        self.assertEqual(result, "original result")
+            with self.assertRaisesRegex(spawn.FailedTurn, "Claude"):
+                await spawn.claude_spawner(agent(), "system", "task", Path("/fixture"), {},
+                                           permission="bypassPermissions")
         options = query.call_args.kwargs["options"]
         self.assertEqual(options.system_prompt, "system")
         self.assertEqual(options.env, {"ONLY": "fixture"})

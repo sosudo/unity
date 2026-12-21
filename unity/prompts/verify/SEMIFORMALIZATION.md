@@ -25,10 +25,14 @@ Write the chunks to `.unity/dag.json`, each declaring the chunk ids it depends o
   "chunks": [
     {"id": "chunk-1", "title": "...", "summary": "...", "dependencies": [], "status": "pending"},
     {"id": "chunk-2", "title": "...", "summary": "...", "dependencies": ["chunk-1"], "status": "pending",
-     "statement": "<Lean signature / spec / property>", "type": "definition | theorem | ..."}
+     "statement": "<Lean signature / spec / property>", "type": "property", "source_files": ["src/main.c"]}
   ]
 }
-Required per chunk: `id`, `title`, `summary`, `dependencies`, `status`. Optional: `statement`, `type`.
+Give each requested property a separate ID, an exact summary, `type` equal to `property`,
+and a nonempty list of `source_files` relative to `.unity/source/`. Use `helper` for
+intermediate facts. Unity also checks chunks of type `theorem` as properties.
+Keep the ID, summary and files of each requested property unchanged after this phase.
+Check the scope and file names in `.unity/verify-input.json`. Do not run supplied programs.
 Do not hand-write a topological ordering — the system toposorts the DAG. Axle's `extract_decls` can help
 when the source is already Lean or close to it.
 

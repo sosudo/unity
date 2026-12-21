@@ -135,6 +135,77 @@ class ProveModuleIdentityTests(unittest.TestCase):
         self.assertIn('Left', message)
         self.assertIn('Right', message)
 
+    def test_proof_review_traces_hidden_helpers_but_discovery_omits_them(self):
+        self.write('Left', 'axiom _assumed : True\n'
+                   'theorem proof_gap : True := by sorry\n'
+                   'theorem eq_helper : True ∧ True := ⟨_assumed, proof_gap⟩\n')
+        self.write('Right', 'theorem eq_helper : True ∧ True := ⟨trivial, trivial⟩\n')
+        self.write('Main', 'import Left\ntheorem unique_target : True := by sorry\n')
+        dag = blueprint.build_prove_dag(self.root, self.unity)
+        self.assertEqual([c['lean_decl'] for c in dag['chunks']], ['unique_target'])
+        declaration = {'decl': 'unique_target', 'file': 'Main.lean',
+                       'type_contract': dag['chunks'][0]['type_contract']}
+        for module, expected in [('Left', 'failed'), ('Right', 'passed')]:
+            with self.subTest(module=module):
+                self.write('Main', f'import {module}\ntheorem unique_target : True := eq_helper.1\n')
+                with patch.object(prove_contract, 'scan_git_sources', return_value=[]):
+                    review = candidate_review.review_candidate(
+                        self.root, {}, declaration, base_main_sha='fixture', candidate_diff='')
+                self.assertEqual(review['status'], expected, review)
+                self.assertEqual({row['name'] for row in review['unsafe_dependencies']},
+                                 {'_assumed', 'proof_gap'} if module == 'Left' else set())
+
+    def test_same_module_definition_cannot_change_the_original_goal(self):
+        self.write('Left', 'def bound : Nat := 2\n')
+        target = ('import Left\ndef _wrapper : Nat := bound\n'
+                  'theorem unique_target : _wrapper = 1 := by sorry\n')
+        self.write('Main', target)
+        kernel, _ = prove_contract.inspect(self.root)
+        contract = self.contract(kernel)
+        self.assertTrue(prove_contract.check_signature(self.root, 'unique_target', contract)['passed'])
+        legacy = prove_contract.freeze_contract(
+            {k: v for k, v in contract.items() if k not in {'bindings', 'sha256'}}, 'unique_target')
+        self.assert_signature_rejected('unique_target', legacy)
+        changed = copy.deepcopy(contract)
+        changed['bindings'][0]['value'] = None
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            prove_contract._validate(changed, 'unique_target')
+        self.write('Left', 'def bound : Nat := 1\n')
+        self.write('Main', target.replace('by sorry', 'by rfl'))
+        check = prove_contract.check_signature(self.root, 'unique_target', contract)
+        self.assertIs(check['passed'], False, check)
+
+    def test_equivalent_binder_changes_and_independent_edits_are_permitted(self):
+        self.write('Main', 'def idNat (x : Nat) := x\n'
+                   'def other := 7\ntheorem unique_target : idNat 7 = 7 := by sorry\n')
+        kernel, _ = prove_contract.inspect(self.root)
+        contract = self.contract(kernel)
+        self.write('Main', 'def idNat (y : Nat) := y\n'
+                   'def other := 9\ntheorem unique_target : idNat 7 = 7 := by rfl\n')
+        self.assertTrue(prove_contract.check_signature(self.root, 'unique_target', contract)['passed'])
+
+    def test_final_build_checks_all_targets_after_other_proofs_change(self):
+        self.write('Left', 'def first : Nat := by sorry\n')
+        self.write('Main', 'import Left\ntheorem last : first = first := by sorry\n')
+        dag = blueprint.build_prove_dag(self.root, self.unity)
+        declarations = {c['lean_decl']: {'file': c['lean_file'], 'type_contract': c['type_contract']}
+                        for c in dag['chunks']}
+        self.assertEqual(set(declarations), {'first', 'last'})
+        self.write('Left', 'def first : Nat := 42\n')
+        self.write('Main', 'import Left\ntheorem last : first = first := rfl\n')
+        prove_contract.verify_final(self.root, declarations)
+        self.write('Left', 'def first : Nat := by sorry\n')
+        with self.assertRaisesRegex(ValueError, 'first'):
+            prove_contract.verify_final(self.root, declarations)
+        self.write('Left', 'def first : Nat := 42\n')
+        self.write('Main', 'import Left\naxiom proof_gap : first = first\n'
+                   'theorem last : first = first := proof_gap\n')
+        with self.assertRaisesRegex(ValueError, 'last.*proof_gap'):
+            prove_contract.verify_final(self.root, declarations)
+        self.write('Main', 'import Left\ntheorem last : True := trivial\n')
+        with self.assertRaisesRegex(ValueError, 'last.*type changed'):
+            prove_contract.verify_final(self.root, declarations)
+
     def test_frozen_contract_rejects_target_moved_to_another_module(self):
         target = 'theorem unique_target : True := by trivial\n'
         self.write('Main', target)

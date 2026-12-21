@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from itertools import accumulate
 from pathlib import Path
 from threading import Event
 from typing import TypedDict
@@ -52,11 +54,79 @@ class RepairReview(_representation_core.RepairReview):
     """Independent evidence about one explicitly recorded source repair."""
 
 
+class SourceReview(_representation_core.Review):
+    """Record the critic's independent check of one supplied document."""
+
+    checked_anchor_ids: list[str]
+    missing_claims: list[str]
+    rationale: str = Field(min_length=1)
+
+
 class SemanticReview(_representation_core.SemanticReview):
     """Evidence bound to one controller-verified source and kernel snapshot."""
 
     requirements: list[RequirementReview]
     repair_reviews: list[RepairReview] = Field(default_factory=list)
+    source_coverage: dict[str, SourceReview] = Field(default_factory=dict)
+
+
+_CLAIM = r"(?:theorem|lemma|corollary|proposition|definition|conjecture|claim|axiom)"
+_LABEL = re.compile(
+    rf"(?im)^[ \t]*(?:\#{{1,6}}\s+)?(?:\*\*|__)?{_CLAIM}[ \t]+(?:\d+(?:\.\d+)*[a-z]?|[a-z])"
+    rf"(?=[.:)\]*\s_-]|$)|\\begin\s*\{{{_CLAIM}\*?\}}"
+)
+
+
+def _check_anchors(paths, source, plan):
+    """Check text excerpts and locate labeled claims independently of the plan."""
+    for row in source["source_refs"]:
+        ref = row["ref_id"]
+        if not row.get("artifact_id"):
+            raise ValueError(f"{ref} has no saved artifact")
+        payload = artifacts.artifact_bytes(paths.artifacts, row["artifact_id"])
+        if hashlib.sha256(payload).hexdigest() != row["sha256"]:
+            raise ValueError(f"Source artifact changed: {ref}")
+        if not payload.strip() or payload.startswith(b"%PDF-") or b"\0" in payload:
+            continue  # The critic checks images, PDF files and other binary sources.
+        try:
+            text = payload.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            continue
+        if row["path"].lower().endswith((".tex", ".latex")):
+            text = re.sub(r"(?m)(?<!\\)%.*$", "", text)
+        anchors = [a for a in plan["anchors"] if a["source_ref"] == ref]
+        body = " ".join(text.split())
+        excerpts = []
+        lines = text.splitlines(keepends=True)
+        offsets = list(accumulate(map(len, lines), initial=0))
+        for anchor in anchors:
+            excerpt = " ".join(anchor["excerpt"].split())
+            if not excerpt or excerpt not in body:
+                raise ValueError(f"{ref}: anchor {anchor['id']} needs an exact source excerpt")
+            location = re.fullmatch(r"(?i)(?:lines?\s+|L)(\d+)(?:\s*[-–]\s*L?(\d+))?", anchor["location"])
+            if location:
+                first, last = int(location[1]), int(location[2] or location[1])
+                if not 1 <= first <= last <= len(lines) or excerpt not in " ".join(
+                        "".join(lines[first - 1:last]).split()):
+                    raise ValueError(f"{ref}: excerpt for {anchor['id']} is outside its line range")
+            if body.count(excerpt) == 1:
+                excerpts.append((excerpt, None))
+            elif location and first == last and lines[first - 1].count(excerpt) == 1:
+                # Distinct claims can contain the same text. Bind each copy to its line.
+                excerpts.append((excerpt, offsets[first - 1] + lines[first - 1].index(excerpt)))
+        labels = list(_LABEL.finditer(text))
+        for index, label in enumerate(labels):
+            end = labels[index + 1].start() if index + 1 < len(labels) else len(text)
+            if label.group().startswith("\\begin"):
+                closing = text.find("\\end{" + label.group().split("{")[1], label.end())
+                if closing >= 0:
+                    end = min(end, closing)
+            claim = " ".join(text[label.start():end].split())
+            # One short excerpt must not account for several distinct claims.
+            if not any(excerpt in claim and (pos is None or label.start() <= pos < end)
+                       for excerpt, pos in excerpts):
+                raise ValueError(f"{ref}: add a unique excerpt for {label.group().strip()} "
+                                 "as a target, reference or explicit exclusion")
 
 
 class RepresentationRepairRequest(_representation_core.RepresentationRepairRequest):
@@ -151,6 +221,21 @@ transaction."""
 
     def load_state(self, forum_dir: 'Path') -> 'dict':
         return self._read_unlocked(Path(forum_dir))
+
+    def _validate_semantic_review(self, state, review, *, approved, author=""):
+        """Require an independent source inventory before final approval."""
+        super()._validate_semantic_review(state, review, approved=approved, author=author)
+        if not approved:
+            return
+        coverage = review["source_coverage"]
+        if set(coverage) != self.source_refs(state):
+            raise ValueError("source_coverage must include every supplied document")
+        anchors = state["formalization"]["spec"]["anchors"]
+        for ref, row in coverage.items():
+            expected = sorted(a["id"] for a in anchors if a["source_ref"] == ref)
+            if (sorted(row["checked_anchor_ids"]) != expected or row["missing_claims"]
+                    or not row["rationale"].strip()):
+                raise ValueError(f"Review all anchors and resolve missing claims in {ref}")
 
     def initialize_source(self, forum_dir: 'Path', problem_sha256: 'str', main_sha: 'str',
                           source: 'dict', *, reset: 'bool' = False) -> 'dict':
@@ -270,6 +355,17 @@ class Contract(_contract_core.SourceContract):
     AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
     _EXCLUDED = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
     _CONFIGS = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
+
+    def prepare_source_contract(self, paths, dag: 'dict', *, state: 'dict | None' = None,
+                                environment: 'dict | None' = None, main_sha: 'str | None' = None) -> 'dict':
+        """Reject missing claims while the chunker can still correct the plan."""
+        if state is None:
+            state = self.state.load_state(paths.forum)
+        contract = super().prepare_source_contract(
+            paths, dag, state=state, environment=environment, main_sha=main_sha,
+        )
+        _check_anchors(paths, self.state.formal_source(state), contract["spec"])
+        return contract
 
     def policy_hash(self) -> 'str':
         """Bind reuse to the current autoformalize checking implementation."""
@@ -687,6 +783,17 @@ async def autoformalize(continue_):
             "Original sources and historical artifacts are preserved."
         )
     source = _command_core.source_input(_hooks, paths, previous, fresh)
+    if not fresh and previous["phase"] != "chunking":
+        try:
+            formal = previous["formalization"]
+            _check_anchors(paths, source, formal["spec"])
+            if previous["phase"] == "complete":
+                verdict = next((v for v in previous["critic_verdicts"]
+                                if v["verdict_id"] == formal["accepted_verdict_id"]), None)
+                if not verdict or not verdict["review"].get("source_coverage"):
+                    raise ValueError("The previous approval lacks an independent source inventory")
+        except (KeyError, ValueError, OSError) as exc:
+            raise click.ClickException(f"{exc}. Check the saved sources or start a fresh run.") from exc
     roster = _command_core.command_roster(_hooks, autoformalize_state, paths)
     if not fresh:
         _command_core.recover_sources(_hooks, autoformalize_jobs, autoformalize_state, paths, root)

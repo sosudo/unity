@@ -70,7 +70,7 @@ def _kernel_declaration(kernel: dict, declaration: dict) -> tuple[str, dict] | N
 def _unsafe_dependency_closure(kernel: dict, target: str) -> list[dict]:
     """Return project-owned sorry/axiom dependencies reachable from the target."""
     unsafe = []
-    seen = set()
+    seen = {target}
     pending = list(kernel.get(target, {}).get("deps", []))
     while pending:
         name = pending.pop()
@@ -79,6 +79,7 @@ def _unsafe_dependency_closure(kernel: dict, target: str) -> list[dict]:
         seen.add(name)
         row = kernel.get(name)
         if not row:
+            unsafe.append({"name": name, "kind": "missing", "sorried": False})
             continue
         if row.get("sorried") or row.get("kind") == "axiom":
             unsafe.append({
@@ -158,7 +159,9 @@ def review_candidate(
         _unsafe_dependency_closure(kernel, kernel_target[0])
         if kernel_available and kernel_target else []
     )
-    if unsafe_dependencies:
+    if any(row["kind"] == "missing" for row in unsafe_dependencies):
+        issues.append("target has an unresolved project dependency")
+    if any(row["kind"] != "missing" for row in unsafe_dependencies):
         issues.append("target depends on project-owned sorry/axiom declarations")
 
     status = "passed" if not issues else "failed"

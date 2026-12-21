@@ -89,6 +89,12 @@ def machine_snapshot(state, report=None):
 def semantic_evidence(state):
     return {"snapshot_id": state["formalization"]["review_snapshot"]["snapshot_id"],
             "scope_rationale": "The review covers the supplied source and its arguments.",
+            "source_coverage": {
+                ref["ref_id"]: {"checked_anchor_ids": [
+                    a["id"] for a in state["formalization"]["spec"]["anchors"]
+                    if a["source_ref"] == ref["ref_id"]],
+                    "missing_claims": [], "rationale": "I checked the complete document."}
+                for ref in state["input_source"]["source_refs"]},
             "requirements": [{"requirement_id": req["id"], "status": "pass",
                 "declarations": [output["declaration"] for key in req["tasks"]
                                  for output in (state["formal_tasks"][key].get("outputs") or
@@ -671,6 +677,67 @@ class ManifestRepairCriticTests(ManifestStateFixture):
         with state.transaction(self.forum) as current:
             current["formalization"]["contract"]["version"] = 2
         self.assert_atomic_rejection(self.verdict)
+
+
+class SuppliedClaimTests(unittest.TestCase):
+    """Check source coverage against the supplied bytes before proof development."""
+
+    def setUp(self):
+        from unity.config import Paths
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.paths = autoformalize_spec.autoformalize_paths(Paths.from_unity_dir(Path(folder) / ".unity"))
+        self.source = self.paths.unity / "source"
+        self.source.mkdir(parents=True)
+        self.first = "Theorem 1. All natural numbers equal themselves."
+        self.second = "Lemma 2. Zero is a natural number."
+
+    def prepare(self, text, excerpt, exclude=None, name="notes.md"):
+        file = self.source / name
+        file.write_text(text)
+        supplied = autoformalize_spec.snapshot_sources(self.paths)
+        current = state.initialize_source(self.paths.forum, "a" * 64, "b" * 40, supplied, reset=True)
+        ref = supplied["source_refs"][0]["ref_id"]
+        dag = informal_dag(supplied, [{"id": "one", "lean_decl": "X.one", "source_components": [ref]}])
+        dag["spec"]["anchors"][0].update(location="line 1", excerpt=excerpt)
+        if exclude:
+            dag["spec"]["anchors"].append({"id": "excluded", "source_ref": ref,
+                                            "location": "line 2", "excerpt": exclude})
+            dag["spec"]["scope"]["excluded"].append({"anchor_ids": ["excluded"], "reason": "Outside scope."})
+        return contract.prepare_source_contract(
+            self.paths, dag, state=current, environment={}, main_sha="b" * 40,
+        )
+
+    def test_fabricated_excerpt_cannot_pass(self):
+        with self.assertRaisesRegex(ValueError, "excerpt"):
+            self.prepare(self.first, "A claim that never occurs in the source.")
+
+    def test_omitted_claim_in_same_document_cannot_pass(self):
+        with self.assertRaisesRegex(ValueError, "Lemma 2"):
+            self.prepare(self.first + "\n" + self.second, self.first)
+
+    def test_explicit_exclusion_and_line_wrap_are_valid(self):
+        self.prepare(self.first + "\n" + self.second, self.first.replace("natural ", "natural\n"), self.second)
+
+    def test_omitted_tex_claim_cannot_pass(self):
+        text = r"\begin{theorem}First.\end{theorem}" + "\n" + r"\begin{lemma}Second.\end{lemma}"
+        with self.assertRaisesRegex(ValueError, "lemma"):
+            self.prepare(text, "First.", name="paper.tex")
+
+    def test_tex_comments_and_text_after_an_environment_cannot_cover_a_claim(self):
+        text = r"\begin{theorem}First.\end{theorem} Thanks. % Comment."
+        for excerpt in ("Thanks.", "Comment."):
+            with self.subTest(excerpt=excerpt), self.assertRaises(ValueError):
+                self.prepare(text, excerpt, name="paper.tex")
+
+    def test_excerpts_must_match_the_reported_lines(self):
+        with self.assertRaisesRegex(ValueError, "line range"):
+            self.prepare("Preface.\n" + self.first, self.first)
+
+    def test_repeated_excerpt_needs_a_separate_anchor_for_each_claim(self):
+        text = "Theorem 1. True.\nLemma 2. True."
+        with self.assertRaisesRegex(ValueError, "Lemma 2"):
+            self.prepare(text, "True.")
+        self.prepare(text, "True.", "True.")
 
 
 if __name__ == "__main__":

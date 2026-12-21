@@ -103,6 +103,7 @@ class ProveLaunchBindingTests(unittest.IsolatedAsyncioTestCase):
                 for name, replacement in replacements.items():
                     stack.enter_context(patch.object(prove_command, name, replacement))
                 stack.enter_context(patch.object(prove_command, 'dispatch', new=AsyncMock(side_effect=primary)))
+                final = stack.enter_context(patch.object(prove_command.prove_contract, 'verify_final'))
                 stack.enter_context(patch.object(prove_runtime, 'spawn', side_effect=worker))
                 stack.enter_context(patch.object(prove_runtime, 'load_prompt', lambda n: n))
                 stack.enter_context(patch.object(prove_runtime, '_preamble', lambda *a, **k: ''))
@@ -114,6 +115,7 @@ class ProveLaunchBindingTests(unittest.IsolatedAsyncioTestCase):
                     'UNITY_PROVE_CODEX_REASONING_EFFORT': '{"Terra1":"high","Luna1":"medium"}',
                 }))
                 await prove_command.prove.callback(targets='All', continue_=False)
+            final.assert_called_once()
             self.assertEqual({name for name, _, _ in launches}, {'Terra1', 'Luna1'})
             for name, cwd, mapping in launches:
                 self.assertEqual(cwd, root / '.worktrees' / name)

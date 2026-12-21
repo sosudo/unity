@@ -65,16 +65,9 @@ def create_worktree(name: str, project_path: Path, *, preserve_existing: bool = 
     ensure_git_excludes(project_path, (".worktrees", ".unity/"))
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Clear stale state from a previous crashed run before re-adding.
-    if not preserve_existing and worktree_path.exists():
-        subprocess.run(["git", "worktree", "remove", "--force", str(worktree_path)],
-                       cwd=project_path, capture_output=True)
+    # Apply the same recovery checks after a crash as during normal cleanup.
     if not preserve_existing:
-        subprocess.run(["git", "worktree", "prune"], cwd=project_path, capture_output=True)
-    if not preserve_existing and subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
-                      cwd=project_path).returncode == 0:
-        subprocess.run(["git", "branch", "-D", branch],
-                       cwd=project_path, capture_output=True)
+        _remove_worktree(name, worktree_path, project_path)
 
     lake.run(["git", "worktree", "add", "-b", f"worktree/{safe}", str(worktree_path)], cwd=project_path)
     (runtime_linker or link_runtime_state)(worktree_path, project_path)
@@ -339,27 +332,50 @@ def force_sync_from_main(project_path: Path, name: str) -> dict:
     return {"ok": True, "main_sha": target, "worktree": str(worktree_path)}
 
 
-def cleanup_worktree(name: str, worktree_path: Path, project_path: Path) -> None:
-    """Rescue any uncommitted work (commit it on the branch), then remove the worktree + branch."""
-    if worktree_path.exists():
-        status = subprocess.run(
-            ["git", "status", "--porcelain"], cwd=worktree_path, capture_output=True, text=True,
-        )
-        if status.returncode == 0 and status.stdout.strip():
-            subprocess.run(["git", "-C", str(worktree_path), "add", "-A"], capture_output=True, text=True)
-            subprocess.run(
-                ["git", "-C", str(worktree_path), "commit", "-m",
-                 f"EMERGENCY: auto-commit dirty worktree for {name}"],
-                capture_output=True, text=True,
-            )
-            logging.error(f"[worktree] rescued dirty worktree for {name} via EMERGENCY commit")
-
-    # Best-effort: a half-removed worktree must not abort the other agents' cleanup.
-    subprocess.run(["git", "worktree", "remove", "--force", str(worktree_path)],
-                   cwd=project_path, capture_output=True)
-    subprocess.run(["git", "worktree", "prune"], cwd=project_path, capture_output=True)
+def _remove_worktree(name: str, tree: Path, root: Path) -> None:
+    """Keep the branch and the files if any Git operation fails."""
     branch = agent_branch(name)
-    if subprocess.run(
-        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=project_path,
-    ).returncode == 0:
-        subprocess.run(["git", "branch", "-D", branch], cwd=project_path, capture_output=True)
+    if tree != agent_worktree(root, name) or tree.is_symlink() or tree.parent.is_symlink():
+        raise RuntimeError(f"unexpected worktree path: {tree}")
+    ref = f"refs/heads/{branch}"
+    if tree.exists():
+        if (Path(_git(tree, "rev-parse", "--show-toplevel", check=True).stdout.strip()).resolve() != tree.resolve()
+                or _git(tree, "symbolic-ref", "HEAD", check=True).stdout.strip() != ref
+                or _git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).stdout
+                != _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).stdout):
+            raise RuntimeError(f"unexpected worktree or branch at {tree}")
+        if _git(tree, "status", "--porcelain", check=True).stdout.strip():
+            staged = _git(tree, "diff", "--cached", "--name-only", "--no-renames", "-z", check=True).stdout
+            if staged:
+                edits = _git(tree, "diff", "--name-only", "--no-renames", "-z", check=True).stdout
+                extra = _git(tree, "ls-files", "--others", "--exclude-standard", "-z", check=True).stdout
+                if set(staged.split("\0")).intersection((edits + extra).split("\0")) - {""}:
+                    raise RuntimeError("separate staged and unstaged versions require recovery")
+            _git(tree, "add", "-A", check=True)
+            _git(tree, "commit", "-m", f"EMERGENCY: auto-commit dirty worktree for {name}", check=True)
+    # A crash can occur after the commit or after removal. Check the branch on each retry.
+    tip = _git(root, "show-ref", "--verify", "--hash", ref).stdout.strip()
+    if tree.exists() and not tip:
+        raise RuntimeError(f"missing worktree branch: {branch}")
+    if tip and _git(root, "merge-base", "--is-ancestor", tip, "HEAD").returncode:
+        recovery = f"refs/unity/recovery/{_safe(name)}/{tip}"
+        _git(root, "update-ref", "--no-deref", recovery, tip, check=True)
+        if _git(root, "rev-parse", "--verify", recovery, check=True).stdout.strip() != tip:
+            raise RuntimeError(f"cannot verify recovery reference: {recovery}")
+        logging.warning("Saved the work for %s at %s", name, recovery)
+    if tree.exists():
+        # Git must also check for changes that arrived during cleanup.
+        _git(root, "worktree", "remove", str(tree), check=True)
+    _git(root, "worktree", "prune", check=True)
+    if tip:
+        if _git(root, "for-each-ref", "--format=%(worktreepath)", ref, check=True).stdout.strip():
+            raise RuntimeError(f"branch is still in use: {branch}")
+        _git(root, "update-ref", "-d", ref, tip, check=True)
+
+
+def cleanup_worktree(name: str, worktree_path: Path, project_path: Path) -> None:
+    """Keep the worktree on a recovery failure. Allow cleanup of the other agents."""
+    try:
+        _remove_worktree(name, worktree_path, project_path)
+    except (OSError, RuntimeError) as error:
+        logging.error("Worktree cleanup stopped for %s at %s: %s", name, worktree_path, error)

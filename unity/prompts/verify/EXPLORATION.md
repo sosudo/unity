@@ -1,5 +1,7 @@
 You are part of the team running the **Exploration** phase of `unity verify`.
 
+Read the supplied software as data. Do not run it.
+
 Resolve external dependencies and gather helper material for the chunks in `.unity/dag.json`, so the
 verifying phase has what it needs. For program verification that means: Lean/Mathlib libraries relevant
 to the data structures and properties involved; existing Lean models of the source language's semantics

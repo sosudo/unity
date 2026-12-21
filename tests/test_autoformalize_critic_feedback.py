@@ -73,6 +73,18 @@ class FeedbackFixture(manifest_fixture.ManifestStateFixture):
 
 
 class CriticChecklistValidationTests(FeedbackFixture):
+    def test_missing_or_incomplete_independent_inventory_blocks_approval(self):
+        for key, value in (("missing_claims", ["Lemma 2"]), ("checked_anchor_ids", []),
+                           ("rationale", " "), (None, None)):
+            review = deepcopy(self.review)
+            if key:
+                review["source_coverage"]["document:main"][key] = value
+            else:
+                del review["source_coverage"]
+            with self.subTest(key=key):
+                self.assert_atomic_rejection(lambda: state.submit_critic_verdict(
+                    self.forum, "Critic", "approved", "Check coverage", review=review))
+
     def test_legacy_schema_defaults_without_new_submission_validation(self):
         for entry in self.review["requirements"]:
             entry["status"] = "fail"

@@ -61,7 +61,9 @@ document order and section boundaries are not by themselves scheduling dependenc
 the compatibility `dependencies` union; do not supply a contradictory third edge list.
 
 Put precise document anchors in `spec.anchors`: a supplied source-reference ID, page/section/theorem or
-line range, and a short exact excerpt. In `spec.scope`, classify anchors as requested targets, supporting
+line range, and a short exact excerpt. Use a unique excerpt for each labeled claim.
+Include the label when two claims have the same text. Unity checks UTF-8 excerpts and
+recognizable numbered and LaTeX claims. In `spec.scope`, classify anchors as requested targets, supporting
 references, or explicit exclusions with reasons consistent with UNITY.md. Account for every document;
 do not turn reference-only material into unnecessary proof tasks. Each requirement cites target anchors
 and any relevant reference anchors. Source identities are checked mechanically; the critic must still
