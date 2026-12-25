@@ -1593,37 +1593,10 @@ def sync_to_main(candidate_id: str, author: str) -> dict:
     The operation is idempotent. No model endorsement is required: Unity applies the
     immutable commit to main, builds it, and checks the exact declaration before commit.
     """
-    started = prove_store.begin_merge(FORUM_DIR, candidate_id, author)
-    if started.get("idempotent") or started.get("conflict"):
-        return started
-    candidate = started["candidate"]
-    declaration = prove_store.load_state(FORUM_DIR)["declarations"][candidate["decl"]]
-    try:
-        merged = worktree.sync_candidate_to_main(
-            _require_project_root(), candidate, declaration
-        )
-    except Exception as exc:
-        merged = {"ok": False, "error": f"candidate merge raised: {exc}"}
-    finished = prove_store.finish_merge(
-        FORUM_DIR,
-        candidate_id,
-        success=bool(merged.get("ok")),
-        blocked=bool(merged.get("blocked")),
-        blocker=(
-            {
-                "kind": merged.get("blocker_kind", "integration_blocked"),
-                "message": merged.get("error", ""),
-                "main_sha": merged.get("main_sha", ""),
-                "git_status": merged.get("git_status", []),
-            }
-            if merged.get("blocked") else None
-        ),
-        author=author,
-        main_sha=merged.get("main_sha", ""),
-        error=merged.get("error", ""),
-        build=merged.get("build"),
-        verification=merged.get("verification"),
-    )
+    finished, merged = prove_store.integrate(_require_project_root(), FORUM_DIR, candidate_id, author)
+    if merged is None:
+        return finished
+    candidate = finished["candidate"]
     event_kind = (
         "candidate_merged" if merged.get("ok")
         else "candidate_merge_blocked" if merged.get("blocked")

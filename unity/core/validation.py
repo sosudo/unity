@@ -19,6 +19,14 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def implementation_sha256():
+    """Identify the installed Unity code and prompts, including local changes."""
+    package = Path(__file__).resolve().parents[1]
+    files = {str(p.relative_to(package)): _digest(p.read_bytes())
+             for p in package.rglob("*") if p.suffix in {".py", ".lean", ".md"} and p.is_file()}
+    return _digest(_encode(files))
+
+
 def _object(pairs):
     """Reject ambiguous JSON objects."""
     result = dict(pairs)
@@ -134,10 +142,10 @@ def _report(directory, command, state, revision):
               or ref["snapshot_id"] != report["machine_review"]["snapshot_id"]
               or ref["verdict_id"] != report["critic_verdict"]["verdict_id"]):
             raise ValueError("Stale formalization review")
-    return status, record
+    return status, record, report
 
 
-def _result(root, command, identity, marker):
+def _result(root, command, identity, marker, details=None):
     """Record the pipeline decision and a digest of its evidence."""
     unity = root / ".unity"
     evidence = [marker]
@@ -146,6 +154,7 @@ def _result(root, command, identity, marker):
         return None
     if command in {"prove", "create", "verify"}:
         critic = _record(unity / "critic.json")
+        review = critic
         evidence.append(critic)
         status = critic["verdict"]
         approved = critic["approved"] is True
@@ -153,6 +162,7 @@ def _result(root, command, identity, marker):
             state = _record(unity / "forum/prove-state.json")
             evidence.append(state)
             declarations = state["declarations"]
+            inputs = declarations
             approved &= (status == "proven" and critic["reopen"] == [] and bool(declarations)
                          and state["main_sha"] == identity["revision"]
                          and all(row["status"] == "solved" for row in declarations.values()))
@@ -160,6 +170,8 @@ def _result(root, command, identity, marker):
             from ..config import Paths
             from ..orchestrator import review_identity
             receipt = _record(unity / f"{command}-approval.json")
+            mechanical = None
+            inputs = receipt
             evidence.append(receipt)
             approved &= (status == ("created" if command == "create" else "verified")
                          and receipt["identity"] == review_identity(Paths.from_unity_dir(unity), command, critic))
@@ -171,10 +183,64 @@ def _result(root, command, identity, marker):
         state = _record(forum / f"{command}-{kind}.json")
         if command == "bump" and state["run_id"] != identity["bump"]["run_id"]:
             return None
-        status, record = _report(unity / "artifacts", command, state, identity["revision"])
+        status, record, report = _report(unity / "artifacts", command, state, identity["revision"])
         evidence.extend([state, record])
         approved = status == "accepted"
+        if details is not None and command in _WORKFLOWS:
+            mechanical = (state.get("review") or {}).get("snapshot")
+            changes = report.get("project_changes") or {}
+            review = changes.get("review") or changes.get("critic") or (state.get("review") or {}).get("verdict")
+            inputs = [state.get(k) for k in ("config", "scope", "baseline", "metric", "dependencies")]
+        elif details is not None:
+            mechanical = report.get("machine_review")
+            review = report.get("critic_verdict")
+            inputs = [(state.get("formalization") or {}).get("contract"), report.get("prerequisites"), report.get("coverage")]
+    if details is not None:
+        from .integration import artifact_identities, digest
+
+        candidates = {}
+        if command not in {"create", "verify"}:
+            for name, row in (state.get("formal_candidates") or state.get("candidates") or {}).items():
+                if row.get("status") == "merged":
+                    artifacts = artifact_identities(root, {"verification": row.get("verification"),
+                                                           "build": row.get("merge_build") or row.get("build")})
+                    candidates[name] = dict(commit=row.get("commit_sha"), sha256=digest(row), artifacts=artifacts)
+        if command == "prove":
+            mechanical = {name: row.get("verification") for name, row in state.get("candidates", {}).items()
+                          if name in candidates and row.get("verification")}
+        details.update(dependencies_sha256=digest(inputs), candidates_sha256=digest(candidates),
+                       mechanical_sha256=digest(mechanical) if mechanical else None,
+                       review_sha256=digest(review) if review else None,
+                       report_sha256=record["sha256"] if command not in {"prove", "create", "verify"} else None)
     return {"status": status, "approved": complete and approved, "evidence_sha256": _digest(_encode(evidence))}
+
+
+def evidence(root, command, first, invocation, final):
+    """Bind the command decision to its original inputs, candidate, checks and measurement record."""
+    if not final or not final["result"]:
+        return None
+    from .integration import digest
+
+    target = root
+    if final["bump"]:
+        target = root / ".unity/bump" / final["bump"]["run_id"] / "target"
+    details = {}
+    decision = _result(target, command, final, _record(root / ".unity/state.json"), details)
+    if decision != final["result"]:
+        raise ValueError("Decision changed during evidence collection")
+    initial = first.get("initial") if not first["continued"] else None
+    source = initial or {}
+    manifest = target / "lake-manifest.json"
+    record = dict(schema_version=1, command=command, outcome=invocation["outcome"], **details,
+                  requirement_sha256=digest([first["selection"], source.get("goal_sha256"), source.get("source_sha256")]),
+                  original_revision=source.get("revision"), original_inputs_sha256=digest(initial) if initial else None,
+                  source_sha256=final["source_sha256"], candidate_revision=final["revision"],
+                  candidate_inputs_sha256=digest(final), toolchain_sha256=final["toolchain_sha256"],
+                  packages_sha256=_digest(_read(manifest)) if manifest.exists() else None,
+                  implementation_sha256=invocation["unity"]["files_sha256"],
+                  measurements={"run_id": invocation["run_id"], "invocation_id": invocation["invocation_id"]},
+                  decision=decision)
+    return {**record, "sha256": digest(record)}
 
 
 def snapshot(root: Path, command: str) -> dict:

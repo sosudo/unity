@@ -321,6 +321,8 @@ class InstalledDeclarationIntegrationTests(unittest.TestCase):
         self.assertEqual((self.target / "Fixture.lean").read_text(), broken.replace(": Nat := True", ": Nat := 1"))
         worker_commit = candidate["commit_sha"]
         self.assertEqual(self.fixture.command(self.target, ["git", "cat-file", "-t", worker_commit]).stdout.strip(), "commit")
+        journal = self.paths.forum / "bump-integration.json"
+        saved = journal.rename(journal.with_suffix(".saved"))
         with patch.object(state, "finish_formal_merge", wraps=state.finish_formal_merge) as record:
             with self.assertRaisesRegex(ValueError, "Inspect and reconcile main before resuming.*No changes were discarded"):
                 runtime.recover_interrupted_formal_merges(self.paths)
@@ -329,6 +331,23 @@ class InstalledDeclarationIntegrationTests(unittest.TestCase):
         self.assertEqual(self.fixture.command(self.target, ["git", "rev-parse", "HEAD"]).stdout.strip(), unrecorded_main)
         self.assertEqual(self.fixture.command(self.target, ["git", "cat-file", "-t", worker_commit]).stdout.strip(), "commit")
         self.assertEqual((self.fixture.source / "Fixture.lean").read_text(), self.fixture.original)
+        saved.rename(journal)
+        with patch.object(state, "finish_formal_merge", wraps=state.finish_formal_merge) as record, \
+             patch.object(bootstrap, "refresh", side_effect=RuntimeError("interrupted diagnostics")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted diagnostics"):
+                runtime.recover_interrupted_formal_merges(self.paths)
+            record.assert_called_once()
+        published = state.load_state(self.paths.forum)
+        self.assertEqual(published["formalization"]["main_sha"], unrecorded_main)
+        self.assertEqual(published["formal_candidates"][candidate["candidate_id"]]["status"], "merged")
+        with patch.object(state, "finish_formal_merge", wraps=state.finish_formal_merge) as record, \
+             patch.object(bootstrap, "refresh", wraps=bootstrap.refresh) as refresh:
+            runtime.recover_interrupted_formal_merges(self.paths)
+            runtime.recover_interrupted_formal_merges(self.paths)
+            record.assert_not_called()
+            refresh.assert_called_once()
+        self.assertEqual(self.fixture.command(self.target, ["git", "rev-parse", "HEAD"]).stdout.strip(), unrecorded_main)
+        self.assertNotEqual(state.load_state(self.paths.forum)["formalization"]["status"], "accepted")
 
     def test_same_file_provisional_candidates_reach_actual_native_and_critic_acceptance(self):
         broken, planned = self.install_target_errors()

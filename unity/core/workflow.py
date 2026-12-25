@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from .. import artifacts
+from . import integration
 
 
 def now() -> 'str':
@@ -152,6 +153,99 @@ def scan_sources(hooks, root: 'Path', files, *, limitation, initial, after_exit)
 def write_json(path, value):
     """Write the complete workflow record as one file replacement."""
     artifacts._atomic_write(Path(path), (json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
+
+
+def _binding(state, row):
+    """Identify the run and the assigned files across a state update."""
+    task = state["tasks"][row["task_id"]]
+    return {"run": state["run_id"], "base": state["base_sha"], "root": state["root"],
+            "version": state.get("target_version"), "metric": state.get("metric"),
+            "baseline": state.get("baseline", {}).get("sha256"), "files": task["files"]}
+
+
+def _candidate(state, op, command):
+    """Check the saved assignment before publication and again during recovery."""
+    row = state["candidates"].get(op["candidate_id"])
+    if not row or row.get("task_id") not in state["tasks"] or state["main_sha"] not in {op["before"], op["after"]}:
+        raise ValueError("Integration journal conflicts with checkpoint")
+    if "phase" in op:
+        integration.require(op, command, row, _binding(state, row))
+        if command == "bump":
+            task = state["tasks"][row["task_id"]]
+            released = row["status"] == "merged" and task.get("owner") is None
+            held = {path: lease for path, lease in state["leases"].items() if lease["task_id"] == row["task_id"]}
+            lease = {key: row[key] for key in ("task_id", "author", "task_revision")}
+            if (task["revision"] != row["task_revision"] or not released and task.get("owner") != row["author"]
+                    or held != ({} if released else dict.fromkeys(task["files"], lease))):
+                raise ValueError("File leases changed during Bump integration")
+        if row.get("status") == "merged":
+            key = "merged_sha" if command == "bump" else "integrated_sha"
+            if row.get(key) != op["after"] or state["main_sha"] != op["after"]:
+                raise ValueError("Merged candidate differs from the saved integration")
+        elif (row.get("status") != ("submitted" if command == "bump" else "selected")
+              or state["main_sha"] != op["before"] or op["phase"] == "recorded"
+              or state["tasks"][row["task_id"]]["revision"] != row["task_revision"]
+              or state["config"]["revision"] != row["config_revision"]):
+            raise ValueError("Candidate no longer matches the saved assignment")
+    return row
+
+
+def publish(controller, workflow, jobs, command, candidate, state, after, verification, **extra):
+    """Record the checked private commit before the fast-forward. Keep the merge lock."""
+    root = controller.paths.project_root
+    path = controller.paths.forum / "integration.json"
+    op = integration.prepare(root, path, command, state["main_sha"], candidate, after=after,
+                             task_id=candidate["task_id"], binding=_binding(state, candidate),
+                             writer=workflow.write_json, **extra)
+    integration.advance(path, op, "verified", verification=verification, writer=workflow.write_json)
+    row = _candidate(controller.state(), op, command)
+    if row["status"] == "merged" or integration.load(path) != op or integration.position(root, op) != "before":
+        raise ValueError("Project changed during integration verification")
+    integration.check_new_paths(root, op["before"], op["tree"])
+    workflow.git(root, "merge", "--ff-only", after, "--no-overwrite-ignore")
+    with jobs.cancellation_disabled():
+        controller.recover_integration()
+
+
+def recover(controller, workflow, command, record):
+    """Reconcile a fast-forward. Only an identified commit can update the checkpoint."""
+    root = controller.paths.project_root
+    path = controller.paths.forum / "integration.json"
+    op = integration.load(path)
+    if op is None:
+        return
+    state = controller.state()
+    phase = op.get("phase")
+    row = _candidate(state, op, command)
+    if phase is None:
+        # Older controllers recorded both commits without the intermediate phases.
+        head = workflow.git(root, "rev-parse", "HEAD")
+        if head == op["before"] and state["main_sha"] == head:
+            workflow.write_json(path, {**op, "status": "complete", "outcome": "restored"})
+            return
+        if head != op["after"]:
+            raise ValueError("Project is on neither side of the saved integration journal")
+        record(op, state, row)
+        workflow.write_json(path, {**op, "status": "complete"})
+        return
+    position = integration.position(root, op)
+    if position != "after":
+        if (phase not in {"prepared", "verified"} or row["status"] == "merged"
+                or position == "applied" and phase != "verified"):
+            raise ValueError("Interrupted publication no longer matches the checkout")
+        if position == "applied":
+            integration.restore(root, op)
+        integration.advance(path, op, "restored", writer=workflow.write_json)
+        return
+    integration.verify_artifacts(root, op)
+    if phase == "verified":
+        integration.advance(path, op, "applied", writer=workflow.write_json)
+    if op["phase"] == "applied":
+        record(op, state, row)
+        integration.advance(path, op, "recorded", writer=workflow.write_json)
+    if op["phase"] != "recorded":
+        raise ValueError("Missing verification for the interrupted publication")
+    integration.advance(path, op, "complete", writer=workflow.write_json)
 
 
 def stopped(paths):

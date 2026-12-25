@@ -372,7 +372,7 @@ class Contract(_contract_core.SourceContract):
         directory = Path(__file__).parent
         policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
             "autoformalize.py", "source_contract.lean", "source_workspace.lean",
-            "core/contract.py", "core/spec.py", "core/runtime.py", "core/state.py",
+            "core/contract.py", "core/spec.py", "core/runtime.py", "core/integration.py", "core/state.py",
             "core/workspace.py",
         )}
         return self.digest(policy)
@@ -766,6 +766,8 @@ async def autoformalize(continue_):
     """Formalize documents added with `unity source add`; UNITY.md specifies scope."""
     paths = autoformalize_paths(load_paths())
     root = paths.project_root
+    if not continue_ or not autoformalize_state.state_path(paths.forum).exists():
+        _runtime_core.require_finished_merge(_hooks, paths)
     (paths.unity / "stop-requested").unlink(missing_ok=True)
     max_attempts = _attempt_limit()
     previous = autoformalize_state.load_state(paths.forum)

@@ -24,7 +24,7 @@ from . import orchestrator as _shared_orchestrator
 from . import spawn as _shared_spawn
 from .blueprint import build_prove_dag
 from .config import load_paths, load_roster
-from .core import state as _state_core
+from .core import integration, state as _state_core
 from .core.command import _retrospective_enabled
 from .lake import architect
 from .orchestrator import (
@@ -756,7 +756,129 @@ class State:
                            candidate_status=candidate["status"])
             return {"status": candidate["status"], "candidate": candidate, "event": event}
 
-    def begin_merge(self, forum_dir: 'Path', candidate_id: 'str', author: 'str') -> 'dict':
+    @staticmethod
+    def _merge_binding(declaration):
+        """Bind the original goal and its dependencies. Exclude the result of the merge."""
+        return {key: value for key, value in declaration.items()
+                if key not in {"status", "accepted_candidate", "merged_commit", "updated_at"}}
+
+    def integrate(self, root, forum_dir, candidate_id, author):
+        """Hold the project lock from candidate reservation to publication."""
+        path = forum_dir / "prove-integration.json"
+
+        def reserved():
+            candidate = self.load_state(forum_dir)["candidates"].get(candidate_id)
+            if candidate and candidate["status"] in {"verifying", "merging"}:
+                return {"status": "verifying", "candidate": candidate, "conflict": True}
+
+        with worktree._candidate_lock(root, reserved) as conflict:
+            if conflict:
+                return conflict, None
+            self._recover_merge(root, forum_dir, path)
+
+            def prepare(candidate, declaration, state_sha):
+                return integration.prepare(root, path, "prove", worktree.main_commit(root), candidate,
+                                           binding=self._merge_binding(declaration), author=author,
+                                           state_sha=state_sha, attempt=candidate.get("merge_attempts", 0) + 1)
+
+            started = self.begin_merge(forum_dir, candidate_id, author, prepare=prepare)
+            if started.get("idempotent") or started.get("conflict"):
+                return started, None
+            op = started["operation"]
+            candidate = started["candidate"]
+            declaration = self.load_state(forum_dir)["declarations"][candidate["decl"]]
+            integration.require(op, "prove", candidate, self._merge_binding(declaration))
+            try:
+                merged = worktree._sync_candidate(root, candidate, declaration, (path, op))
+            except Exception as exc:
+                if integration.position(root, op) != "before":
+                    raise
+                merged = {"ok": False, "error": f"candidate merge raised: {exc}"}
+            return self._record_merge(root, forum_dir, path, op, merged), merged
+
+    def _record_merge(self, root, forum_dir, path, op, merged):
+        """Confirm the Git result and its evidence before the state transaction."""
+        if merged.get("ok"):
+            if integration.position(root, op) != "after" or merged["main_sha"] != worktree.main_commit(root):
+                raise ValueError("Prove commit does not match the verified candidate")
+            integration.verify_artifacts(root, op)
+            if op["phase"] != "recorded":
+                integration.advance(path, op, "recorded", after=merged["main_sha"])
+        elif op["phase"] != "rejected":
+            integration.advance(path, op, "rejected", rejection=merged)
+        finished = self.finish_merge(
+            forum_dir,
+            op["candidate_id"],
+            success=bool(merged.get("ok")),
+            blocked=bool(merged.get("blocked")),
+            blocker=(
+                {
+                    "kind": merged.get("blocker_kind", "integration_blocked"),
+                    "message": merged.get("error", ""),
+                    "main_sha": merged.get("main_sha", ""),
+                    "git_status": merged.get("git_status", []),
+                }
+                if merged.get("blocked") else None
+            ),
+            author=op["author"],
+            main_sha=merged.get("main_sha", ""),
+            error=merged.get("error", ""),
+            build=merged.get("build"),
+            verification=merged.get("verification"),
+            operation=op,
+        )
+        integration.advance(path, op, "complete" if merged.get("ok") else "restored")
+        return finished
+
+    def recover_integration(self, root, forum_dir):
+        """Resolve an interrupted merge before a new run can replace the saved state."""
+        path = forum_dir / "prove-integration.json"
+        if path.exists() or path.is_symlink():
+            with worktree._merge_lock(root):
+                self._recover_merge(root, forum_dir, path)
+
+    @staticmethod
+    def _require_reservation(op, candidate, state):
+        """Check the reservation before any Git or state change."""
+        if (candidate.get("merge_attempts") != op["attempt"] or candidate.get("last_merge_by") != op["author"]
+                or candidate["status"] == "verifying" and
+                (candidate.get("merging_by") != op["author"] or state.get("main_sha") != op["state_sha"])):
+            raise ValueError("Prove reservation no longer matches the saved operation")
+
+    def _recover_merge(self, root, forum_dir, path):
+        """Restore an exact staged change or record the verified commit once."""
+        op = integration.load(path)
+        if not op:
+            return
+        state = self.load_state(forum_dir)
+        candidate = state["candidates"].get(op["candidate_id"])
+        if not candidate or candidate["decl"] not in state["declarations"]:
+            raise ValueError("Missing Prove candidate or declaration during recovery")
+        declaration = state["declarations"][candidate["decl"]]
+        integration.require(op, "prove", candidate, self._merge_binding(declaration))
+        attempt = candidate.get("merge_attempts", 0)
+        if op["phase"] == "prepared" and attempt + 1 == op["attempt"]:
+            # The reservation did not reach the state file. No Git operation started.
+            integration.advance(path, op, "restored")
+            return
+        self._require_reservation(op, candidate, state)
+        if op["phase"] == "rejected":
+            merged = op["rejection"]
+        elif (position := integration.position(root, op)) == "after":
+            merged = dict(ok=True, main_sha=worktree.main_commit(root), previous_main_sha=op["before"],
+                          build=op["build"], verification=op["verification"])
+        else:
+            if op["phase"] == "recorded" or candidate["status"] != "verifying":
+                raise ValueError("Cannot restore a recorded Prove merge")
+            if op["phase"] == "verified":
+                integration.verify_artifacts(root, op)
+            if position == "applied":
+                integration.restore(root, op)
+            merged = dict(ok=False, blocked=True, blocker_kind="interrupted_merge",
+                          main_sha=op["before"], error="Prove merge interrupted before commit")
+        self._record_merge(root, forum_dir, path, op, merged)
+
+    def begin_merge(self, forum_dir: 'Path', candidate_id: 'str', author: 'str', *, prepare=None) -> 'dict':
         """Atomically reserve a submitted candidate for mechanical review and merge."""
         with self.transaction(forum_dir) as state:
             candidate = state["candidates"].get(candidate_id)
@@ -768,6 +890,10 @@ class State:
                 return {"status": "verifying", "candidate": candidate, "conflict": True}
             if candidate["status"] not in {"submitted", "acceptable", "merge_blocked"}:
                 raise ValueError(f"candidate '{candidate_id}' is not ready for mechanical review")
+            reservation = {}
+            if prepare:
+                declaration = state["declarations"][candidate["decl"]]
+                reservation["operation"] = prepare(candidate, declaration, state.get("main_sha"))
             previous_status = candidate["status"]
             candidate.update(
                 status="verifying",
@@ -780,7 +906,7 @@ class State:
             event = self._event(state, "candidate_verification_started", candidate_id=candidate_id,
                            decl=candidate["decl"], author=author,
                            attempt=candidate["merge_attempts"], retry=previous_status == "merge_blocked")
-            return {"status": "verifying", "candidate": candidate, "event": event}
+            return {"status": "verifying", "candidate": candidate, "event": event, **reservation}
 
     def finish_merge(
         self, forum_dir: 'Path',
@@ -794,11 +920,26 @@ class State:
         error: 'str' = "",
         build: 'dict | None' = None,
         verification: 'dict | None' = None,
+        operation=None,
     ) -> 'dict':
         with self.transaction(forum_dir) as state:
             candidate = state["candidates"].get(candidate_id)
             if not candidate:
                 raise ValueError(f"unknown candidate '{candidate_id}'")
+            if operation:
+                declaration = state["declarations"][candidate["decl"]]
+                integration.require(operation, "prove", candidate, self._merge_binding(declaration))
+                self._require_reservation(operation, candidate, state)
+                if candidate["status"] == "merged":
+                    if (not success or candidate["merged_commit"] != main_sha or state["main_sha"] != main_sha
+                            or declaration["accepted_candidate"] != candidate_id or declaration["status"] != "solved"
+                            or declaration["merged_commit"] != main_sha or candidate.get("verification") != verification
+                            or candidate.get("merge_build") != build):
+                        raise ValueError("Recorded Prove result changed during recovery")
+                elif not success and candidate["status"] == ("merge_blocked" if blocked else "failed"):
+                    return {"status": candidate["status"], "candidate": candidate, "idempotent": True}
+                elif candidate["status"] != "verifying":
+                    raise ValueError("Prove candidate is no longer reserved")
             if candidate["status"] == "merged":
                 return {"status": "merged", "candidate": candidate, "idempotent": True}
             decl = candidate["decl"]
@@ -2333,6 +2474,10 @@ def _approved_result(paths) -> bool:
 async def prove(targets, continue_):
     """Prove all sorrys and axioms."""
     paths = load_paths()
+    try:
+        prove_state.recover_integration(paths.project_root, paths.forum)
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise click.ClickException(f"Cannot recover the Prove merge: {exc}") from exc
     (paths.unity / "stop-requested").unlink(missing_ok=True)  # stale safe-stop flag
     roster = load_roster(paths.agents_yaml, use_learned_strength=False)
     primary_env = _primary_env_overrides(roster)

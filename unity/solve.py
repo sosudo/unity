@@ -1292,7 +1292,7 @@ class Contract(_contract_core.SourceContract):
         directory = Path(__file__).parent
         policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
             "solve.py", "source_contract.lean", "source_workspace.lean", "core/contract.py",
-            "core/spec.py", "core/runtime.py", "core/state.py", "core/workspace.py",
+            "core/spec.py", "core/runtime.py", "core/integration.py", "core/state.py", "core/workspace.py",
         )}
         return self.digest(policy)
 
@@ -2431,6 +2431,8 @@ async def _run_critics(roster, paths, max_attempts: int | float) -> None:
 async def solve(continue_):
     """Solve a problem in natural language and verify the solution in Lean."""
     paths = load_paths()
+    if not continue_:
+        _runtime_core.require_finished_merge(_hooks, paths)
     (paths.unity / "stop-requested").unlink(missing_ok=True)
     roster = _command_core.command_roster(_hooks, solve_state, paths)
     resume = resume_point(paths, "solve", continue_)

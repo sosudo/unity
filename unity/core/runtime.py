@@ -14,11 +14,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
 from threading import Event
 
+from asyncclick import ClickException
+
+from . import integration
 from .spawn import ProviderLimit
 
 
@@ -405,16 +408,6 @@ def _git(jobs, project: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def _source_rollback(hooks, jobs, root: Path, before: str) -> subprocess.CompletedProcess:
-    """Reset main hard to the given commit with cancellation disabled."""
-    with jobs.cancellation_disabled():
-        result = hooks._git(root, "reset", "--hard", before)
-    if result.returncode:
-        raise ValueError("Main rollback failed; inspect and reconcile main before resuming: "
-                         + (result.stderr.strip() or result.stdout.strip() or "git reset failed"))
-    return result
-
-
 def _formal_worktree(hooks, pipeline, project_root: Path, author: str) -> Path:
     """Return the registered worktree of the agent, or create it when it does not exist."""
     tree = hooks.worktree.agent_worktree(project_root, author)
@@ -519,14 +512,33 @@ def _checked_tree(hooks, root: Path, revision: str | None = None) -> str:
     return result.stdout.strip()
 
 
-def _apply_formal_candidate(
-    hooks, contract_api, file_api, jobs, state_api, pipeline, paths, candidate: dict, task: dict, *,
-    timings: dict | None = None,
-) -> dict:
-    """Apply a submitted candidate to main and verify it."""
-    return _apply_candidate(
-        hooks, contract_api, file_api, jobs, state_api, pipeline, paths, candidate, task, timings=timings,
-    )
+def _merge_branch(hooks, root):
+    """Preserve a detached HEAD for source commands. Project commands require a named branch."""
+    if hooks.PIPELINE in {"solve", "autoformalize"}:
+        return hooks._git(root, "rev-parse", "--symbolic-full-name", "HEAD")
+    return hooks._git(root, "symbolic-ref", "--quiet", "HEAD")
+
+
+def _merge_binding(hooks, state):
+    """Bind the operation to the run, the source and the verification code."""
+    formal = state["formalization"]
+    return {"run_id": state["run_id"], "solution_candidate": formal.get("solution_candidate"),
+            "solution_sha256": formal.get("solution_sha256"), "policy_sha256": hooks.contract.policy_hash()}
+
+
+def _merge_path(hooks, paths):
+    """Keep one durable record per formalization controller."""
+    return paths.forum / f"{hooks.PIPELINE}-integration.json"
+
+
+def require_finished_merge(hooks, paths):
+    """Protect the journal and the saved phase before a fresh run can clear them."""
+    try:
+        pending = integration.load(_merge_path(hooks, paths))
+    except (OSError, ValueError) as exc:
+        raise ClickException(f"Cannot read the {hooks.PIPELINE} merge record. Inspect it before a fresh run.") from exc
+    if pending:
+        raise ClickException(f"Unity has a pending merge. Use unity {hooks.PIPELINE} --continue with the original state file.")
 
 
 def _apply_candidate(
@@ -579,34 +591,39 @@ def _apply_candidate(
         return {"ok": False, "error": "main has tracked changes; refusing candidate merge"}
     before = hooks.worktree.main_commit(root)
     before_tree = hooks._checked_tree(root, before)
-    if project:
-        receipt = rollback_receipt if rollback_receipt is not None else {}
-        branch = hooks._git(root, "symbolic-ref", "--quiet", "HEAD")
-        if branch.returncode or not branch.stdout.strip():
-            raise ValueError("Candidate integration requires the original named project branch")
-        if not hooks._tracked_tree_matches(root, before_tree):
-            raise ValueError("Main contains tracked byte/mode changes hidden from Git status; preserving them")
-        if exact_diff:
-            preview = hooks._preview_candidate_tree(root, before, exact_diff, task["task_id"])
-            if preview.returncode:
-                return {"ok": False, "error": preview.stderr.strip() or "candidate conflicts with main",
-                        "failure_kind": "merge_conflict", "failure_main_sha": before}
-            expected_tree = preview.stdout.strip()
-        else:
-            expected_tree = before_tree
-        latest_branch = hooks._git(root, "symbolic-ref", "--quiet", "HEAD")
-        if (hooks.worktree.main_commit(root) != before or latest_branch.returncode
-                or latest_branch.stdout.strip() != branch.stdout.strip()
-                or hooks._checked_tree(root) != before_tree or not hooks._tracked_tree_matches(root, before_tree)):
-            raise ValueError("Main changed while preparing candidate application; preserving unknown work")
-        receipt.update(before_tree=before_tree, applied_tree=expected_tree, branch=branch.stdout.strip())
+    receipt = rollback_receipt if rollback_receipt is not None else {}
+    branch = _merge_branch(hooks, root)
+    if branch.returncode or not branch.stdout.strip():
+        raise ValueError("Candidate integration requires the original named project branch")
+    if not hooks._tracked_tree_matches(root, before_tree):
+        raise ValueError("Main contains tracked byte/mode changes hidden from Git status; preserving them")
+    if exact_diff:
+        preview = hooks._preview_candidate_tree(root, before, exact_diff, task["task_id"])
+        if preview.returncode:
+            return {"ok": False, "error": preview.stderr.strip() or "candidate conflicts with main",
+                    "failure_kind": "merge_conflict", "failure_main_sha": before}
+        expected_tree = preview.stdout.strip()
+    else:
+        expected_tree = before_tree
+    latest_branch = _merge_branch(hooks, root)
+    if (hooks.worktree.main_commit(root) != before or latest_branch.returncode
+            or latest_branch.stdout.strip() != branch.stdout.strip()
+            or hooks._checked_tree(root) != before_tree or not hooks._tracked_tree_matches(root, before_tree)):
+        raise ValueError("Main changed while preparing candidate application; preserving unknown work")
+    path = _merge_path(hooks, paths)
+    op = None
+    if exact_diff:
+        integration.check_new_paths(root, before_tree, expected_tree)
+    if candidate.get("status") == "merging":
+        if current["formalization"]["main_sha"] != before:
+            raise ValueError("Main changed before formal integration. Inspect main before resuming.")
+        op = integration.prepare(root, path, pipeline, before, candidate, binding=_merge_binding(hooks, current),
+                                 tree=expected_tree, contract_sha256=contract_api.digest(contract))
+    receipt.update(before_tree=before_tree, applied_tree=expected_tree, branch=branch.stdout.strip())
 
     def rollback() -> None:
-        """Undo the candidate changes. For a project, check the recorded tree first."""
-        if project:
-            hooks._rollback(root, before, receipt=receipt)
-        else:
-            hooks._rollback(root, before)
+        """Restore only the exact controller application."""
+        hooks._rollback(root, before, receipt=receipt)
 
     if exact_diff:
         applied = jobs.run(
@@ -623,12 +640,13 @@ def _apply_candidate(
                 **({"failure_kind": "merge_conflict", "failure_main_sha": before} if conflict else {}),
             }
     elif hooks._checked_tree(root, resolved) != before_tree:
-        if project:
-            receipt.clear()
+        receipt.clear()
         return {"ok": False, "error": "Main differs from this empty candidate; sync_from_main and resubmit."}
+    if not hooks._owned_application(root, before, receipt):
+        raise ValueError("Main changed during candidate application; preserving unknown edits and commits")
+    if op:
+        integration.advance(path, op, "applied", tree=expected_tree)
     if project:
-        if not hooks._owned_application(root, before, receipt):
-            raise ValueError("Main changed during candidate application; preserving unknown edits and commits")
         if contract.get("project_baseline") is not None:
             try:
                 require_pinned_inputs(root, contract["project_baseline"], allowed_new_paths={
@@ -729,10 +747,15 @@ def _apply_candidate(
             "blockers": verification.get("blockers", []),
         }
     hooks.require_source_matches(paths, current)
-    if project and not hooks._owned_application(root, before, receipt):
+    if not hooks._owned_application(root, before, receipt):
         raise ValueError("Main changed after verification; preserving edits/commits instead of committing an unknown tree")
+    message = f"UNITY: merge {hooks.PIPELINE} task {task['task_id']}"
+    if op:
+        integration.advance(path, op, "verified", tree=checked_tree, message=message, build=build_record,
+                            verification=verification, source=checked_source, no_tree_change=no_tree_change,
+                            migration_build=build if provisional else None)
     if not no_tree_change:
-        commit = hooks._git(root, "commit", "-m", f"UNITY: merge {hooks.PIPELINE} task {task['task_id']}")
+        commit = hooks._git(root, "commit", "-m", message)
         if commit.returncode:
             rollback()
             return {"ok": False, "error": commit.stderr.strip() or "could not commit candidate"}
@@ -776,8 +799,7 @@ def _integrate_candidate(
     timings = {}
     started = time.monotonic()
     result = {}
-    if project:
-        rollback_receipt = {"branch": hooks._git(root, "symbolic-ref", "--quiet", "HEAD").stdout.strip()}
+    rollback_receipt = {"branch": _merge_branch(hooks, root).stdout.strip()}
     try:
         if check_state is None:
             current = state_api.load_state(paths.forum)
@@ -797,12 +819,9 @@ def _integrate_candidate(
                           "failure_context": previous["failure_context"],
                           "verification": previous.get("verification"), "unchanged_failed": True}
                 return result
-        if project:
-            result = hooks._apply_formal_candidate(
-                paths, candidate, task, timings=timings, rollback_receipt=rollback_receipt,
-            )
-        else:
-            result = hooks._apply_formal_candidate(paths, candidate, task, timings=timings)
+        result = hooks._apply_formal_candidate(
+            paths, candidate, task, timings=timings, rollback_receipt=rollback_receipt,
+        )
         jobs.check_cancelled()
         blockers = result.get("blockers", [])
         if (not result.get("ok") and blockers
@@ -820,10 +839,7 @@ def _integrate_candidate(
             except (OSError, ValueError):
                 pass
     except (OSError, ValueError, KeyError) as exc:
-        if project:
-            hooks._rollback(root, before, receipt=rollback_receipt)
-        else:
-            hooks._rollback(root, before)
+        hooks._rollback(root, before, receipt=rollback_receipt)
         result = {"ok": False, "error": f"candidate verification failed: {exc}",
                   "cancelled": isinstance(exc, jobs.JobCancelled)}
     finally:
@@ -849,36 +865,64 @@ def _integrate_and_record(hooks, jobs, state_api, paths, candidate: dict, task: 
     return _record_merge(hooks, jobs, state_api, paths, candidate, task, cancel_event)
 
 
-def _record_merge(hooks, jobs, state_api, paths, candidate, task, cancel_event, *, migration_update=None):
+def _finish_operation(hooks, paths, path, op, after):
+    """Finish the project update only after publication of the candidate."""
+    integration.advance(path, op, "recorded", after=after)
+    if hooks.PIPELINE == "bump":
+        hooks._refresh_migration(paths, op.get("migration_build"))
+    integration.advance(path, op, "complete")
+
+
+def _record_merge(hooks, jobs, state_api, paths, candidate, task, cancel_event):
     """Keep the merge and its state update under the same lock."""
-    def record(result: dict) -> dict:
-        build = result.pop("_migration_build", None) if migration_update else None
+    path = _merge_path(hooks, paths)
+
+    def record(result: dict, op=None) -> dict:
+        result.pop("_migration_build", None)
+        success = bool(result.get("ok"))
+        if success:
+            if not op or op["phase"] != "verified":
+                raise ValueError("Missing verification record for the formal merge")
+            integration.advance(path, op, "verified", after=result["main_sha"], verification=result["verification"])
+            _check_operation(hooks, paths, state_api.load_state(paths.forum), op)
+        elif op:
+            if integration.position(paths.project_root, op) != "before":
+                raise ValueError("Failed formal merge left unexpected changes. Inspect main before resuming.")
+            integration.advance(path, op, "rejected")
         if result.get("cancelled") and state_api.pending_replan(state_api.load_state(paths.forum)):
             state_api.defer_formal_merge(paths.forum, candidate["candidate_id"], reason=result["error"])
-            return {**result, "deferred": True}
-        state_api.finish_formal_merge(
-            paths.forum, candidate["candidate_id"], success=bool(result.get("ok")),
-            main_sha=result.get("main_sha", ""), error=result.get("error", ""),
-            build=result.get("build"), verification=result.get("verification"),
-            failure_kind=result.get("failure_kind", ""),
-            failure_main_sha=result.get("failure_main_sha", ""),
-            blockers=result.get("blockers"), failure_context=result.get("failure_context"),
-        )
-        if migration_update and result.get("ok"):
-            migration_update(build)
+            result = {**result, "deferred": True}
+        else:
+            published = state_api.finish_formal_merge(
+                paths.forum, candidate["candidate_id"], success=success,
+                main_sha=result.get("main_sha", ""), error=result.get("error", ""),
+                build=result.get("build"), verification=result.get("verification"),
+                failure_kind=result.get("failure_kind", ""),
+                failure_main_sha=result.get("failure_main_sha", ""),
+                blockers=result.get("blockers"), failure_context=result.get("failure_context"),
+            )
+            if success and published.get("stale"):
+                raise ValueError("Formal merge became stale before publication. Inspect main before resuming.")
+        if success:
+            _finish_operation(hooks, paths, path, op, result["main_sha"])
+        elif op:
+            integration.advance(path, op, "restored")
         return result
 
-    with jobs.cancellation_scope(cancel_event):
+    with jobs.cancellation_scope(cancel_event), ExitStack() as stack:
         try:
-            with hooks._merge_lock(paths.project_root):
-                try:
-                    result = hooks._integrate_checked(paths, candidate, task)
-                except jobs.JobCancelled as exc:
-                    result = {"ok": False, "cancelled": True, "error": str(exc)}
-                return record(result)
+            stack.enter_context(hooks._merge_lock(paths.project_root))
         except jobs.JobCancelled as exc:
             # Cancellation before acquiring the lock made no source mutation.
             return record({"ok": False, "cancelled": True, "error": str(exc)})
+        if integration.load(path):
+            raise ValueError("Recover the interrupted formal merge before starting another merge")
+        try:
+            result = hooks._integrate_checked(paths, candidate, task)
+        except jobs.JobCancelled as exc:
+            result = {"ok": False, "cancelled": True, "error": str(exc)}
+        # Leave an interrupted state write for recovery. Never reject an existing commit.
+        return record(result, integration.load(path))
 
 
 def _blocker_recovery_context(pipeline, blockers: list[dict]) -> str:
@@ -1063,10 +1107,67 @@ def _formal_launch_retry_key(server, state_api, state: dict, author: str, task_i
     })
 
 
+def _check_operation(hooks, paths, state, op):
+    """Check the original source, candidate, task, policy and actual Git state."""
+    candidate = state["formal_candidates"].get(op["candidate_id"], {})
+    integration.require(op, hooks.PIPELINE, candidate, _merge_binding(hooks, state))
+    formal = state["formalization"]
+    if (state["phase"] != "formalizing" or not hooks.state.candidate_is_current(state, candidate)
+            or (candidate["status"] != "merged"
+                and (formal["main_sha"] != op["before"]
+                     or hooks.contract.digest(formal["contract"]) != op["contract_sha256"]))):
+        raise ValueError("Formal integration no longer matches the saved task or contract")
+    hooks.require_source_matches(paths, state)
+    position = integration.position(paths.project_root, op)
+    if op.get("after") and position != ("before" if op["no_tree_change"] else "after"):
+        raise ValueError("Main no longer matches the verified formal merge")
+    return candidate, position
+
+
+def _recover_operation(hooks, paths, state, path, op):
+    """Restore a staged patch or publish its exact verified commit once."""
+    candidate, position = _check_operation(hooks, paths, state, op)
+    root = paths.project_root
+    if position != "after" and not (position == "before" and op.get("no_tree_change")
+                                     and op["phase"] in {"verified", "recorded"}):
+        if candidate["status"] == "merged" or op["phase"] == "recorded":
+            raise ValueError("Published formal candidate does not match main")
+        if position == "applied":
+            integration.restore(root, op)
+        integration.advance(path, op, "restored")
+        return
+    if op["phase"] not in {"verified", "recorded"} or candidate["status"] not in {"merging", "merged"}:
+        raise ValueError("Missing verification for an interrupted formal merge")
+    integration.verify_artifacts(root, op)
+    after = hooks.worktree.main_commit(root)
+    source = {**op["source"], "main_sha": after}
+    if hooks.contract.source_identity(root) != source or integration.position(root, op) != position:
+        raise ValueError("Formal source or build environment changed after verification")
+    verification = {**op["verification"], "source_identity": source}
+    if candidate["status"] == "merging":
+        if op["phase"] != "verified":
+            raise ValueError("Published formal merge is missing from the saved state")
+        saved = hooks.state.finish_formal_merge(
+            paths.forum, candidate["candidate_id"], success=True, main_sha=after,
+            build=op["build"], verification=verification,
+        )
+        if saved.get("stale"):
+            raise ValueError("Formal merge became stale during recovery")
+    elif (candidate.get("main_sha") != after or state["formalization"]["main_sha"] != after
+          or candidate.get("verification") != verification or candidate.get("build") != op["build"]):
+        raise ValueError("Published formal evidence differs from the verified candidate")
+    _finish_operation(hooks, paths, path, op, after)
+
+
 def recover_interrupted_formal_merges(hooks, state_api, paths) -> None:
     """Reopen candidates whose merge was interrupted."""
     with hooks._merge_lock(paths.project_root):
         state = state_api.load_state(paths.forum)
+        path = _merge_path(hooks, paths)
+        op = integration.load(path)
+        if op:
+            _recover_operation(hooks, paths, state, path, op)
+            state = state_api.load_state(paths.forum)
         formal = state["formalization"]
         interrupted = [
             candidate for candidate in state["formal_candidates"].values()
@@ -1271,7 +1372,7 @@ def _tracked_tree_matches(hooks, root: Path, tree: str) -> bool:
 def _owned_application(hooks, root: Path, before: str, receipt: dict) -> bool:
     """Return True when main still holds the candidate that the controller applied."""
     head = hooks._git(root, "rev-parse", "HEAD")
-    branch = hooks._git(root, "symbolic-ref", "--quiet", "HEAD")
+    branch = _merge_branch(hooks, root)
     return (not head.returncode and head.stdout.strip() == before
             and not branch.returncode and branch.stdout.strip() == receipt.get("branch")
             and hooks._checked_tree(root) == receipt.get("applied_tree")
@@ -1284,7 +1385,7 @@ def _project_rollback(hooks, jobs, root: Path, before: str, *, receipt: dict | N
         if not receipt or not receipt.get("applied_tree"):
             # A preflight/identity exception did not authorize changing main.
             head = hooks._git(root, "rev-parse", "HEAD")
-            branch = hooks._git(root, "symbolic-ref", "--quiet", "HEAD")
+            branch = _merge_branch(hooks, root)
             dirty = hooks._git(root, "status", "--porcelain", "--untracked-files=no")
             before_tree = hooks._checked_tree(root, before)
             if (head.returncode or head.stdout.strip() != before or dirty.returncode or dirty.stdout.strip()
@@ -1299,8 +1400,8 @@ def _project_rollback(hooks, jobs, root: Path, before: str, *, receipt: dict | N
         if receipt["applied_tree"] == receipt["before_tree"]:
             receipt.clear()
             return subprocess.CompletedProcess(["rollback-no-tree-change"], 0, "", "")
-        # Two-tree read-tree updates only index/worktree and has Git's normal
-        # dirty/untracked protections. Unlike reset --hard it never rewinds HEAD.
+        # Git can overwrite an ignored file at a path that the patch deleted.
+        integration.check_new_paths(root, receipt["applied_tree"], receipt["before_tree"])
         result = hooks._git(root, "read-tree", "-u", "-m", receipt["applied_tree"], receipt["before_tree"])
         if result.returncode:
             raise ValueError("Safe main rollback refused; all remaining work preserved. Reconcile before resuming: "
@@ -1334,6 +1435,8 @@ class Runtime:
     _CANCEL_GRACE_SECONDS = 20.0
     _CANCEL_HARD_SECONDS = 10.0
     _checked_tree = _checked_tree
+    _tracked_tree_matches = _tracked_tree_matches
+    _owned_application = _owned_application
     _manifest_repair_scope = _manifest_repair_scope
     _select_manifest_repairs = _select_manifest_repairs
 
@@ -1367,6 +1470,14 @@ class Runtime:
 
     def _candidate_preflight(self, state: dict, candidate: dict) -> list[dict]:
         return _candidate_preflight(self.state, state, candidate)
+
+    def _rollback(self, root: Path, before: str, *, receipt: dict | None = None) -> subprocess.CompletedProcess:
+        """Undo only the exact controller-applied index; never reset an unknown HEAD."""
+        return _project_rollback(self, self.jobs, root, before, receipt=receipt)
+
+    def _preview_candidate_tree(self, root: Path, before: str, patch: str, task_id: str) -> subprocess.CompletedProcess:
+        """Resolve three-way conflicts against an isolated index, never main's files."""
+        return _preview_candidate_tree(self.jobs, self.PIPELINE, root, before, patch, task_id)
 
     def _integrate_formal_candidate(self, paths, candidate: dict, task: dict) -> dict:
         """Apply one candidate under the merge lock (also useful for integration tests)."""
@@ -1599,14 +1710,12 @@ class SourceRuntime(Runtime):
         self.state.prepare_informal_plan(state, dag, main_sha=main_sha, contract=contract)
         return dag, contract
 
-    def _rollback(self, root: Path, before: str) -> subprocess.CompletedProcess:
-        return _source_rollback(self, self.jobs, root, before)
-
-    def _apply_formal_candidate(self, paths, candidate: dict, task: dict, *, timings: dict | None = None) -> dict:
-        """Verify an immutable candidate; commit only if its integration changes main."""
-        return _apply_formal_candidate(
-            self, self.contract, self.inputs, self.jobs, self.state,
-            self.PIPELINE, paths, candidate, task, timings=timings,
+    def _apply_formal_candidate(self, paths, candidate: dict, task: dict, *, timings: dict | None = None,
+                                rollback_receipt: dict | None = None) -> dict:
+        """Verify the immutable source candidate before publication."""
+        return _apply_candidate(
+            self, self.contract, self.inputs, self.jobs, self.state, self.PIPELINE,
+            paths, candidate, task, timings=timings, rollback_receipt=rollback_receipt,
         )
 
     def _integrate_checked(self, paths, candidate: dict, task: dict) -> dict:
@@ -1660,14 +1769,6 @@ class ProjectRuntime(Runtime):
         return project_prepare_chunking_draft(
             self, PlanValidationError, self.contract, self.state, paths, state, payload,
         )
-
-    def _rollback(self, root: Path, before: str, *, receipt: dict | None = None) -> subprocess.CompletedProcess:
-        """Undo only the exact controller-applied index; never reset an unknown HEAD."""
-        return _project_rollback(self, self.jobs, root, before, receipt=receipt)
-
-    def _preview_candidate_tree(self, root: Path, before: str, patch: str, task_id: str) -> subprocess.CompletedProcess:
-        """Resolve three-way conflicts against an isolated index, never main's files."""
-        return _preview_candidate_tree(self.jobs, self.PIPELINE, root, before, patch, task_id)
 
     def _pinned_inputs_import(self):
         """Get the function that checks the original project inputs."""
@@ -1741,9 +1842,6 @@ class ProjectRuntime(Runtime):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n")
         return path
-
-    _tracked_tree_matches = _tracked_tree_matches
-    _owned_application = _owned_application
 
     def validate_formalization_dag(self, paths, expected_solution_sha: str) -> dict:
         """Check that the task graph refers to the correct source."""

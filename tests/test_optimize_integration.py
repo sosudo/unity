@@ -1,6 +1,7 @@
 """Real temporary Git/forum integration with fake compiler and zero inference."""
 from copy import deepcopy
 import asyncio
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -200,6 +201,112 @@ class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         self.assertEqual(second["candidates"][candidate["candidate_id"]]["status"], "merged")
         self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), published)
+
+    async def test_changed_selection_or_dirty_files_cannot_reuse_a_checked_merge(self):
+        candidate = self.submit()
+        cid = candidate["candidate_id"]
+        with patch.object(self.controller, "recover_integration", side_effect=OSError("after publication")):
+            with self.assertRaisesRegex(OSError, "after publication"):
+                await self.select_and_merge(candidate)
+        path = self.paths.forum / "integration.json"
+        saved = path.read_bytes()
+        head = self.git(self.root, "rev-parse", "HEAD")
+        source = self.root / "Example.lean"
+        original = source.read_bytes()
+        source.write_bytes(original + b"-- local work\n")
+        with self.assertRaises(ValueError):
+            self.controller.recover_integration()
+        self.assertEqual(source.read_bytes(), original + b"-- local work\n")
+        source.write_bytes(original)
+        with tasks.transaction(self.paths.forum) as state:
+            selection = deepcopy(state["candidates"][cid]["selection"])
+            state["candidates"][cid]["selection"]["author"] = "Peer"
+        with self.assertRaises(ValueError):
+            self.controller.recover_integration()
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(self.controller.state()["main_sha"], self.head)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), head)
+        with tasks.transaction(self.paths.forum) as state:
+            state["candidates"][cid]["selection"] = selection
+        self.controller.recover_integration()
+        journal = json.loads(path.read_bytes())
+        self.assertEqual(journal["phase"], "complete")
+        row = self.controller.state()["candidates"][cid]
+        self.assertEqual(row["integrated_sha"], head)
+        self.assertEqual(row["integrated_verification"], journal["verification"])
+
+    async def test_changed_selection_before_publication_keeps_the_original_commit(self):
+        candidate = self.submit()
+        path = self.paths.forum / "integration.json"
+        write = workflow.write_json
+
+        def change(file, value):
+            write(file, value)
+            if file == path and value.get("phase") == "verified":
+                with tasks.transaction(self.paths.forum) as state:
+                    state["candidates"][candidate["candidate_id"]]["selection"]["author"] = "Peer"
+
+        with patch.object(workflow, "write_json", side_effect=change):
+            with self.assertRaises(ValueError):
+                await self.select_and_merge(candidate)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.controller.state()["main_sha"], self.head)
+
+    async def test_failure_after_recording_does_not_refresh_affected_tasks_twice(self):
+        candidate = self.submit()
+        path = self.paths.forum / "integration.json"
+        write = workflow.write_json
+
+        def interrupt(file, value):
+            if file == path and value.get("phase") == "complete":
+                raise OSError("final journal write interrupted")
+            return write(file, value)
+
+        with patch.object(workflow, "write_json", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "final journal"):
+                await self.select_and_merge(candidate)
+        state = self.controller.state()
+        self.assertEqual(json.loads(path.read_bytes())["phase"], "recorded")
+        self.assertEqual(state["candidates"][candidate["candidate_id"]]["status"], "merged")
+        with patch.object(tasks, "refresh_affected", side_effect=AssertionError("duplicate publication")):
+            self.controller.recover_integration()
+            self.controller.recover_integration()
+        self.assertEqual(state, self.controller.state())
+        self.assertEqual(json.loads(path.read_bytes())["phase"], "complete")
+
+    async def test_continue_restores_only_the_exact_staged_candidate_before_clean_check(self):
+        candidate = self.submit()
+        path = self.paths.forum / "integration.json"
+        git = workflow.git
+
+        def interrupt(root, *args, **options):
+            if args[:2] == ("merge", "--ff-only"):
+                self.git(root, "read-tree", "-u", "-m", self.head, args[2])
+                raise OSError("index published before branch update")
+            return git(root, *args, **options)
+
+        with patch.object(workflow, "git", side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, "index published"):
+                await self.select_and_merge(candidate)
+        record = json.loads(path.read_bytes())
+        self.assertEqual(self.git(self.root, "write-tree"), record["tree"])
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), self.head)
+        with self.assertRaises(ValueError):
+            await workflow.run(self.paths, self.roster, metric="length", targets="other",
+                               continue_=True, retrospective=False)
+        self.assertEqual(self.git(self.root, "write-tree"), record["tree"])
+        self.write("Example.lean", "-- local work\n")
+        with self.assertRaises(ValueError):
+            await workflow.run(self.paths, self.roster, metric="length", continue_=True, retrospective=False)
+        self.assertEqual((self.root / "Example.lean").read_text(), "-- local work\n")
+        self.git(self.root, "restore", "--worktree", "--", "Example.lean")
+        with patch.object(workflow.Controller, "run", return_value=False) as run:
+            await workflow.run(self.paths, self.roster, metric="length", continue_=True, retrospective=False)
+        run.assert_awaited_once()
+        self.assertEqual(self.git(self.root, "write-tree"), self.git(self.root, "rev-parse", "HEAD^{tree}"))
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(json.loads(path.read_bytes())["phase"], "restored")
+        self.assertEqual(self.controller.state()["candidates"][candidate["candidate_id"]]["status"], "selected")
 
     async def test_unassigned_file_patch_is_not_integrated(self):
         candidate = self.submit()

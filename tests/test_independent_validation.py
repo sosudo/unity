@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from unity import artifacts, measure
 from unity.config import Paths
@@ -90,14 +90,85 @@ class ValidationTests(unittest.TestCase):
         save(self.unity / "verify-input.json", {"inputs": {}})
         for cmd, verdict in (("create", "created"), ("verify", "verified")):
             with self.subTest(cmd=cmd):
-                self.mark(cmd)
-                critic = {"approved": True, "verdict": verdict}
-                save(self.unity / "critic.json", critic)
-                digest = review_identity(Paths.from_unity_dir(self.unity), cmd, critic)
-                save(self.unity / f"{cmd}-approval.json", {"identity": digest})
+                with measure.record(cmd, self.root, {}):
+                    self.mark(cmd)
+                    critic = {"approved": True, "verdict": verdict}
+                    save(self.unity / "critic.json", critic)
+                    digest = review_identity(Paths.from_unity_dir(self.unity), cmd, critic)
+                    save(self.unity / f"{cmd}-approval.json", {"identity": digest})
                 self.assertTrue(snapshot(self.root, cmd)["result"]["approved"])
+                evidence = self.current(cmd)
+                self.assertIsNone(evidence["mechanical_sha256"])
                 save(self.unity / f"{cmd}-approval.json", {"identity": "old"})
                 self.assertFalse(snapshot(self.root, cmd)["result"]["approved"])
+                self.assertEqual(measure.report(self.root, cmd)["evidence_status"], "stale")
+
+    def current(self, cmd):
+        report = measure.report(self.root, cmd)
+        self.assertEqual(report["evidence_status"], "current")
+        record = report["evidence"]
+        self.assertEqual(record["measurements"], {k: report[k] for k in ("run_id", "invocation_id")})
+        self.assertEqual(record["decision"], report["final"]["result"])
+        self.assertEqual(record["outcome"], "completed")
+        self.assertEqual(record["original_revision"], self.revision)
+        self.assertEqual(record["candidate_revision"], report["final"]["revision"])
+        self.assertNotIn("private-", json.dumps(record))
+        for key in ("requirement", "dependencies", "review", "toolchain", "implementation",
+                    "original_inputs", "candidate_inputs", "candidates"):
+            self.assertRegex(record[key + "_sha256"], "^[0-9a-f]{64}$")
+        return record
+
+    def test_prove_evidence_keeps_original_inputs_across_continuation(self):
+        with measure.record("prove", self.root, {"targets": "target"}):
+            self.request()
+        first = self.current("prove")
+        with measure.record("prove", self.root, {"continue_": True}):
+            (self.root / "lake-manifest.json").write_text("{}")
+            self.git("add", ".")
+            self.git("-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "candidate")
+            record = artifacts.store_text(self.unity / "artifacts", "private-result", kind="verification", producer="Unity")
+            path = self.unity / "forum/prove-state.json"
+            state = json.loads(path.read_bytes())
+            state.update(main_sha=snapshot(self.root, "prove")["revision"], candidates={
+                "one": dict(status="merged", verification={"artifact_id": record["artifact_id"]})})
+            save(path, state)
+        result = self.current("prove")
+        self.assertEqual(first["requirement_sha256"], result["requirement_sha256"])
+        self.assertEqual(first["original_inputs_sha256"], result["original_inputs_sha256"])
+        self.assertNotEqual(first["candidate_revision"], result["candidate_revision"])
+        self.assertNotEqual(first["candidates_sha256"], result["candidates_sha256"])
+        self.assertTrue(result["mechanical_sha256"])
+        self.assertEqual(result["packages_sha256"], hashlib.sha256(b"{}").hexdigest())
+        for file in (".unity/source/SPEC.md", ".unity/UNITY.md", "lake-manifest.json", "lean-toolchain",
+                     "Target.lean", ".unity/artifacts/blobs/" + record["sha256"]):
+            with self.subTest(file=file):
+                original = (self.root / file).read_bytes()
+                (self.root / file).write_bytes(b"changed")
+                self.assertEqual(measure.report(self.root, "prove")["evidence_status"], "stale")
+                (self.root / file).write_bytes(original)
+        with patch.object(measure.validation, "implementation_sha256", return_value="a" * 64):
+            self.assertEqual(measure.report(self.root, "prove")["evidence_status"], "stale")
+        self.assertEqual(self.current("prove"), result)
+
+    def test_missing_damaged_or_interrupted_evidence_cannot_claim_new_success(self):
+        with measure.record("prove", self.root, {}):
+            self.request()
+        self.current("prove")
+        with measure.record("prove", self.root, {"continue_": True}):
+            (self.unity / "stop-requested").touch()
+        report = measure.report(self.root, "prove")
+        self.assertEqual(report["evidence"]["outcome"], "stopped")
+        directory = self.unity / "logs/measure/prove" / report["run_id"]
+        path = directory / (report["invocation_id"] + ".jsonl")
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        rows[-1]["evidence"]["outcome"] = "completed"
+        for expected in ("stale", "unknown"):
+            if expected == "unknown":
+                del rows[-1]["evidence"]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            report = measure.report(self.root, "prove")
+            self.assertEqual(report["evidence_status"], expected)
+            self.assertEqual(report["outcome"], "stopped")
 
     def report(self, root, cmd, run="run"):
         """Publish with the same artifact writers as the commands. Supply local review fixtures."""
@@ -112,7 +183,8 @@ class ValidationTests(unittest.TestCase):
         if uses_workflow:
             save(paths.unity / "state.json", {"command": cmd, "phase": "complete"})
             state.update(main_sha=self.revision, review={"snapshot": review})
-            report.update(project_changes={"main_sha": self.revision}, workflow_changes=[],
+            verdict = {"critic" if cmd == "bump" else "review": {"verdict": "approved"}}
+            report.update(project_changes={"main_sha": self.revision, **verdict}, workflow_changes=[],
                           snapshot_id=review["snapshot_id"], snapshot_sha256=review["sha256"])
             state["final_report"] = workflow.store_report(paths, report, cmd)["artifacts"]
             record = state["final_report"]["final_report"]
@@ -130,10 +202,15 @@ class ValidationTests(unittest.TestCase):
     def test_reports_require_the_original_artifact_bytes(self):
         for cmd in ("solve", "formalize", "autoformalize", "optimize"):
             with self.subTest(cmd=cmd):
-                blob = self.report(self.root, cmd)
+                with measure.record(cmd, self.root, {}):
+                    blob = self.report(self.root, cmd)
+                evidence = self.current(cmd)
+                self.assertEqual(evidence["report_sha256"], blob.name)
+                self.assertTrue(evidence["mechanical_sha256"])
                 self.assertTrue(snapshot(self.root, cmd)["result"]["approved"])
                 blob.write_text("{}")
                 self.assertIsNone(snapshot(self.root, cmd)["result"])
+                self.assertEqual(measure.report(self.root, cmd)["evidence_status"], "stale")
 
     def test_a_report_cannot_approve_another_review_of_the_same_revision(self):
         for cmd in ("solve", "formalize", "autoformalize", "optimize"):
@@ -163,12 +240,14 @@ class ValidationTests(unittest.TestCase):
     def test_bump_identifies_source_owner_and_target_without_resuming(self):
         run = "bump-abcdef123456"
         target = self.unity / "bump" / run / "target"
-        self.git("worktree", "add", "-q", "--detach", str(target))
-        owner = dict(run_id=run, project_root=str(self.root), source_root=str(self.root), target_path=str(target))
-        save(self.unity / "bump/active.json", dict(owner, status="ready"))
-        save(target / ".unity/bump-origin.json", owner)
-        save(target / ".unity/bump/migration.json", dict(owner, target_root=str(target)))
-        self.report(target, "bump", run)
+        with measure.record("bump", self.root, {"version": "4.28.0"}):
+            self.git("worktree", "add", "-q", "--detach", str(target))
+            owner = dict(run_id=run, project_root=str(self.root), source_root=str(self.root), target_path=str(target))
+            save(self.unity / "bump/active.json", dict(owner, status="ready"))
+            save(target / ".unity/bump-origin.json", owner)
+            save(target / ".unity/bump/migration.json", dict(owner, target_root=str(target)))
+            blob = self.report(target, "bump", run)
+        self.assertEqual(self.current("bump")["report_sha256"], blob.name)
         measured = snapshot(self.root, "bump")
         self.assertTrue(measured["result"]["approved"])
         (self.unity / "stop-requested").touch()

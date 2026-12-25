@@ -920,7 +920,7 @@ class Contract(_contract_core.ProjectContract):
         directory = Path(__file__).parent
         policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
             "bump.py", "project_contract.lean", "bump_workspace.lean", "bump_inventory.lean",
-            "core/contract.py", "core/spec.py", "core/runtime.py", "core/state.py",
+            "core/contract.py", "core/spec.py", "core/runtime.py", "core/integration.py", "core/state.py",
             "core/workspace.py", "core/project.py", "core/delta.py",
         )}
         return self.digest(policy)
@@ -7397,19 +7397,21 @@ class Controller:
         raise bump_workflow.bump_jobs.JobCancelled("Bump stopped during preparation")
 
     def recover_integration(self):
-        """Reconcile only a journaled fast-forward, never guess at external edits."""
+        """Finish only the publication identified by the integration record."""
+        _workflow_core.recover(self, bump_workflow, "bump", self._record_integration)
 
-        journal_path = self.paths.forum / "integration.json"
-        if not journal_path.exists():
-            return
-        journal = json.loads(journal_path.read_text())
-        if journal.get("status") == "complete":
-            return
-        head = bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
-        if head == journal["before"]:
-            return  # Nothing was published; retained candidate is retried normally.
-        if head != journal["after"]:
-            raise ValueError("Bump main is neither side of the saved integration journal")
+    def _record_integration(self, journal, state, row):
+        """Release the assignment after publication. Save any new configuration before closure."""
+        if row["status"] != "merged":
+            self._commit_integration(journal)
+        if state["tasks"][row["task_id"]].get("owner"):
+            bump_tasks.release(self.paths.forum, row["author"], row["task_id"], "Recovered integrated repair", closed=True)
+        if journal.get("config"):
+            bump_workflow.write_json(self.paths.unity / "bump" / "setup.json", journal["config"])
+
+    def _commit_integration(self, journal):
+        """Apply configuration and task changes in one Forum transaction."""
+        head = journal["after"]
         with bump_tasks.transaction(self.paths.forum) as state:
             row = state["candidates"][journal["candidate_id"]]
             task = state["tasks"][row["task_id"]]
@@ -7446,11 +7448,6 @@ class Controller:
             row.update(status="merged", merged_sha=head)
             task["status"] = "complete"
             state["review"] = {}
-        if task.get("owner"):
-            bump_tasks.release(self.paths.forum, row["author"], row["task_id"], "Recovered integrated repair", closed=True)
-        if journal.get("config"):
-            bump_workflow.write_json(self.paths.unity / "bump" / "setup.json", journal["config"])
-        bump_workflow.write_json(journal_path, {"status": "complete", "after": head})
 
     async def drain(self):
         self.build_cancel.set()
@@ -7615,12 +7612,8 @@ class Controller:
             accepted = bump_workflow.git(tree, "rev-parse", "HEAD")
             if bump_workflow.git(paths.project_root, "rev-parse", "HEAD") != before:
                 raise ValueError("Bump main changed during verification")
-            # Journal closes the Git/state crash window without a semantic ledger.
-            bump_workflow.write_json(paths.forum / "integration.json", {"candidate_id": candidate["candidate_id"],
-                "before": before, "after": accepted, "config": setup})
-            bump_workflow.git(paths.project_root, "merge", "--ff-only", accepted)
-            with bump_workflow.bump_jobs.cancellation_disabled():
-                self.recover_integration()
+            _workflow_core.publish(self, bump_workflow, bump_workflow.bump_jobs, "bump", candidate,
+                                   state, accepted, result, config=setup, audit=audit, build=build, files=changed)
             return {**result, "build": build, "main_sha": accepted}
 
     async def integrate_ready(self, *, reconcile=True):
@@ -7792,7 +7785,8 @@ class Controller:
     async def run(self):
 
         self.recover_setup()
-        self.recover_integration()
+        with bump_workflow.merge_lock(self.paths):
+            self.recover_integration()
         if bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD") != self.state()["main_sha"]:
             raise ValueError("Bump main differs from its checkpoint; no automatic reset is allowed")
         try:
@@ -8131,16 +8125,11 @@ class Runtime(_runtime_core.ProjectRuntime):
         require_task_identities = bump_migration.require_task_identities
         require_task_identities(current)
 
-    def _integrate_and_record(self, paths, candidate: 'dict', task: 'dict', cancel_event: 'Event | None' = None) -> 'dict':
-        """Refresh migration data after a successful merge."""
-        def refresh(build):
-            current = self.bump_state.load_state(paths.forum)
-            if bump_migration.is_migration(current["formalization"].get("contract") or {}):
-                bump_bootstrap.refresh(paths, build=build)
-
-        return _runtime_core._record_merge(
-            self, self.bump_jobs, self.bump_state, paths, candidate, task, cancel_event, migration_update=refresh,
-        )
+    def _refresh_migration(self, paths, build):
+        """Refresh migration data after publication of a verified merge."""
+        current = self.bump_state.load_state(paths.forum)
+        if bump_migration.is_migration(current["formalization"].get("contract") or {}):
+            bump_bootstrap.refresh(paths, build=build)
 
     async def run_formalizing_runtime(self, roster, paths, mcp: 'dict', base_prompt: 'str') -> 'dict':
         """Start workers for available tasks. Use Forum events to check their submissions."""

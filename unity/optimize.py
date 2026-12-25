@@ -30,6 +30,7 @@ from . import artifacts
 from . import spawn as _shared_spawn
 from . import worktree as _shared
 from .config import Agent, Paths, load_paths, load_roster
+from .core import integration
 from .core import spawn as _spawn_core
 from .core import workflow as _workflow_core
 from .core import workspace
@@ -3441,35 +3442,21 @@ class Controller:
                     current["candidates"][candidate["candidate_id"]].update(status="rejected", verification=checked)
                 return False
             after = optimize_workflow.git(tree, "rev-parse", "HEAD")
-            journal = {"before": before, "after": after, "candidate_id": candidate["candidate_id"],
-                "task_id": candidate["task_id"], "files": candidate["files"], "measurements": checked["measurements"],
-                "verification": checked}
-            optimize_workflow.write_json(self.paths.forum / "integration.json", journal)
-            if optimize_workflow.git(root, "rev-parse", "HEAD") != before:
-                raise ValueError("Source changed during integration verification")
-            optimize_workflow.git(root, "merge", "--ff-only", after)
-            with optimize_workflow.jobs.cancellation_disabled():
-                self.recover_integration()
+            _workflow_core.publish(self, optimize_workflow, optimize_workflow.jobs, "optimize", candidate,
+                                   state, after, checked, files=candidate["files"], measurements=checked["measurements"])
             return True
 
     def recover_integration(self):
-        path = self.paths.forum / "integration.json"
-        if not path.exists(): return
-        journal = json.loads(path.read_text())
-        if journal.get("status") == "complete": return
-        head = optimize_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
-        if head == journal["before"]: return
-        if head != journal["after"]:
-            raise ValueError("Source differs from interrupted integration; no automatic reset")
-        state = self.state()
-        if state["main_sha"] not in {journal["before"], head}:
-            raise ValueError("Integration journal conflicts with checkpoint")
-        if state["candidates"][journal["candidate_id"]].get("status") != "merged":
-            optimize_workflow.tasks.refresh_affected(self.paths.forum, journal["files"], main_sha=head,
+        """Finish only the publication identified by the integration record."""
+        _workflow_core.recover(self, optimize_workflow, "optimize", self._record_integration)
+
+    def _record_integration(self, journal, state, row):
+        """Refresh the affected tasks and measurements once for the published candidate."""
+        if row.get("status") != "merged":
+            optimize_workflow.tasks.refresh_affected(self.paths.forum, journal["files"], main_sha=journal["after"],
                 inventory=optimize_workflow.tasks.scan_sources(self.paths.project_root, optimize_workflow.source_files(self.paths.project_root)),
                 measurements=journal["measurements"], integrated_task_id=journal["task_id"],
                 integrated_candidate_id=journal["candidate_id"], verification=journal["verification"])
-        optimize_workflow.write_json(path, {**journal, "status": "complete"})
 
     async def handle_requests(self):
         requests = [row for row in self.state()["scope_requests"].values() if row["status"] == "pending"]
@@ -3571,7 +3558,8 @@ class Controller:
 
     async def run(self):
         self.recover_setup()
-        self.recover_integration()
+        with optimize_workflow.merge_lock(self.paths):
+            self.recover_integration()
         if optimize_workflow.git(self.paths.project_root, "rev-parse", "HEAD") != self.state()["main_sha"]:
             raise ValueError("Source differs from Optimize checkpoint; no automatic reset")
         try:
@@ -3768,6 +3756,24 @@ keep."""
                 raise ValueError("Optimize checkpoint exists; use --continue in this same project")
             assert_closed(paths.project_root)
             definition = self.metrics.load_metric(paths.project_root, metric)
+
+            def checked_checkpoint():
+                state = self.tasks.load(paths.forum)
+                if state["root"] != str(paths.project_root) or state["metric"] != definition or state["scope"]["targets"] != targets:
+                    raise ValueError("Project, metric or targets differ from saved Optimize context")
+                saved_limit = state["config"].get("max_rounds")
+                if saved_limit != (None if math.isinf(max_attempts) else max_attempts):
+                    raise ValueError("MAX_ATTEMPTS differs from retained round budget; not reset by --continue")
+                if state["config"]["primary"] != roster.primary.name or state["config"]["agents"] != names:
+                    raise ValueError("Roster identities differ from saved Optimize run")
+                return state
+
+            # An interrupted fast-forward can leave the verified tree in the index.
+            # Bind recovery to the requested run before checking for other edits.
+            if present and (integration.load(paths.forum / "integration.json") or {}).get("phase"):
+                checked_checkpoint()
+                with self.merge_lock(paths):
+                    self.Controller(paths, roster, max_attempts=max_attempts).recover_integration()
             if self.git(paths.project_root, "status", "--porcelain", "--untracked-files=no"):
                 raise ValueError("Commit or separately preserve source edits before Optimize; no files reset")
             tracked = set(self.git(paths.project_root, "ls-files", "-z", raw=True).split("\0"))
@@ -3784,14 +3790,7 @@ keep."""
                     config={"primary": roster.primary.name, "agents": names, "targets": targets, "lake_args": [],
                             "real_lake": shutil.which("lake"), "max_rounds": None if math.isinf(max_attempts) else max_attempts})
             else:
-                state = self.tasks.load(paths.forum)
-                if state["root"] != str(paths.project_root) or state["metric"] != definition or state["scope"]["targets"] != targets:
-                    raise ValueError("Project, metric or targets differ from saved Optimize context")
-                saved_limit = state["config"].get("max_rounds")
-                if saved_limit != (None if math.isinf(max_attempts) else max_attempts):
-                    raise ValueError("MAX_ATTEMPTS differs from retained round budget; not reset by --continue")
-                if state["config"]["primary"] != roster.primary.name or state["config"]["agents"] != names:
-                    raise ValueError("Roster identities differ from saved Optimize run")
+                state = checked_checkpoint()
                 if state["phase"] == "complete":
                     identity = self.verification.file_identity(paths.project_root, scope=state["scope"], lake_args=state["config"].get("lake_args", []))
                     if identity != state["review"]["snapshot"]["source_identity"]:

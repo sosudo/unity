@@ -362,6 +362,36 @@ sum of invocation times. It excludes the interval between invocations.
 - Measurement is separate from the budget record. A log error does not stop a
   pipeline. A missing or damaged record can prevent a complete report.
 
+### Verification evidence
+
+When a command saves a decision, the report includes `evidence`. This record
+identifies the original request, input files, Git revisions, dependencies,
+Lean toolchain, package manifest and Unity implementation. It links the
+decision to the checks, review and measurement record for that invocation.
+Unity stores hashes in this record. It keeps the source text and proof
+text out of the record. A missing value is `null`.
+
+The report compares the record with the current project and Unity files.
+The value of `evidence_status` is `current` for a match, `stale` for a
+difference and `unknown` if the original record is unavailable. Check
+`outcome` and `decision` separately. A stopped invocation can still have
+a matching record from a previous decision. The comparison cannot approve
+a result or replace a check.
+
+### Recovery after an interrupted merge
+
+Prove, Solve, Autoformalize, Formalize, Bump and Optimize save a local
+merge journal in their Forum directory. If an interruption occurs,
+use `--continue` in the same project. Unity checks the saved candidate,
+verification code, Git branch, commit, index and tracked files. It can
+finish a verified merge without a second commit. It can also restore
+an identified staged change and let the command retry the candidate.
+If the evidence or checkout differs, Unity stops for inspection. Preserve
+the journal and local changes until you identify the difference.
+
+Create and Verify keep the primary agent in control of merges. Their
+evidence identifies the review decision and its approval record.
+
 ### Optional independent check
 
 The normal command and report never start a checker. To check a completed

@@ -68,9 +68,7 @@ def _implementation():
     package = Path(__file__).resolve().parent
     identity = {"revision": None, "files_sha256": None}
     with suppress(OSError):
-        files = {str(p.relative_to(package)): validation._digest(p.read_bytes())
-                 for p in package.rglob("*") if p.suffix in {".py", ".lean", ".md"} and p.is_file()}
-        identity["files_sha256"] = validation._digest(validation._encode(files))
+        identity["files_sha256"] = validation.implementation_sha256()
     if (package.parent / ".git").exists():
         with suppress(OSError, subprocess.SubprocessError):
             identity["revision"] = subprocess.check_output(
@@ -137,9 +135,10 @@ class _Run:
         selection = {k: options[k] for k in ("targets", "project_scope", "metric", "version", "modules")
                      if options.get(k) is not None}
         self.initial = _snapshot(root, command)
-        self.write("start", command=command, run_id=directory.name, invocation_id=invocation,
-                   started_ns=time_ns(), continued=resume, initial=self.initial,
-                   selection=selection, unity=_implementation())
+        self.header = dict(command=command, run_id=directory.name, invocation_id=invocation,
+                           started_ns=time_ns(), continued=resume, initial=self.initial,
+                           selection=selection, unity=_implementation())
+        self.write("start", **self.header)
 
     def write(self, event, **fields):
         self.count += 1
@@ -161,8 +160,13 @@ class _Run:
         elif outcome is None:
             approved = ((final or {}).get("result") or {}).get("approved")
             outcome = "completed" if approved else "returned"
+        evidence = None
+        with suppress(Exception):
+            original = self.path.parent / (self.header["run_id"] + ".jsonl")
+            first = self.header if original == self.path else next(_rows(original))
+            evidence = validation.evidence(self.root, self.command, first, dict(self.header, outcome=outcome), final)
         self.write("end", outcome=outcome, seconds=_duration(self.start), final=final,
-                   rejected_start=bool(rejected))
+                   rejected_start=bool(rejected), evidence=evidence)
 
 
 @contextmanager
@@ -327,6 +331,21 @@ def _check(root, directory, request, checker):
     return unknown
 
 
+def _evidence_status(root, command, first, last):
+    """Compare recorded evidence with current inputs. This check cannot approve a result."""
+    record = last.get("evidence")
+    if (not isinstance(record, dict) or first["continued"] or not first.get("initial")
+            or first["invocation_id"] != first["run_id"] or not record.get("implementation_sha256")):
+        return "unknown"
+    with suppress(Exception):
+        if record["implementation_sha256"] != _implementation()["files_sha256"]:
+            return "stale"
+        final = validation.snapshot(root, command)
+        if final == last["final"] and validation.evidence(root, command, first, last, final) == record:
+            return "current"
+    return "stale"
+
+
 def report(root: Path, command: str, run_id=None, *, checker=None):
     """Return a report for the selected run. Use the latest run by default."""
     root = root.resolve()
@@ -348,7 +367,8 @@ def report(root: Path, command: str, run_id=None, *, checker=None):
     return dict(request, history_complete=complete, seconds=sum(durations) if complete else None,
                 agents={key: _totals(rows, complete) for key, rows in agents.items()},
                 invocations=invocations, calls=calls, attempts=attempts, **_totals(attempts, complete),
-                independent=_check(root, directory, request, checker))
+                independent=_check(root, directory, request, checker),
+                evidence=last.get("evidence"), evidence_status=_evidence_status(root, command, first, last))
 
 
 def main():

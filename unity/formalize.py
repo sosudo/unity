@@ -248,7 +248,7 @@ class Contract(_contract_core.ProjectContract):
         directory = Path(__file__).parent
         policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
             "formalize.py", "project_contract.lean", "formalize_workspace.lean", "core/contract.py",
-            "core/spec.py", "core/runtime.py", "core/state.py", "core/workspace.py", "core/project.py",
+            "core/spec.py", "core/runtime.py", "core/integration.py", "core/state.py", "core/workspace.py", "core/project.py",
             "core/delta.py",
         )}
         return self.digest(policy)
@@ -743,6 +743,8 @@ async def _run_formalize(paths, continue_, targets, project_scope=None):
     if previous.get("run_id") and not continue_:
         raise click.ClickException("Formalize history already exists; use --continue. Existing evidence was not overwritten.")
     fresh = not previous.get("run_id")
+    if fresh:
+        _runtime_core.require_finished_merge(_hooks, paths)
     if not fresh and not formalize_project.baseline_is_valid(previous.get("project_baseline")):
         raise click.ClickException(
             "This Formalize run has no valid existing-project baseline; legacy state cannot be continued. "
@@ -764,6 +766,7 @@ async def _run_formalize(paths, continue_, targets, project_scope=None):
     roster = _command_core.command_roster(_hooks, formalize_state, paths)
     if not fresh:
         _command_core.recover_sources(_hooks, formalize_jobs, formalize_state, paths, root)
+        previous = formalize_state.load_state(paths.forum)
     try:
         if fresh:
             # Clear only the prior invocation's stop before owned checks begin.

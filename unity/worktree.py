@@ -6,12 +6,13 @@ import logging
 import json
 import re
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 import fcntl
 
 from . import artifacts, candidate_review, lake
+from .core import integration
 
 
 def _safe(name: str) -> str:
@@ -154,12 +155,24 @@ def verify_candidate_commit(
     return resolved
 
 
-@contextmanager
 def _merge_lock(project_path: Path):
+    """Acquire the project merge lock."""
+    return _candidate_lock(project_path)
+
+
+@contextmanager
+def _candidate_lock(project_path, on_contention=None):
+    """Report an active reservation to a duplicate caller. Serialize other merges."""
     lock_path = Path(project_path) / ".unity" / "forum" / "merge.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if on_contention and (conflict := on_contention()):
+                yield conflict
+                return
+            fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield
         finally:
@@ -168,10 +181,30 @@ def _merge_lock(project_path: Path):
 
 def sync_candidate_to_main(project_path: Path, candidate: dict, declaration: dict) -> dict:
     """Apply, build, mechanically review, and commit one exact candidate atomically."""
+    return _sync_candidate(project_path, candidate, declaration)
+
+
+def _cherry_pick_tree(root, before, candidate):
+    """Find the exact tree before Git changes any files in the main checkout."""
+    *parents, tree = _git(root, "show", "--no-patch", "--format=%P %T", candidate, check=True).stdout.split()
+    if parents == [before]:
+        return tree
+    if len(parents) > 1:
+        raise ValueError("Cannot cherry-pick a merge commit without a mainline")
+    # A cherry-pick uses the candidate's parent, even when other work has reached main.
+    base = f"--merge-base={parents[0]}" if parents else "--allow-unrelated-histories"
+    result = _git(root, "merge-tree", "--write-tree", base, before, candidate)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "candidate conflicts with main")
+    return result.stdout.splitlines()[0]
+
+
+def _sync_candidate(project_path, candidate, declaration, journal=None):
+    """Keep the Forum merge lock until the controller records the result."""
     project_path = Path(project_path)
     candidate_sha = candidate["commit_sha"]
     decl = candidate["decl"]
-    with _merge_lock(project_path):
+    with _merge_lock(project_path) if journal is None else nullcontext():
         dirty = _git(project_path, "status", "--porcelain", "--untracked-files=no", check=True)
         if dirty.stdout.strip():
             return {
@@ -183,16 +216,41 @@ def sync_candidate_to_main(project_path: Path, candidate: dict, declaration: dic
                 "git_status": dirty.stdout.splitlines()[:100],
             }
         before = main_commit(project_path)
+
+        def rollback():
+            """Keep any edit or commit that the controller cannot identify."""
+            if not journal:
+                _git(project_path, "reset", "--hard", before)
+                return
+            path, op = journal
+            if integration.load(path) != op:
+                raise ValueError("Prove integration record changed during verification")
+            position = integration.position(project_path, op)
+            if position == "applied":
+                integration.restore(project_path, op)
+            elif position != "before":
+                raise ValueError("A commit exists for the interrupted Prove merge")
+
+        if journal:
+            if integration.position(project_path, journal[1]) != "before":
+                raise ValueError("Prove main changed before the candidate was applied")
+            tree = _cherry_pick_tree(project_path, before, candidate_sha)
+            integration.check_new_paths(project_path, before, tree)
+            integration.advance(*journal, "prepared", tree=tree)
         applied = _git(project_path, "cherry-pick", "--no-commit", candidate_sha)
         if applied.returncode != 0:
-            _git(project_path, "reset", "--hard", before)
+            rollback()
             return {"ok": False, "error": applied.stderr.strip() or "candidate conflicts with main"}
+        if journal:
+            if integration.position(project_path, journal[1]) != "applied":
+                raise ValueError("Prove did not apply the expected change")
+            integration.advance(*journal, "applied")
         try:
             build = subprocess.run(
                 ["lake", "build"], cwd=project_path, capture_output=True, text=True, check=False,
             )
         except OSError as exc:
-            _git(project_path, "reset", "--hard", before)
+            rollback()
             return {"ok": False, "error": f"could not run lake build: {exc}"}
         build_output = "\n".join(
             part.rstrip("\n") for part in (build.stdout, build.stderr) if part
@@ -221,7 +279,7 @@ def sync_candidate_to_main(project_path: Path, candidate: dict, declaration: dic
         else:
             build_record = {"returncode": build.returncode}
         if build.returncode != 0:
-            _git(project_path, "reset", "--hard", before)
+            rollback()
             summary = artifacts.preview_text(build_output, 4000)
             return {
                 "ok": False,
@@ -238,7 +296,7 @@ def sync_candidate_to_main(project_path: Path, candidate: dict, declaration: dic
                 },
             }
         if _git(project_path, "diff", "--quiet").returncode != 0:
-            _git(project_path, "reset", "--hard", before)
+            rollback()
             return {
                 "ok": False,
                 "error": "lake build changed tracked files outside the candidate index",
@@ -280,7 +338,7 @@ def sync_candidate_to_main(project_path: Path, candidate: dict, declaration: dic
             )
             verification["artifact_id"] = stored_review["artifact_id"]
         except Exception as exc:
-            _git(project_path, "reset", "--hard", before)
+            rollback()
             return {
                 "ok": False,
                 "error": f"mechanical declaration reviewer failed: {exc}",
@@ -296,7 +354,7 @@ def sync_candidate_to_main(project_path: Path, candidate: dict, declaration: dic
                 },
             }
         if verification["status"] != "passed":
-            _git(project_path, "reset", "--hard", before)
+            rollback()
             return {
                 "ok": False,
                 "error": "candidate declaration review failed: "
@@ -304,9 +362,15 @@ def sync_candidate_to_main(project_path: Path, candidate: dict, declaration: dic
                 "build": build_record,
                 "verification": verification,
             }
-        commit = _git(project_path, "commit", "-m", f"UNITY: merge chunk {decl}")
+        message = f"UNITY: merge chunk {decl}"
+        if journal:
+            if integration.position(project_path, journal[1]) != "applied":
+                raise ValueError("Prove main changed during candidate verification")
+            integration.advance(*journal, "verified", tree=review_index_tree, build=build_record,
+                                verification=verification, message=message)
+        commit = _git(project_path, "commit", "-m", message)
         if commit.returncode != 0:
-            _git(project_path, "reset", "--hard", before)
+            rollback()
             return {"ok": False, "error": commit.stderr.strip() or "could not commit candidate"}
         merged_sha = main_commit(project_path)
         return {

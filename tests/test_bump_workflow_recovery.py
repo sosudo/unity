@@ -222,6 +222,103 @@ class WorkflowRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.controller.integrate(candidate)["accepted"])
         self.assertEqual(self.controller.state()["config"]["revision"], 0)
 
+    async def test_publication_preserves_ignored_files_before_and_during_fast_forward(self):
+        _, candidate = self.submit("New")
+        local = self.root / "New.lean"
+        (self.root / ".git/info/exclude").write_text("New.lean\n")
+        git = bump_workflow.git
+
+        def race(root, *args, **options):
+            if args[:2] == ("merge", "--ff-only"):
+                self.assertFalse(local.exists(), "A local file must prevent publication")
+                local.write_text("late local work")
+            return git(root, *args, **options)
+
+        with patch.object(bump_verification, "audit_sources", return_value={"issues": []}), \
+             patch.object(bump_verification, "build", return_value=self.successful_build()):
+            for text in ("local work", "late local work"):
+                with self.subTest(text=text):
+                    if text == "local work":
+                        local.write_text(text)
+                    with patch.object(bump_workflow, "git", side_effect=race):
+                        with self.assertRaises(ValueError):
+                            self.controller.integrate(candidate)
+                    self.controller.recover_integration()
+                    self.assertEqual(local.read_text(), text)
+                    self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), self.base)
+                    self.assertEqual(self.controller.state()["main_sha"], self.base)
+                    local.unlink()
+            self.assertTrue(self.controller.integrate(candidate)["accepted"])
+        self.assertEqual(local.read_text(), "def new := 1\n")
+
+    async def test_interrupted_publication_before_merge_retries_the_checked_candidate(self):
+        _, candidate = self.submit()
+        path = self.paths.forum / "integration.json"
+        git = bump_workflow.git
+
+        def interrupt(root, *args, **options):
+            if args[:2] == ("merge", "--ff-only"):
+                raise OSError("interrupted before publication")
+            return git(root, *args, **options)
+
+        with patch.object(bump_verification, "audit_sources", return_value={"issues": []}), \
+             patch.object(bump_verification, "build", return_value=self.successful_build()) as build:
+            with patch.object(bump_workflow, "git", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "before publication"):
+                    self.controller.integrate(candidate)
+            self.assertEqual(json.loads(path.read_text())["phase"], "verified")
+            self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), self.base)
+            self.controller.recover_integration()
+            self.assertEqual(json.loads(path.read_text())["phase"], "restored")
+            self.assertEqual(self.controller.state()["candidates"][candidate["candidate_id"]]["status"], "submitted")
+            self.assertTrue(self.controller.integrate(candidate)["accepted"])
+            self.assertEqual(build.call_count, 2)
+        record = json.loads(path.read_text())
+        self.assertEqual(record["phase"], "complete")
+        self.assertEqual(record["candidate_id"], candidate["candidate_id"])
+        self.assertEqual(record["build"], self.successful_build())
+        self.assertTrue(record["verification"]["accepted"])
+
+    async def test_recovery_refuses_changed_candidate_then_releases_files_once(self):
+        _, candidate = self.submit()
+        cid = candidate["candidate_id"]
+        with patch.object(bump_verification, "audit_sources", return_value={"issues": []}), \
+             patch.object(bump_verification, "build", return_value=self.successful_build()), \
+             patch.object(self.controller, "recover_integration", side_effect=OSError("after publication")):
+            with self.assertRaisesRegex(OSError, "after publication"):
+                self.controller.integrate(candidate)
+        head = self.git(self.root, "rev-parse", "HEAD")
+        with bump_tasks.transaction(self.paths.forum) as state:
+            state["candidates"][cid]["commit_sha"] = self.base
+        before = self.controller.state()
+        with self.assertRaises(ValueError):
+            self.controller.recover_integration()
+        self.assertEqual(self.controller.state(), before)
+        with bump_tasks.transaction(self.paths.forum) as state:
+            state["candidates"][cid]["commit_sha"] = candidate["commit_sha"]
+        with patch.object(bump_tasks, "release", side_effect=OSError("release interrupted")):
+            with self.assertRaisesRegex(OSError, "release interrupted"):
+                self.controller.recover_integration()
+        partial = self.controller.state()
+        self.assertEqual(partial["candidates"][cid]["merged_sha"], head)
+        self.assertTrue(partial["leases"])
+        with bump_tasks.transaction(self.paths.forum) as state:
+            state["leases"]["A.lean"]["author"] = "Charlie"
+        changed = self.controller.state()
+        with self.assertRaises(ValueError):
+            self.controller.recover_integration()
+        self.assertEqual(self.controller.state(), changed)
+        with bump_tasks.transaction(self.paths.forum) as state:
+            state["leases"] = partial["leases"]
+        partial = self.controller.state()
+        self.controller.recover_integration()
+        recovered = self.controller.state()
+        self.assertFalse(recovered["leases"])
+        self.assertEqual(recovered["revision"], partial["revision"] + 1)
+        self.controller.recover_integration()
+        self.assertEqual(self.controller.state(), recovered)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), head)
+
     async def test_path_bearing_final_audit_failure_returns_to_repair(self):
         issue = {"kind": "introduced_sorry", "path": "A.lean", "line": 1, "column": 1}
         snapshot = {"snapshot_id": "offline-failed-audit", "main_sha": self.base, "base_sha": self.base,
