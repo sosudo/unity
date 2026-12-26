@@ -17,7 +17,9 @@ from unity.forum import optimize_server as forum
 from unity.config import Agent, Roster
 
 
-class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
+class OptimizeFixture:
+    extra_files = {}
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="optimize-integration-offline-")
         self.addCleanup(self.temp.cleanup)
@@ -27,6 +29,8 @@ class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.git(self.root, "config", "user.email", "fixture@localhost")
         self.write(".gitignore", ".unity/\n.worktrees/\n.lake/\n.env\n")
         self.write("Example.lean", "theorem first : True := by\n  have h : True := by trivial\n  exact h\n")
+        for path, body in self.extra_files.items():
+            self.write(path, body)
         self.write("lean-toolchain", "leanprover/lean4:v4.34.1\n")
         self.write("lakefile.toml", 'name = "Example"\n')
         self.git(self.root, "add", ".")
@@ -34,7 +38,8 @@ class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         metric_text = (Path(metrics.__file__).parent / "defaults" / "metrics" / "length.md").read_text()
         self.write(".unity/metrics/length.md", metric_text)
         self.metric = metrics.load_metric(self.root, "length")
-        self.scope = {"files": ["Example.lean"], "modules": ["Example"], "targets": "Universe"}
+        modules = {name: Path(name).stem for name in ["Example.lean", *self.extra_files]}
+        self.scope = {"files": list(modules), "modules": list(modules.values()), "targets": "Universe"}
         self.paths = workflow.paths_for(self.root)
         self.roster = Roster([Agent(name, "offline-fixture", "openai", "codex", 5, None, None, None, None, name == "Primary")
                               for name in ("Primary", "Peer")])
@@ -44,7 +49,7 @@ class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         mock = patch.object(jobs, "run", side_effect=self.fake_job)
         mock.start()
         self.addCleanup(mock.stop)
-        discover = patch("unity.optimize.optimize_workspace.discover", return_value={"modules": {"Example.lean": "Example"}, "unmatched": [], "issues": []})
+        discover = patch("unity.optimize.optimize_workspace.discover", return_value={"modules": modules, "unmatched": [], "issues": []})
         discover.start()
         self.addCleanup(discover.stop)
         self.addCleanup(patch.stopall)
@@ -58,9 +63,10 @@ class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.cid = next(iter(inventory["chunks"]))
         workflow.phase(self.paths, "chunking")
         forum.configure(self.paths.forum, self.root, "chunking", "Primary")
-        plan = forum.propose_chunk_plan("Primary", [{"chunk_ids": [self.cid]}], "Single declaration fixture")
+        plan = forum.propose_chunk_plan("Primary", [{"chunk_ids": [cid]} for cid in inventory["chunks"]], "Declaration fixture")
         tasks.accept_plan(self.paths.forum, plan["proposal_id"])
-        self.seed_measurement(self.cid)
+        for cid in inventory["chunks"]:
+            self.seed_measurement(cid)
         tasks.seal_baseline(self.paths.forum)
         with tasks.transaction(self.paths.forum) as state:
             state["measurements"] = deepcopy(state["baseline"]["measurements"])
@@ -150,6 +156,7 @@ class OptimizeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return [(None, None, tree)]
         return dispatch
 
+class OptimizeIntegrationTests(OptimizeFixture, unittest.IsolatedAsyncioTestCase):
     async def test_submit_select_integrate_refresh_primary_review_accepts(self):
         candidate = self.submit("Primary")
         await self.select_and_merge(candidate)

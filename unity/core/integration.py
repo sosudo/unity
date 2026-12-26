@@ -31,6 +31,22 @@ def digest(value):
     return _digest(_encode(value))
 
 
+def affected(dependencies: dict[str, set[str]], changed) -> set[str]:
+    """Return the changed inputs and all direct and indirect consumers."""
+    consumers = {}
+    for target, inputs in dependencies.items():
+        for item in inputs:
+            consumers.setdefault(item, set()).add(target)
+    result = set(changed)
+    pending = list(result)
+    while pending:
+        for target in consumers.get(pending.pop(), ()):
+            if target not in result:
+                result.add(target)
+                pending.append(target)
+    return result
+
+
 def _candidate(candidate):
     return digest({k: candidate[k] for k in _INPUTS if k in candidate})
 

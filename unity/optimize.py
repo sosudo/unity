@@ -809,8 +809,13 @@ measurements."""
                 raise ValueError("strategy not claimed by this worker")
             if root == Path(state["root"]).resolve() or not root.is_dir():
                 raise ValueError("optimization requires an existing private worktree")
-            if state["main_sha"] != base_main_sha:
-                raise ValueError("assignment base is stale")
+            late = state["main_sha"] != base_main_sha
+            if late:
+                dispatched = (state["rounds"]["active"] or {}).get("dispatched", [])
+                if not any(d["author"] == author and d["task_id"] == task["task_id"]
+                           and d.get("base_main_sha") == base_main_sha and d.get("worktree") == str(root)
+                           and d.get("closed") is False and self._can_replay(state, d) for d in dispatched):
+                    raise ValueError("assignment base is stale")
             if any(a["status"] == "running" and (a["author"] == author or Path(a["worktree"]).resolve() == root)
                    for a in state["assignments"].values()):
                 raise ValueError("agent or private worktree already has an active assignment")
@@ -820,6 +825,8 @@ measurements."""
                           "task_revision": task["revision"], "config_revision": state["config"]["revision"],
                           "round": (state["rounds"]["active"] or {}).get("number"), "status": "running", "at": self.now()}
             state["assignments"][aid] = assignment
+            if late:
+                assignment["replay"] = self._replay_key(state, assignment, state["main_sha"])
             task["assignments"].append(aid)
             task["status"] = "running"
             row.update(status="running", assignment_id=aid)
@@ -839,7 +846,7 @@ measurements."""
 
     def _candidate_identities(self, state: 'dict', row: 'dict') -> 'tuple[dict, dict]':
 
-        if row["base_main_sha"] != state["main_sha"]:
+        if row["base_main_sha"] != state["main_sha"] and not self._can_replay(state, row):
             raise MeasurementValidationError([{"code": "assignment_base_changed"}])
         options = {"scope": state["scope"], "lake_args": state["config"].get("lake_args", [])}
         current = optimize_verification.file_identity(Path(state["root"]), **options)
@@ -932,7 +939,9 @@ measurements."""
             candidate.pop("judgments", None)
             candidate["advisory_judgments"] = deepcopy(judgments)
             state["candidates"][cid] = candidate
-            row.update(status="submitted", candidate_id=cid)
+            row.update(status="submitted", candidate_id=cid, submitted_sha=private["main_sha"])
+            if row.pop("replay", None):
+                candidate["replay"] = self._replay_key(state, candidate, state["main_sha"])
             state["strategies"][row["strategy_id"]]["status"] = "submitted"
             self._event(state, "candidate_submitted", author, candidate_id=cid, task_id=row["task_id"])
         return deepcopy(candidate)
@@ -996,6 +1005,48 @@ measurements."""
             self._event(state, "scope_requested", author, request_id=rid, task_id=task_id)
         return deepcopy(row)
 
+    @staticmethod
+    def _replay_key(state, row, head):
+        """Bind permission to retry a patch to the assignment and the new revision."""
+        task = state["tasks"][row["task_id"]]
+        assignment = state["assignments"].get(row.get("assignment_id"), row)
+        keys = ("author", "task_id", "task_revision", "config_revision", "assignment_id",
+                "strategy_id", "worktree", "base_main_sha", "candidate_id", "submitted_sha", "commit_sha",
+                "diff_sha256", "files", "at")
+        return integration.digest([state["run_id"], head, state["config"], state["metric"], state["scope"],
+            state["baseline"].get("sha256"), [task[k] for k in ("revision", "dependencies", "chunk_ids", "files")],
+            [[item.get(k) for k in keys] for item in (assignment, row)]])
+
+    def _can_replay(self, state, row):
+        """Check the saved assignment before a late submission or a retry."""
+        task = state["tasks"].get(row["task_id"], {})
+        return (bool(row.get("replay")) and task.get("status") in {"running", "pending"}
+                and row["task_revision"] == task["revision"] and not task.get("needs_regroup")
+                and row["config_revision"] == state["config"]["revision"]
+                and (row.get("assignment_id") in state["assignments"] or row.get("closed") is False)
+                and row["replay"] == self._replay_key(state, row, state["main_sha"]))
+
+    @staticmethod
+    def _independent_tasks(state, inventory, changed, verification, dependencies):
+        """Exclude changed files and consumers of either the old or the new imports."""
+        old, new = state["files"], (inventory or {}).get("files", {})
+        mapped = (verification or {}).get("build", {}).get("selected_modules", {})
+        if (not changed or not (verification or {}).get("passed") or not changed <= mapped.keys()
+                or old.keys() != new.keys() or not changed <= new.keys()):
+            return set()
+        imports, unknown = _workflow_core.module_inputs(old, mapped)
+        latest, uncertain = _workflow_core.module_inputs(new, mapped, state["root"])
+        dirty = changed | unknown | uncertain
+        for path, sources in imports.items():
+            sources.update(latest[path])
+            if old[path] != new[path] or not new[path].get("sha256"):
+                dirty.add(path)
+        clean = new.keys() - integration.affected(imports, dirty)
+        unsafe = {tid for tid, task in state["tasks"].items() if not set(task["files"]) <= clean
+                  or not set(task["dependencies"]) <= dependencies.keys() or task.get("needs_regroup")
+                  or any(cid not in inventory["chunks"] for cid in task["chunk_ids"])}
+        return dependencies.keys() - integration.affected(dependencies, unsafe)
+
     def refresh_affected(self, forum_dir: 'Path', changed_files: 'list[str]', *, main_sha: 'str',
                          inventory: 'dict | None' = None, measurements: 'dict | None' = None,
                          integrated_task_id: 'str | None' = None, integrated_candidate_id: 'str | None' = None,
@@ -1012,23 +1063,41 @@ measurements."""
                 return deepcopy(state)
             if integrated and integrated["task_id"] != integrated_task_id:
                 raise ValueError("integrated candidate task does not match journal")
-            affected = {tid for tid, task in state["tasks"].items() if task["status"] != "grouped" and changed & set(task["files"])}
-            while True:
-                expanded = affected | {tid for tid, task in state["tasks"].items() if task["status"] != "grouped" and affected & set(task["dependencies"])}
-                if expanded == affected: break
-                affected = expanded
+            dependencies = {tid: set(task["dependencies"]) for tid, task in state["tasks"].items()
+                            if task["status"] != "grouped"}
+            affected = integration.affected(dependencies,
+                {tid for tid in dependencies if changed.intersection(state["tasks"][tid]["files"])})
+            eligible = self._independent_tasks(state, inventory, changed, verification, dependencies)
+
+            def retain(row):
+                """Allow replay only across an uninterrupted sequence of independent changes."""
+                bound = row.get("assignment_id") in state["assignments"] or row.get("closed") is False
+                if (bound and row["task_id"] in eligible
+                        and row["task_revision"] == state["tasks"][row["task_id"]]["revision"]
+                        and row.get("config_revision") == state["config"]["revision"]
+                        and (row["base_main_sha"] == state["main_sha"] or self._can_replay(state, row))):
+                    row["replay"] = self._replay_key(state, row, main_sha)
+                else:
+                    row.pop("replay", None)
+
+            for candidate in state["candidates"].values():
+                if (candidate["status"] in {"submitted", "checked", "selected"} or candidate.get("replay")) and candidate["base_main_sha"] != main_sha:
+                    retain(candidate)
+                    candidate["status"] = "stale"
+            for assignment in state["assignments"].values():
+                if assignment["status"] == "running":
+                    retain(assignment)
+                    if assignment["task_id"] in affected:
+                        assignment["refresh_required"] = True
+            for dispatch in (state["rounds"]["active"] or {}).get("dispatched", []):
+                if dispatch.get("closed") is False and dispatch.get("worktree"):
+                    retain(dispatch)
             state["main_sha"] = main_sha
             state["review"] = {}
             for tid in affected:
                 task = state["tasks"][tid]
                 task["revision"] += 1
                 task["status"] = "complete" if tid == integrated_task_id else "pending"
-            for candidate in state["candidates"].values():
-                if candidate["status"] in {"submitted", "checked", "selected"} and candidate["base_main_sha"] != main_sha:
-                    candidate["status"] = "stale"
-            for assignment in state["assignments"].values():
-                if assignment["status"] == "running" and assignment["task_id"] in affected:
-                    assignment["refresh_required"] = True
             if inventory is not None:
                 inventory = deepcopy(inventory)
                 missing = set(state["chunks"]) - inventory["chunks"].keys()
@@ -3317,7 +3386,8 @@ class Controller:
                 tree = optimize_workflow.task_worktree(self.paths, agent.name, tid)
                 optimize_workflow.tasks.record_dispatch(self.paths.forum, agent.name, tid)
                 with optimize_workflow.tasks.transaction(self.paths.forum) as current:
-                    current["rounds"]["active"]["dispatched"][-1].update(worktree=str(tree), closed=False)
+                    current["rounds"]["active"]["dispatched"][-1].update(
+                        worktree=str(tree.resolve()), closed=False, config_revision=current["config"]["revision"])
                 interrupt = asyncio.Event()
                 worker = asyncio.create_task(self.worker(agent, tid, tree, "optimizing", interrupt))
                 self.workers[agent.name] = {"task": worker, "interrupt": interrupt, "task_id": tid, "tree": tree}
@@ -3355,46 +3425,106 @@ class Controller:
                 raise result
         await self.reap_workers()
 
+    @staticmethod
+    def _private_patch(candidate, task):
+        """Read the submitted commit and confirm its original base and file scope."""
+        tree, base = Path(candidate["worktree"]), candidate["base_main_sha"]
+        if optimize_workflow.git(tree, "status", "--porcelain", "--untracked-files=all"):
+            return None, {"passed": False, "reason": "Commit the exact candidate before submission"}
+        head = optimize_workflow.git(tree, "rev-parse", "HEAD")
+        if candidate.get("commit_sha") and candidate["commit_sha"] != head:
+            return None, {"passed": False, "reason": "Submitted candidate commit changed"}
+        if optimize_workflow.git(tree, "merge-base", head, base) != base:
+            return None, {"passed": False, "reason": "Candidate does not descend from its bound integration base"}
+        diff = optimize_workflow.git(tree, "diff", "--binary", "--full-index", "--no-ext-diff", base, head, raw=True)
+        changed = optimize_workflow.git(tree, "diff", "--name-only", "--no-renames", base, head).splitlines()
+        if not changed or set(changed) - set(task["files"]):
+            return None, {"passed": False, "reason": "Candidate is empty or changes unassigned files"}
+        return diff, {"commit_sha": head, "files": changed, "diff_sha256": hashlib.sha256(diff.encode()).hexdigest()}
+
     async def check_candidate(self, candidate):
         state = self.state()
         tree, root = Path(candidate["worktree"]), self.paths.project_root
         task = state["tasks"][candidate["task_id"]]
         if candidate["base_main_sha"] != state["main_sha"] or candidate["task_revision"] != task["revision"]:
             return {"passed": False, "reason": "Stale integration base; keep patch and remeasure on current source", "stale": True}
-        if optimize_workflow.git(tree, "status", "--porcelain", "--untracked-files=all"):
-            return {"passed": False, "reason": "Commit the exact candidate before submission"}
-        head = optimize_workflow.git(tree, "rev-parse", "HEAD")
-        if candidate.get("commit_sha") and candidate["commit_sha"] != head:
-            return {"passed": False, "reason": "Submitted candidate commit changed"}
-        if optimize_workflow.git(tree, "merge-base", head, state["main_sha"]) != state["main_sha"]:
-            return {"passed": False, "reason": "Candidate does not descend from its bound integration base"}
-        diff = optimize_workflow.git(tree, "diff", "--binary", "--full-index", "--no-ext-diff", state["main_sha"], head, raw=True)
-        changed = optimize_workflow.git(tree, "diff", "--name-only", "--no-renames", state["main_sha"], head).splitlines()
-        if not changed or set(changed) - set(task["files"]):
-            return {"passed": False, "reason": "Candidate is empty or changes unassigned files"}
+        diff, evidence = self._private_patch(candidate, task)
+        if not diff:
+            return evidence
         result = await optimize_workflow.verification.verify_candidate_scored(tree, before_root=root,
             baseline=state["baseline"], metric=state["metric"],
             scope=state["scope"], task=task, evaluator=self.evaluator(), run_checked=self.checked_job,
-            before_cache=self.measurement_cache or state["baseline"],
+            before_cache=None if candidate.get("replay_of") and not candidate.get("verification") else self.measurement_cache or state["baseline"],
             after_cache=candidate.get("verification"),
             project_root=root, lake_args=state["config"].get("lake_args", []),
             config_revision=state["config"]["revision"])
-        return {**result, "commit_sha": head, "files": changed,
-                "diff_sha256": hashlib.sha256(diff.encode()).hexdigest()}
+        return {**result, **evidence}
+
+    def _apply_patch(self, task_id, diff):
+        """Apply a patch in a new controller worktree. Never reset the worker's checkout."""
+        tree = optimize_workflow.task_worktree(self.paths, "integration", task_id)
+        if optimize_workflow.git(tree, "apply", "--3way", "--index", "-", input=diff, check=False).returncode:
+            return None
+        optimize_workflow.git(tree, "-c", "user.name=Unity", "-c", "user.email=unity@localhost", "commit", "-m",
+                              "UNITY: merge chunk " + task_id)
+        return tree
+
+    def _replay(self, state, old):
+        """Retry one independent patch. Keep all earlier scores and decisions on the original record."""
+        if not optimize_workflow.tasks._can_replay(state, old):
+            return None
+        root, head = self.paths.project_root, state["main_sha"]
+        task = state["tasks"][old["task_id"]]
+        if (optimize_workflow.git(root, "rev-parse", "HEAD") != head
+                or optimize_workflow.git(root, "status", "--porcelain", "--untracked-files=no")):
+            raise ValueError("Project changed outside Optimize integration; no reset performed")
+        if not Path(old["worktree"]).is_dir():
+            return None
+        diff, source = self._private_patch(old, task)
+        commit = (old["commit_sha"] if old.get("replay_of") else
+                  state["assignments"][old["assignment_id"]].get("submitted_sha"))
+        if (not diff or commit != source["commit_sha"] or old.get("diff_sha256", source["diff_sha256"]) != source["diff_sha256"]
+                or optimize_workflow.git(root, "merge-base", head, old["base_main_sha"]) != old["base_main_sha"]):
+            return None
+        tree = self._apply_patch(task["task_id"], diff)
+        if not tree:
+            return None
+        proposal = {k: old[k] for k in ("author", "assignment_id", "strategy_id", "task_id", "task_revision",
+                                          "config_revision", "notes")}
+        proposal.update(base_main_sha=head, worktree=str(tree), commit_sha=optimize_workflow.git(tree, "rev-parse", "HEAD"),
+                        replay_of=old["candidate_id"], at=optimize_workflow.tasks.now(), measurements={},
+                        endorsements=[], objections=[])
+        if self._private_patch(proposal, task)[0] == diff:
+            return proposal
 
     async def check_submissions(self):
         for candidate in self.state()["candidates"].values():
-            if candidate["status"] != "submitted":
+            replay = candidate.get("replay")
+            if candidate["status"] != "submitted" and not replay:
                 continue
             owner = self.workers.get(candidate["author"])
             if owner and str(owner["tree"]) == candidate["worktree"]:
                 # A worker may submit before finishing; never check mutable source.
                 continue
-            result = await self.check_candidate(candidate)
+            proposal = self._replay(self.state(), candidate) if replay else candidate
+            result = await self.check_candidate(proposal) if proposal else {}
             if result.get("comparison"):
                 self.measurement_cache = result["comparison"]
             with optimize_workflow.tasks.transaction(self.paths.forum) as state:
                 row = state["candidates"][candidate["candidate_id"]]
+                if replay:
+                    if row.get("replay") != replay:
+                        continue
+                    valid = proposal and optimize_workflow.tasks._can_replay(state, row)
+                    row.pop("replay")
+                    row["status"] = "stale"
+                    if not valid:
+                        continue
+                    cid = "candidate-" + str(len(state["candidates"]) + 1)
+                    row["replayed_as"] = proposal["candidate_id"] = cid
+                    row = state["candidates"][cid] = proposal
+                    optimize_workflow.tasks._event(state, "candidate_replayed", "controller",
+                        candidate_id=cid, replay_of=candidate["candidate_id"], task_id=row["task_id"])
                 row.update(status="checked" if result["passed"] else "stale" if result.get("stale") else "rejected",
                            verification=result)
                 if "measurements" in result:
@@ -3422,15 +3552,12 @@ class Controller:
                 with optimize_workflow.tasks.transaction(self.paths.forum) as current:
                     current["candidates"][candidate["candidate_id"]].update(status="rejected", verification=result)
                 return False
-            tree = optimize_workflow.task_worktree(self.paths, "integration", candidate["task_id"])
             diff = optimize_workflow.git(root, "diff", "--binary", "--full-index", "--no-ext-diff", before, candidate["commit_sha"], raw=True)
-            applied = optimize_workflow.git(tree, "apply", "--3way", "--index", "-", input=diff, check=False)
-            if applied.returncode:
+            tree = self._apply_patch(candidate["task_id"], diff)
+            if not tree:
                 with optimize_workflow.tasks.transaction(self.paths.forum) as current:
                     current["candidates"][candidate["candidate_id"]].update(status="conflict", feedback="Retained patch conflicts with current source")
                 return False
-            optimize_workflow.git(tree, "-c", "user.name=Unity", "-c", "user.email=unity@localhost", "commit", "-m",
-                "UNITY: merge chunk " + candidate["task_id"])
             checked = await optimize_workflow.verification.verify_candidate_scored(tree, before_root=root,
                 baseline=state["baseline"], metric=state["metric"], scope=state["scope"],
                 task=state["tasks"][candidate["task_id"]], project_root=root,
@@ -3490,7 +3617,9 @@ class Controller:
             await self.check_submissions()
             for candidate in self.state()["candidates"].values():
                 if candidate["status"] == "selected":
-                    await self.integrate_selected(candidate)
+                    if await self.integrate_selected(candidate):
+                        await self.check_submissions()
+                        break
             self.close_unsuccessful_tasks()
             state = self.state()
             checked = [c for c in state["candidates"].values() if c["status"] == "checked"]

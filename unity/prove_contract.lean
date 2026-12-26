@@ -293,6 +293,7 @@ def main (args : List String) : IO UInt32 := do
     | _ => throw (IO.userError "invalid arguments")
   let mut out : Array Json := #[]
   let mut ownedNames : Array Json := #[]
+  let mut projectImports : Array (String × Json) := #[]
   let contracts := match contract? with
     | some c => c.getArr?.toOption.getD #[c]
     | none => #[]
@@ -301,6 +302,10 @@ def main (args : List String) : IO UInt32 := do
     -- Independent Lean modules may legitimately define the same name. Importing
     -- their union changes the project and can fail before inspection starts.
     let env ← importModules #[{ module := module.toName, importAll := true }] {} 0
+    -- Keep the full project import scope, including modules that supply only instances.
+    let scope := env.header.modules.filterMap fun entry =>
+      if targets.contains entry.module then some (Json.str entry.module.toString) else none
+    projectImports := projectImports.push (module, Json.arr scope)
     let isTarget (n : Name) : Bool := (moduleOf env n).map targets.contains |>.getD false
     for (n, ci) in env.constants.toList do
       unless moduleOf env n == some module.toName do continue
@@ -356,5 +361,6 @@ def main (args : List String) : IO UInt32 := do
     | some (.arr _) => ("signature_checks", Json.mkObj results.toList)
     | _ => ("signature_check", (results[0]?.map Prod.snd).getD Json.null)
   IO.println (Json.mkObj [("declarations", Json.arr out),
+    ("project_imports", Json.mkObj projectImports.toList),
     ("owned_names", Json.arr ownedNames), output]).compress
   return 0

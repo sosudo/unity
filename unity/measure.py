@@ -14,7 +14,7 @@ from time import monotonic_ns, time_ns
 from uuid import uuid4
 
 from .config import find_unity_dir
-from .core import validation
+from .core import impact, validation
 
 _run = ContextVar("measurement", default=None)
 _call = ContextVar("worker_call", default=None)
@@ -124,6 +124,7 @@ class _Run:
         self.root, self.command = root, command
         self.start = monotonic_ns()
         self.active = set()
+        self.prove_check = None
         self.count = 0
         resume = bool(options.get("continue_"))
         invocation = f"{time_ns():019d}-{uuid4().hex}"
@@ -160,13 +161,17 @@ class _Run:
         elif outcome is None:
             approved = ((final or {}).get("result") or {}).get("approved")
             outcome = "completed" if approved else "returned"
-        evidence = None
+        evidence = dependencies = None
         with suppress(Exception):
             original = self.path.parent / (self.header["run_id"] + ".jsonl")
             first = self.header if original == self.path else next(_rows(original))
-            evidence = validation.evidence(self.root, self.command, first, dict(self.header, outcome=outcome), final)
+            context = {}
+            evidence = validation.evidence(self.root, self.command, first, dict(self.header, outcome=outcome),
+                                           final, context=context)
+            if evidence and outcome == "completed":
+                dependencies = impact.capture(final, evidence, **context, prove_check=self.prove_check)
         self.write("end", outcome=outcome, seconds=_duration(self.start), final=final,
-                   rejected_start=bool(rejected), evidence=evidence)
+                   rejected_start=bool(rejected), evidence=evidence, dependencies=dependencies)
 
 
 @contextmanager
@@ -189,6 +194,16 @@ def record(command, cwd, options):
         if run:
             with suppress(Exception):
                 run.finish(outcome)
+
+
+def record_prove_check(root, checked):
+    """Keep only hashes of the declarations that passed the final Prove check."""
+    run = _run.get()
+    if run and run.command == "prove":
+        with suppress(Exception):
+            if run.root == root.resolve():
+                run.prove_check = (validation._identity(run.root), {
+                    impact.digest(["task", name]): impact.digest(result) for name, result in checked.items()})
 
 
 def _worker(agent):
@@ -331,19 +346,28 @@ def _check(root, directory, request, checker):
     return unknown
 
 
-def _evidence_status(root, command, first, last):
-    """Compare recorded evidence with current inputs. This check cannot approve a result."""
+def _assessment(root, command, first, last):
+    """Compare current inputs. A prediction cannot change the evidence status."""
     record = last.get("evidence")
+    fallback = {"scope": "full", "reasons": ["unknown"]}
     if (not isinstance(record, dict) or first["continued"] or not first.get("initial")
             or first["invocation_id"] != first["run_id"] or not record.get("implementation_sha256")):
-        return "unknown"
+        return "unknown", fallback
+    status = "stale"
     with suppress(Exception):
         if record["implementation_sha256"] != _implementation()["files_sha256"]:
-            return "stale"
+            return status, {"scope": "full", "reasons": ["build"]}
         final = validation.snapshot(root, command)
-        if final == last["final"] and validation.evidence(root, command, first, last, final) == record:
-            return "current"
-    return "stale"
+        context = {}
+        live = validation.evidence(root, command, first, last, final, context=context)
+        if final == last["final"] and live == record:
+            status = "current"
+        saved = impact.saved(last)
+        if live:
+            prediction = impact.predict(saved, impact.capture(final, live, **context))
+            if status == "current" or prediction["scope"] != "unchanged":
+                return status, prediction
+    return status, fallback
 
 
 def report(root: Path, command: str, run_id=None, *, checker=None):
@@ -364,11 +388,14 @@ def report(root: Path, command: str, run_id=None, *, checker=None):
     agents = {}
     for row in attempts:
         agents.setdefault(row["agent"], []).append(row)
+    independent = _check(root, directory, request, checker)
+    status, current = _assessment(root, command, first, last)
+    comparisons = [impact.compare(a, b) for a, b in zip(invocations, invocations[1:])]
     return dict(request, history_complete=complete, seconds=sum(durations) if complete else None,
                 agents={key: _totals(rows, complete) for key, rows in agents.items()},
                 invocations=invocations, calls=calls, attempts=attempts, **_totals(attempts, complete),
-                independent=_check(root, directory, request, checker),
-                evidence=last.get("evidence"), evidence_status=_evidence_status(root, command, first, last))
+                independent=independent, evidence=last.get("evidence"), evidence_status=status,
+                impact={"current": current, "comparisons": comparisons})
 
 
 def main():

@@ -53,9 +53,10 @@ def _record(path):
     return value
 
 
-def _tree(root, *, project=False):
+def _tree(root, *, project=False, files=None, auxiliary=None):
     """Include ignored and untracked Lean inputs. Exclude runtime data and build products."""
-    files = {}
+    if files is None:
+        files = {}
 
     def visit(directory):
         for path in directory.iterdir():
@@ -68,6 +69,10 @@ def _tree(root, *, project=False):
             elif not project or path.suffix == ".lean" or path.name in {"lakefile.toml", "lean-toolchain", "lake-manifest.json"}:
                 with _open(path) as stream:
                     files[str(path.relative_to(root))] = hashlib.file_digest(stream, "sha256").hexdigest()
+            elif auxiliary is not None:
+                # A build script or Lean macro can read other project files.
+                with _open(path) as stream:
+                    auxiliary[str(path.relative_to(root))] = hashlib.file_digest(stream, "sha256").hexdigest()
 
     if root.resolve() != root:
         raise ValueError("Redirected input directory")
@@ -145,7 +150,7 @@ def _report(directory, command, state, revision):
     return status, record, report
 
 
-def _result(root, command, identity, marker, details=None):
+def _result(root, command, identity, marker, details=None, context=None):
     """Record the pipeline decision and a digest of its evidence."""
     unity = root / ".unity"
     evidence = [marker]
@@ -170,6 +175,7 @@ def _result(root, command, identity, marker, details=None):
             from ..config import Paths
             from ..orchestrator import review_identity
             receipt = _record(unity / f"{command}-approval.json")
+            state = {}
             mechanical = None
             inputs = receipt
             evidence.append(receipt)
@@ -212,10 +218,12 @@ def _result(root, command, identity, marker, details=None):
                        mechanical_sha256=digest(mechanical) if mechanical else None,
                        review_sha256=digest(review) if review else None,
                        report_sha256=record["sha256"] if command not in {"prove", "create", "verify"} else None)
+    if context is not None:
+        context.update(state=state, target=root)
     return {"status": status, "approved": complete and approved, "evidence_sha256": _digest(_encode(evidence))}
 
 
-def evidence(root, command, first, invocation, final):
+def evidence(root, command, first, invocation, final, *, context=None):
     """Bind the command decision to its original inputs, candidate, checks and measurement record."""
     if not final or not final["result"]:
         return None
@@ -225,7 +233,7 @@ def evidence(root, command, first, invocation, final):
     if final["bump"]:
         target = root / ".unity/bump" / final["bump"]["run_id"] / "target"
     details = {}
-    decision = _result(target, command, final, _record(root / ".unity/state.json"), details)
+    decision = _result(target, command, final, _record(root / ".unity/state.json"), details, context)
     if decision != final["result"]:
         raise ValueError("Decision changed during evidence collection")
     initial = first.get("initial") if not first["continued"] else None

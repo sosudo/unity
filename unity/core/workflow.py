@@ -95,6 +95,57 @@ DECLARATIONS = frozenset({"theorem", "lemma", "def", "abbrev", "opaque", "axiom"
          "inductive", "structure", "class", "example", "initialize"})
 
 
+def _uncertain_imports(lines):
+    """Detect imports that the single-line declaration scanner cannot resolve."""
+    after_import = False
+    for line in lines:
+        if not line.strip():
+            continue
+        if re.search(r"\bimport\b", line):
+            if not re.fullmatch(r"\s*import\s+[\w'.]+(?:\s+[\w'.]+)*\s*", line):
+                return True
+            after_import = True
+        elif after_import:
+            if not _COMMAND.match(line):
+                return True
+            after_import = False
+    return False
+
+
+def module_inputs(inventory, mapped, root=None):
+    """Resolve imports to project files. Mark missing or ambiguous ownership for a full check."""
+    modules = {}
+    for path in inventory:
+        # A project can have more than one source root.
+        parts = Path(path).with_suffix("").parts
+        names = [mapped[path]] if path in mapped else [".".join(parts[i:]) for i in range(len(parts))]
+        for name in names:
+            modules.setdefault(name, set()).add(path)
+    imports, unknown = {}, set()
+    for path, row in inventory.items():
+        sources = imports[path] = set()
+        if root is not None:
+            try:
+                source = Path(root) / relative_path(path)
+                if source.resolve() != source or not source.is_file():
+                    raise ValueError("Missing or redirected input")
+                text = source.read_text()
+                if (hashlib.sha256(text.encode()).hexdigest() != row.get("sha256")
+                        or _uncertain_imports(mask_source(text).splitlines())):
+                    unknown.add(path)
+            except (OSError, ValueError):
+                unknown.add(path)
+        if not isinstance(row.get("imports"), list):
+            unknown.add(path)
+            continue
+        for name in row["imports"]:
+            owners = modules.get(name, set())
+            if len(owners) != 1:
+                unknown.add(path)
+            sources.update(owners)
+    return imports, unknown
+
+
 def scan_sources(hooks, root: 'Path', files, *, limitation, initial, after_exit) -> 'dict':
     """List the declarations and their source ranges for task assignment."""
     root = Path(root).resolve()

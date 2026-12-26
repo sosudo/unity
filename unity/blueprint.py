@@ -193,8 +193,23 @@ def _source_metadata(base: Path) -> tuple[dict[str, str], list[dict]]:
     return module_files, declarations
 
 
+def _dependency_files(base: Path, kernel: dict) -> dict:
+    """List the files that Lean loaded for each module. Omit uncertain scopes."""
+    try:
+        # Import-only modules have no rows in the declaration scanner.
+        files = {'.'.join(path.relative_to(base).with_suffix('').parts): str(path.relative_to(base))
+                 for path in _project_lean_files(base)}
+        scopes = {row["module"]: row.get("project_imports") for row in kernel.values()}
+        return {files[module]: sorted({files[m] for m in imports})
+                for module, imports in scopes.items() if isinstance(imports, list)
+                and module in imports and all(m in files for m in imports)}
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return {}
+
+
 def _kernel_targets(base: Path, kernel: dict) -> list[dict]:
     module_files, source_declarations = _source_metadata(base)
+    scopes = _dependency_files(base, kernel)
     named_rows: dict[str, list[dict]] = {}
     for identity, row in kernel.items():
         named_rows.setdefault(row.get("name", identity), []).append(row)
@@ -215,6 +230,7 @@ def _kernel_targets(base: Path, kernel: dict) -> list[dict]:
         ]
         source = candidates[0] if len(candidates) == 1 else {}
         targets.append({
+            **({"dependency_files": scopes[path]} if path in scopes else {}),
             "name": name,
             "display_name": name,
             "kind": row.get("kind", source.get("kind", "theorem")),
@@ -324,9 +340,20 @@ def build_prove_dag(project_root: Path, unity_dir: Path, targets: str = "All") -
         }
         if row["line"] is not None and row["end_line"] is not None:
             chunk["lean_decl_lines"] = [row["line"], row["end_line"]]
+        if "dependency_files" in row:
+            chunk["dependency_files"] = row["dependency_files"]
         chunks.append(chunk)
 
     dag = {"source": "kernel", "chunks": chunks}
+    if any("dependency_files" in row for row in chunks):
+        from . import worktree
+        from .core.runtime import _tracked_tree_matches
+        try:
+            revision = worktree.main_commit(project_root)
+            if _tracked_tree_matches(worktree, project_root, revision):
+                dag["dependency_base"] = revision
+        except (OSError, RuntimeError, ValueError):
+            pass  # An unknown base requires synchronization of all workers.
     unity_dir.mkdir(parents=True, exist_ok=True)
     (unity_dir / "dag.json").write_text(json.dumps(dag, indent=2) + "\n")
     return dag

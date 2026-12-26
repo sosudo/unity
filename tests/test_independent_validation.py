@@ -10,9 +10,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from unity import artifacts, measure
+from unity import artifacts, measure, prove
 from unity.config import Paths
-from unity.core import representation, workflow
+from unity.core import integration, representation, workflow
 from unity.core.validation import snapshot, validate
 from unity.orchestrator import mark_done, review_identity
 
@@ -107,6 +107,7 @@ class ValidationTests(unittest.TestCase):
         report = measure.report(self.root, cmd)
         self.assertEqual(report["evidence_status"], "current")
         record = report["evidence"]
+        self.assertEqual(report["invocations"][-1]["dependencies"]["evidence"], record["sha256"])
         self.assertEqual(record["measurements"], {k: report[k] for k in ("run_id", "invocation_id")})
         self.assertEqual(record["decision"], report["final"]["result"])
         self.assertEqual(record["outcome"], "completed")
@@ -170,7 +171,228 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(report["evidence_status"], expected)
             self.assertEqual(report["outcome"], "stopped")
 
-    def report(self, root, cmd, run="run"):
+    def test_all_three_node_dependency_graphs_and_change_sets(self):
+        # Compute the reference relation by matrix closure. Include cycles and self edges.
+        for edges in range(512):
+            graph = {n: {m for m in range(3) if edges & (1 << (n * 3 + m))} for n in range(3)}
+            reaches = [[i == j or j in graph[i] for j in range(3)] for i in range(3)]
+            for via in range(3):
+                for i in range(3):
+                    for j in range(3):
+                        reaches[i][j] |= reaches[i][via] and reaches[via][j]
+            for bits in range(8):
+                changed = {i for i in graph if bits & (1 << i)}
+                expected = {i for i in graph if any(reaches[i][j] for j in changed)}
+                self.assertEqual(integration.affected(graph, changed), expected, (edges, bits))
+        self.assertEqual(integration.affected({"a": {"removed"}}, {"removed"}), {"removed", "a"})
+
+    def prove_inputs(self):
+        with measure.record("prove", self.root, {}):
+            self.request()
+            path = self.unity / "forum/prove-state.json"
+            state = json.loads(path.read_bytes())
+            state["dependency_base"] = self.revision
+            for name, deps in (("Target", []), ("Consumer", ["Target"]), ("Other", [])):
+                file = name + ".lean"
+                if not (self.root / file).exists():
+                    (self.root / file).write_text("theorem " + name + " : True := trivial\n")
+                state["declarations"][name] = dict(file=file, dependencies=deps, status="solved",
+                                                   type_contract={"type": "private-type"}, dependency_files=[file])
+            del state["declarations"]["target"]
+            save(path, state)
+        return path
+
+    def test_prove_comparison_needs_a_new_complete_kernel_check(self):
+        def verify(value, passed=True):
+            with measure.record("prove", self.root, {"continue_": value != "first"}):
+                self.request()
+                path = self.unity / "forum/prove-state.json"
+                state = json.loads(path.read_bytes())
+                state["dependency_base"] = self.revision
+                state["declarations"]["target"].update(file="Target.lean", dependencies=[],
+                    type_contract={"type": "private-type"}, dependency_files=["Target.lean"])
+                save(path, state)
+                kernel = {"target": dict(name="target", module="Target", kind="theorem",
+                                         sorried=False, deps=[], type_repr="private-" + value)}
+                checks = {"target": {"passed": passed}}
+                with patch.object(prove.prove_contract, "_inspect", return_value=(kernel, checks)):
+                    prove.prove_contract.verify_final(self.root, state["declarations"])
+
+        verify("first")
+        verify("different")
+        verify("different")
+        with measure.record("prove", self.root, {"continue_": True}):
+            pass
+        with self.assertRaisesRegex(ValueError, "type changed"):
+            verify("invalid", False)
+        report = measure.report(self.root, "prove")
+        self.assertEqual([row["comparison"] for row in report["impact"]["comparisons"]],
+                         ["disagreement", "match", "unavailable", "unavailable"])
+        self.assertNotEqual(report["outcome"], "completed")
+        self.assertNotIn("private-", json.dumps(report))
+
+    def test_stale_dependency_base_and_damaged_records_require_a_full_check(self):
+        path = self.prove_inputs()
+        state = json.loads(path.read_bytes())
+        state["dependency_base"] = "0" * 40
+        save(path, state)
+        report = measure.report(self.root, "prove")
+        self.assertIn("incomplete", report["impact"]["current"]["reasons"])
+        state["dependency_base"] = self.revision
+        save(path, state)
+        directory = self.unity / "logs/measure/prove" / report["run_id"]
+        log = directory / (report["invocation_id"] + ".jsonl")
+        rows = list(map(json.loads, log.read_text().splitlines()))
+        rows[-1]["dependencies"]["graph"].clear()
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        report = measure.report(self.root, "prove")
+        self.assertEqual(report["impact"]["current"]["scope"], "full")
+        self.assertEqual(report["evidence_status"], "current")
+        self.assertTrue(report["final"]["result"]["approved"])
+
+    def test_transitive_changes_do_not_approve_or_interrupt_unrelated_proofs(self):
+        self.prove_inputs()
+        report = measure.report(self.root, "prove")
+        self.assertEqual(report["impact"]["current"]["scope"], "unchanged")
+        saved = report["invocations"][0]["dependencies"]
+        self.assertNotIn("private-", json.dumps(saved))
+        self.assertNotIn("Target.lean", json.dumps(saved))
+        for file, text, expected in (
+            ("Other.lean", "theorem Other : True := by trivial", ["Other"]),
+            ("Target.lean", "def value := 42", ["Consumer", "Target"]),
+            ("Target.lean", "instance : Inhabited Nat := ⟨0⟩", ["Consumer", "Target"]),
+        ):
+            with self.subTest(text=text):
+                source = self.root / file
+                original = source.read_bytes()
+                source.write_text(text)
+                report = measure.report(self.root, "prove", checker=checker("open('launched', 'w').close()"))
+                self.assertEqual(report["evidence_status"], "stale")
+                self.assertEqual(report["independent"]["status"], "unknown")
+                self.assertFalse((self.root / "launched").exists())
+                current = report["impact"]["current"]
+                self.assertEqual(current["affected"], sorted(integration.digest(["task", x]) for x in expected))
+                self.assertEqual(len(current["unaffected"]), 3 - len(expected))
+                source.write_bytes(original)
+
+    def test_missing_and_removed_dependencies_and_global_inputs(self):
+        path = self.prove_inputs()
+        for file, reason in ((".unity/source/SPEC.md", "source"), ("lean-toolchain", "build"),
+                             ("lake-manifest.json", "build"), ("lakefile.lean", "build"), ("data.csv", "build")):
+            target = self.root / file
+            original = target.read_bytes() if target.exists() else None
+            target.write_text("{}")
+            change = measure.report(self.root, "prove")["impact"]["current"]
+            self.assertEqual(change["scope"], "full")
+            self.assertIn(reason, change["reasons"])
+            target.unlink() if original is None else target.write_bytes(original)
+        state = json.loads(path.read_bytes())
+        state["declarations"]["Consumer"]["dependencies"] = []
+        save(path, state)
+        change = measure.report(self.root, "prove")["impact"]["current"]
+        self.assertIn(integration.digest(["task", "Consumer"]), change["affected"])
+        state["declarations"]["Consumer"]["dependencies"] = ["absent"]
+        save(path, state)
+        self.assertEqual(measure.report(self.root, "prove")["impact"]["current"]["scope"], "full")
+        state["declarations"]["Consumer"]["dependencies"] = []
+        del state["declarations"]["Other"]["dependency_files"]
+        save(path, state)
+        self.assertEqual(measure.report(self.root, "prove")["impact"]["current"]["scope"], "full")
+
+    def test_old_and_damaged_dependency_records_leave_stage_four_results_intact(self):
+        self.prove_inputs()
+        path = next((self.unity / "logs/measure/prove").glob("*/*.jsonl"))
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        rows[-1]["dependencies"]["graph"] = {}
+        for old in (False, True):
+            if old:
+                del rows[-1]["dependencies"]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            report = measure.report(self.root, "prove")
+            self.assertEqual(report["impact"]["current"]["scope"], "full")
+            self.assertEqual(report["evidence_status"], "current")
+            self.assertEqual(report["outcome"], "completed")
+
+    def test_score_invalidated_even_when_target_inputs_match(self):
+        with measure.record("optimize", self.root, {"metric": "length"}):
+            self.report(self.root, "optimize")
+            path = self.unity / "forum/optimize/optimize-workflow.json"
+            state = json.loads(path.read_bytes())
+            sha = hashlib.sha256((self.root / "Target.lean").read_bytes()).hexdigest()
+            state.update(files={"Target.lean": {"sha256": sha, "imports": []}},
+                         tasks={"t": {"dependencies": [], "files": ["Target.lean"]}})
+            save(path, state)
+        save(self.unity / "metrics/config.json", {"metric": "changed"})
+        result = measure.report(self.root, "optimize")
+        self.assertEqual(result["evidence_status"], "stale")
+        self.assertIn("measurement", result["impact"]["current"]["reasons"])
+        self.assertEqual(result["impact"]["current"]["scope"], "affected")
+
+    def test_compare_only_current_final_scores_for_the_same_metric(self):
+        for i, score in enumerate([3, 3, 4, 4]):
+            with measure.record("optimize", self.root, {"continue_": bool(i)}):
+                if i == 3:
+                    save(self.unity / "metrics/metric.json", {"units": "changed"})
+                review = dict(snapshot_id=f"check-{i}", sha256="a" * 64, passed=True, final=True,
+                              measurements={"chunk": {"raw_value": score}})
+                self.report(self.root, "optimize", machine=review)
+                path = self.unity / "forum/optimize/optimize-workflow.json"
+                state = json.loads(path.read_bytes())
+                sha = hashlib.sha256((self.root / "Target.lean").read_bytes()).hexdigest()
+                state.update(files={"Target.lean": {"sha256": sha, "imports": []}},
+                             tasks={"t": {"dependencies": [], "files": ["Target.lean"], "chunk_ids": ["chunk"]}})
+                save(path, state)
+        result = measure.report(self.root, "optimize")
+        self.assertEqual([row["comparison"] for row in result["impact"]["comparisons"]],
+                         ["match", "disagreement", "unavailable"])
+        self.assertEqual(result["evidence_status"], "current")
+
+    def test_bump_compare_requires_diagnostics_for_the_task_files(self):
+        from unity.core import impact
+
+        task = {"files": ["Target.lean", "Other.lean"]}
+        state = {"tasks": {"t": task}}
+        review = dict(passed=True, checked_files=["Target.lean"], diagnostics=[])
+        self.assertEqual(impact._observations("bump", self.root, review, state), {})
+        review["checked_files"].append("Other.lean")
+        result = impact._observations("bump", self.root, review, state)
+        self.assertEqual(result, {integration.digest(["task", "t"]): integration.digest([])})
+        review["diagnostics"].append({"path": "Target.lean", "message": "private-warning"})
+        self.assertNotEqual(impact._observations("bump", self.root, review, state), result)
+        review["passed"] = False
+        self.assertEqual(impact._observations("bump", self.root, review, state), {})
+
+    def test_compare_fresh_kernel_results_only_and_report_disagreement(self):
+        def publish(number, value):
+            with measure.record("solve", self.root, {"continue_": number > 1}):
+                machine = {"snapshot_id": f"check-{number}", "passed": True, "declarations": {"t": "a"}}
+                raw = dict(machine, targets={"t": {"type": "private-proof", "axioms": value}})
+                record = artifacts.store_text(self.unity / "artifacts", json.dumps(raw),
+                                              kind="solve_machine_review", producer="Unity")
+                self.report(self.root, "solve", machine=dict(machine, artifact_id=record["artifact_id"]))
+                path = self.unity / "forum/solve-state.json"
+                state = json.loads(path.read_bytes())
+                state["formal_tasks"] = {"a": {"dependencies": [], "revision": 1}}
+                state["formalization"]["contract"] = {
+                    "bindings": {"a": [{"file": "Target.lean", "declaration": "t"}]},
+                    "targets": {"t": {"meaning_dependencies": [], "verification_dependencies": []}}}
+                save(path, state)
+            return self.unity / "artifacts/blobs" / record["sha256"]
+
+        publish(1, [])
+        publish(2, [])
+        with measure.record("solve", self.root, {"continue_": True}):
+            pass
+        blob = publish(3, ["extra"])
+        report = measure.report(self.root, "solve")
+        self.assertEqual([row["comparison"] for row in report["impact"]["comparisons"]],
+                         ["match", "unavailable", "disagreement"])
+        self.assertTrue(report["evidence"]["decision"]["approved"])
+        self.assertNotIn("private-proof", json.dumps(report))
+        blob.write_bytes(b"damaged")
+        self.assertEqual(measure.report(self.root, "solve")["impact"]["current"]["scope"], "full")
+
+    def report(self, root, cmd, run="run", *, machine=None):
         """Publish with the same artifact writers as the commands. Supply local review fixtures."""
         paths = Paths.from_unity_dir(root / ".unity")
         if cmd != "solve":
@@ -179,7 +401,7 @@ class ValidationTests(unittest.TestCase):
         self.mark(cmd, "complete" if cmd == "optimize" else "done")
         state = dict(run_id=run, phase="complete")
         report = dict(state, pipeline=cmd, status="accepted")
-        review = {"snapshot_id": "snapshot", "sha256": "a" * 64}
+        review = machine or {"snapshot_id": "snapshot", "sha256": "a" * 64}
         if uses_workflow:
             save(paths.unity / "state.json", {"command": cmd, "phase": "complete"})
             state.update(main_sha=self.revision, review={"snapshot": review})

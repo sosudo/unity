@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
+from functools import cache
 from pathlib import Path
 from typing import Iterator
 
@@ -143,6 +144,7 @@ class State:
             if reset:
                 state.clear()
                 state.update(self._default_state())
+            retained = state.get("dependency_base") == main_sha
             declarations = state.setdefault("declarations", {})
             wanted = set()
             for chunk in chunks:
@@ -168,10 +170,20 @@ class State:
                     "merged_commit": current.get("merged_commit"),
                     "updated_at": time.time(),
                 }
+                scope = current if retained else chunk
+                if "dependency_files" in scope:
+                    declarations[decl]["dependency_files"] = scope["dependency_files"]
             for decl in list(declarations):
                 if decl not in wanted and declarations[decl].get("status") != "solved":
                     del declarations[decl]
+                elif decl not in wanted and not retained:
+                    declarations[decl].pop("dependency_files", None)
             state["main_sha"] = main_sha
+            if not retained:
+                if dag.get("dependency_base"):
+                    state["dependency_base"] = dag["dependency_base"]
+                else:
+                    state.pop("dependency_base", None)
             self._event(state, "runtime_initialized", declarations=sorted(wanted), main_sha=main_sha)
         return self.load_state(forum_dir)
 
@@ -762,6 +774,23 @@ class State:
         return {key: value for key, value in declaration.items()
                 if key not in {"status", "accepted_candidate", "merged_commit", "updated_at"}}
 
+    def _require_merge_binding(self, op, candidate, state):
+        """Check the original goal. After publication also check every new import scope."""
+        rows = state["declarations"]
+        binding = self._merge_binding(rows[candidate["decl"]])
+        scopes = op.get("dependency_files")
+        if candidate["status"] == "merged" and scopes is not None:
+            missing = object()
+            if (op["phase"] != "recorded" or state.get("dependency_base") != op["after"]
+                    or any(row.get("dependency_files", missing) != scopes.get(row["file"], missing)
+                           for row in rows.values())):
+                raise ValueError("Recorded Prove dependencies changed during recovery")
+            # Publication replaced this one input. Check all other inputs in the live state.
+            binding.pop("dependency_files", None)
+            if "original_dependency_files" in op:
+                binding["dependency_files"] = op["original_dependency_files"]
+        integration.require(op, "prove", candidate, binding)
+
     def integrate(self, root, forum_dir, candidate_id, author):
         """Hold the project lock from candidate reservation to publication."""
         path = forum_dir / "prove-integration.json"
@@ -777,8 +806,10 @@ class State:
             self._recover_merge(root, forum_dir, path)
 
             def prepare(candidate, declaration, state_sha):
+                scope = ({"original_dependency_files": declaration["dependency_files"]}
+                         if "dependency_files" in declaration else {})
                 return integration.prepare(root, path, "prove", worktree.main_commit(root), candidate,
-                                           binding=self._merge_binding(declaration), author=author,
+                                           binding=self._merge_binding(declaration), author=author, **scope,
                                            state_sha=state_sha, attempt=candidate.get("merge_attempts", 0) + 1)
 
             started = self.begin_merge(forum_dir, candidate_id, author, prepare=prepare)
@@ -854,8 +885,7 @@ class State:
         candidate = state["candidates"].get(op["candidate_id"])
         if not candidate or candidate["decl"] not in state["declarations"]:
             raise ValueError("Missing Prove candidate or declaration during recovery")
-        declaration = state["declarations"][candidate["decl"]]
-        integration.require(op, "prove", candidate, self._merge_binding(declaration))
+        self._require_merge_binding(op, candidate, state)
         attempt = candidate.get("merge_attempts", 0)
         if op["phase"] == "prepared" and attempt + 1 == op["attempt"]:
             # The reservation did not reach the state file. No Git operation started.
@@ -928,7 +958,7 @@ class State:
                 raise ValueError(f"unknown candidate '{candidate_id}'")
             if operation:
                 declaration = state["declarations"][candidate["decl"]]
-                integration.require(operation, "prove", candidate, self._merge_binding(declaration))
+                self._require_merge_binding(operation, candidate, state)
                 self._require_reservation(operation, candidate, state)
                 if candidate["status"] == "merged":
                     if (not success or candidate["merged_commit"] != main_sha or state["main_sha"] != main_sha
@@ -990,6 +1020,15 @@ class State:
                 declaration.update(status="solved", accepted_candidate=candidate_id,
                                    merged_commit=main_sha, updated_at=time.time())
                 state["main_sha"] = main_sha
+                # Replay the exact import scopes from the checked revision after an interruption.
+                scopes = (operation or {}).get("dependency_files")
+                if scopes is not None:
+                    state["dependency_base"] = main_sha
+                    for item in state["declarations"].values():
+                        if item["file"] in scopes:
+                            item["dependency_files"] = scopes[item["file"]]
+                        else:
+                            item.pop("dependency_files", None)
                 cancelled = []
                 for strategy in state["strategies"].values():
                     if strategy.get("decl") != decl or strategy.get("strategy_id") == candidate["strategy_id"]:
@@ -1641,6 +1680,10 @@ class Contract:
             if not isinstance(rows, list):
                 raise ValueError('invalid declaration metadata')
             kernel, _ = self._merge_rows(rows, modules)
+            imports = data.get("project_imports")
+            if isinstance(imports, dict):
+                for row in kernel.values():
+                    row["project_imports"] = imports.get(row["module"])
             duplicates = self._validate_owned_names(data['owned_names'], modules, kernel)
             if duplicates and any('module' not in payload for payload in payloads.values()):
                 detail = '; '.join(f'{name} ({", ".join(owners)})' for name, owners in sorted(duplicates.items()))
@@ -1670,12 +1713,14 @@ class Contract:
     def verify_final(self, project_root: Path, declarations: dict) -> None:
         """Recheck every solved declaration and its proof dependencies in the final build."""
         from .candidate_review import _kernel_declaration, _unsafe_dependency_closure
+        from .measure import record_prove_check
 
         if not declarations:
             raise ValueError('missing original Prove targets')
         kernel, checks = self._inspect(project_root, {
             name: item.get('type_contract') for name, item in declarations.items()
         })
+        checked = {}
         for name, item in declarations.items():
             check = checks[name]
             if not check['passed'] or check.get('error'):
@@ -1686,6 +1731,8 @@ class Contract:
             unsafe = _unsafe_dependency_closure(kernel, target[0])
             if unsafe:
                 raise ValueError(f'{name}: unsafe final dependency {unsafe[0]["name"]}')
+            checked[name] = target[1]
+        record_prove_check(project_root, checked)
 
 
 prove_contract = Contract()
@@ -1893,6 +1940,76 @@ class Runtime:
 
         return codex_reasoning_effort("UNITY_PROVE_CODEX_REASONING_EFFORT", agent_name, value)
 
+    def _affected_declarations(self, root, state, merged, previous=None):
+        """Include changed files, imports and all consumers of a changed target."""
+        rows = state["declarations"]
+        base, head = state.get("dependency_base"), state.get("main_sha")
+        if base == head and previous:
+            base = previous
+        if not isinstance(base, str) or not integration._REVISION.fullmatch(base) or merged not in rows:
+            return set(rows)
+        try:
+            if head != self.worktree.main_commit(root) or self.worktree._untracked_inputs(root):
+                return set(rows)
+            integration._git(root, "merge-base", "--is-ancestor", base, head)
+            if previous and previous != base:
+                integration._git(root, "merge-base", "--is-ancestor", base, previous)
+            fields = integration._git(root, "diff", "--name-status", "--no-renames", "-z", base, head, "--")
+            changes = fields.rstrip("\0").split("\0") if fields else []
+            if any(kind != "M" for kind in changes[::2]):
+                return set(rows)  # Ownership or module membership can change.
+            changed = set(changes[1::2])
+            scopes, edges, seeds = set(), {}, {merged}
+            for name, row in rows.items():
+                files = row.get("dependency_files")
+                deps = row.get("dependencies")
+                if (not isinstance(files, list) or row.get("file") not in files
+                        or not isinstance(deps, list) or not set(deps) <= rows.keys()):
+                    seeds.add(name)
+                    continue
+                scopes.update(files)
+                edges[name] = set(deps)
+                if changed.intersection(files):
+                    seeds.add(name)
+            if not changed <= scopes or any(not p.endswith(".lean") or p == "lakefile.lean" for p in changed):
+                return set(rows)
+            return integration.affected(edges, seeds)
+        except (OSError, ValueError, RuntimeError, TypeError):
+            return set(rows)
+
+    def _independent_worker(self, tree, name, decl, state, affected):
+        """Keep one active assignment only when its inputs and checkout are known."""
+        row = state["declarations"].get(decl)
+        if not row or row["status"] != "unresolved":
+            return False
+        for strategy in state["strategies"].values():
+            if (strategy.get("status") in {"claimed", "paused"} and strategy.get("decl") != decl
+                    and (strategy.get("owner") == name or name in strategy.get("assistants", {}))):
+                return False
+        try:
+            if (integration._branch(tree) != "refs/heads/" + self.worktree.agent_branch(name)
+                    or self.worktree._untracked_inputs(tree)):
+                return False
+            base = integration._git(tree, "merge-base", "HEAD", state["main_sha"])
+            if decl in affected(base):
+                return False
+            # A private edit to another module or to the imports can change the scope.
+            names = integration._git(tree, "diff", "--name-only", "--no-renames", "-z", base, "--")
+            if set(names.split("\0")) - {"", row["file"]}:
+                return False
+            if not names:
+                return True
+            path = tree / row["file"]
+            if not path.is_file() or path.is_symlink():
+                return False
+            # An import with comments or a line break can change outside the keyword line.
+            if re.search(r"\bimport\b(?![ \t]+[\w.]+[ \t]*(?:--.*)?$)", path.read_text(), re.M):
+                return False
+            patch = integration._git(tree, "diff", "--no-ext-diff", "--no-textconv", "-U0", base, "--", row["file"])
+            return not re.search(r"^[+-].*\b(import|prelude)\b", patch, re.M)
+        except (OSError, ValueError):
+            return False
+
     def _prove_worktree(self, root: 'Path', unity_dir: 'Path', name: 'str', *, fresh: 'bool') -> 'Path':
         """Create or safely reuse a Prove-owned worker worktree without deleting work."""
         root = Path(root).resolve()
@@ -2093,6 +2210,7 @@ class Runtime:
         pending_sync: 'set[str]' = set()
         merge_followups: 'dict[str, tuple[str, str]]' = {}
         worker_decls: 'dict[str, str]' = {}
+        worker_starts = {}
         question_wakeups = self.QuestionWakeups(paths.forum)
 
         normal_task = (
@@ -2147,6 +2265,7 @@ class Runtime:
             )
             interrupt_event = asyncio.Event()
             interrupts[agent_name] = interrupt_event
+            worker_starts[agent_name] = time.monotonic()
             tasks[agent_name] = asyncio.create_task(
                 self.spawn(
                     agent,
@@ -2236,7 +2355,7 @@ class Runtime:
                             released = self.prove_state.release_author_claims(
                                 paths.forum, name, "merge synchronization fallback"
                             )
-                            synced = self.worktree.force_sync_from_main(root, name)
+                            synced = self.worktree.sync_prove_worker(root, name)
                             self.prove_state.record_sync(paths.forum, name, synced["main_sha"], released)
                         pending_sync.discard(name)
                         current = self.prove_state.load_state(paths.forum)
@@ -2250,6 +2369,8 @@ class Runtime:
                 state = self.prove_state.load_state(paths.forum)
                 fresh_events = [event for event in state.get("events", [])
                                 if event["event_id"] not in seen_events]
+                # Wait for the merge handler to give idle workers a current checkout.
+                merging = any(event.get("kind") == "candidate_merged" for event in fresh_events)
                 for event in fresh_events:
                     seen_events.add(event["event_id"])
                     kind = event.get("kind")
@@ -2360,17 +2481,42 @@ class Runtime:
                                 merge_followups.pop(merger, None)
                                 launch(merger, blocker_task)
                     elif kind == "candidate_merged":
-                        merge_followups.clear()
-                        for name in list(tasks):
+                        current = self.prove_state.load_state(paths.forum)
+
+                        @cache
+                        def affected(base):
+                            """A retained worker can still be on a base from several merges ago."""
+                            return self._affected_declarations(root, current, event["decl"], base)
+
+                        active = {name for name, task in tasks.items() if not task.done()}
+                        now = time.monotonic()
+                        keep = {name for name in active if self._independent_worker(
+                            worktrees[name], name, worker_decls.get(name), current, affected)}
+                        restart = [name for name in agents if name not in keep]
+                        checkpoints = {}
+                        for name in restart:
+                            merge_followups.pop(name, None)
                             await cancel(name, f"{event['decl']} merged into main")
-                        for name in agents:
+                        for name in restart:
+                            synced = self.worktree.sync_prove_worker(root, name)
+                            checkpoints[name] = synced
                             released = self.prove_state.release_author_claims(
                                 paths.forum, name, f"{event['decl']} merged"
                             )
-                            synced = self.worktree.force_sync_from_main(root, name)
                             self.prove_state.record_sync(
                                 paths.forum, name, synced["main_sha"], released
                             )
+                        with self.prove_state.transaction(paths.forum) as latest:
+                            for name in agents:
+                                self.prove_state._event(
+                                    latest, "worker_preserved" if name in keep else "worker_refreshed",
+                                    author=name, decl=worker_decls.get(name), candidate_id=event["candidate_id"],
+                                    interrupted=name in active - keep,
+                                    elapsed_seconds=(now - worker_starts[name]
+                                                     if name in active and name in worker_starts else None),
+                                    **checkpoints.get(name, {"main_sha": current["main_sha"]}),
+                                )
+                        for name in restart:
                             worker_decls.pop(name, None)
                         current = self.prove_state.load_state(paths.forum)
                         remaining = [
@@ -2378,15 +2524,19 @@ class Runtime:
                             if item.get("status") != "solved"
                         ]
                         if remaining:
-                            for index, name in enumerate(agents):
+                            for index, name in enumerate(restart):
+                                saved = checkpoints[name]
+                                notice = ""
+                                if saved.get("recovery_ref") or saved.get("recovery_files"):
+                                    notice = f"Inspect your previous work before starting again. Checkpoint: {saved}\n"
                                 launch(
                                     name,
-                                    normal_task,
+                                    notice + normal_task,
                                     target_decl=remaining[index % len(remaining)],
                                 )
                     elif kind == "worktree_synced":
                         pending_sync.discard(event.get("author"))
-                    elif kind == "strategy_registered":
+                    elif kind == "strategy_registered" and not merging:
                         idle = next((name for name in agents
                                      if name != event.get("author") and name not in tasks), None)
                         if idle:

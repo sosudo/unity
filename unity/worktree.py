@@ -6,6 +6,7 @@ import logging
 import json
 import re
 import subprocess
+import tempfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -314,6 +315,7 @@ def _sync_candidate(project_path, candidate, declaration, journal=None):
                 base_main_sha=before,
                 candidate_diff=candidate_diff,
             )
+            scopes = verification.pop("_dependency_files", None)
             # Prove inspection builds the complete project module inventory.
             # Its checked sources and staged merge must remain the same candidate.
             if (_git(project_path, "diff", "--quiet").returncode != 0
@@ -367,7 +369,7 @@ def _sync_candidate(project_path, candidate, declaration, journal=None):
             if integration.position(project_path, journal[1]) != "applied":
                 raise ValueError("Prove main changed during candidate verification")
             integration.advance(*journal, "verified", tree=review_index_tree, build=build_record,
-                                verification=verification, message=message)
+                                verification=verification, message=message, dependency_files=scopes)
         commit = _git(project_path, "commit", "-m", message)
         if commit.returncode != 0:
             rollback()
@@ -396,8 +398,8 @@ def force_sync_from_main(project_path: Path, name: str) -> dict:
     return {"ok": True, "main_sha": target, "worktree": str(worktree_path)}
 
 
-def _remove_worktree(name: str, tree: Path, root: Path) -> None:
-    """Keep the branch and the files if any Git operation fails."""
+def _owned_tree(name: str, tree: Path, root: Path) -> str:
+    """Check the worktree location, active branch and repository before a change."""
     branch = agent_branch(name)
     if tree != agent_worktree(root, name) or tree.is_symlink() or tree.parent.is_symlink():
         raise RuntimeError(f"unexpected worktree path: {tree}")
@@ -408,6 +410,75 @@ def _remove_worktree(name: str, tree: Path, root: Path) -> None:
                 or _git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).stdout
                 != _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).stdout):
             raise RuntimeError(f"unexpected worktree or branch at {tree}")
+    return ref
+
+
+def _untracked_inputs(root: Path) -> bool:
+    """Detect local Lean inputs outside the Git comparison, including ignored files."""
+    names = integration._git(root, "ls-files", "--others", "-z", "--", ".", ":!.unity", ":!.lake", ":!.worktrees")
+    return any(name.endswith(".lean") or name in {"lakefile.toml", "lean-toolchain", "lake-manifest.json"}
+               for name in names.split("\0"))
+
+
+def sync_prove_worker(root: Path, name: str) -> dict:
+    """Save a stopped worker's private versions before automatic synchronization."""
+    from . import worktree
+    from .core.runtime import _tracked_tree_matches
+
+    root = Path(root).resolve()
+    tree = agent_worktree(root, name)
+    branch = _owned_tree(name, tree, root)
+    if not tree.is_dir() or integration._branch(tree) != branch:
+        raise ValueError("Inspect the Prove workspace before synchronization")
+    head = main_commit(tree)
+    index = integration._git(tree, "write-tree")
+    # The stash commit contains the working files. Its parents retain HEAD and the index.
+    saved = integration._git(tree, "-c", "user.name=Unity", "-c", "user.email=unity@localhost",
+                             "stash", "create", "Unity Prove checkpoint")
+    tip = saved or head
+    result = {}
+    if saved or _git(root, "merge-base", "--is-ancestor", head, "HEAD").returncode:
+        recovery = f"refs/unity/recovery/{_safe(name)}/{tip}"
+        _git(root, "update-ref", "--no-deref", recovery, tip, check=True)
+        if integration._git(root, "rev-parse", "--verify", recovery) != tip:
+            raise ValueError("Cannot verify the Prove recovery reference")
+        result["recovery_ref"] = recovery
+    if (integration._git(tree, "rev-parse", (saved + "^2" if saved else head) + "^{tree}") != index
+            or not _tracked_tree_matches(worktree, tree, tip)):
+        raise ValueError("The Prove checkpoint differs from the worker files. Inspect the workspace.")
+    # Keep ignored files outside Git. Never add private credentials to a commit.
+    names = integration._git(tree, "ls-files", "--others", "-z", "--", ".", ":!.unity", ":!.lake")
+    if names:
+        directory = root / ".unity/prove-workspaces"
+        directory.mkdir(exist_ok=True)
+        if directory.resolve() != root.resolve() / ".unity/prove-workspaces":
+            raise ValueError("Redirected Prove recovery directory")
+        archive = Path(tempfile.mkdtemp(prefix=_safe(name) + "-", dir=directory))
+        for path in names.rstrip("\0").split("\0"):
+            target = archive / path
+            source = tree / path
+            if (source.parent.resolve() != source.parent or target.parent.resolve() != target.parent
+                    or target.exists() or target.is_symlink()):
+                raise ValueError("The Prove recovery path changed. Inspect the workspace.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source.rename(target)
+        result["recovery_files"] = str(archive.relative_to(root / ".unity"))
+    if (main_commit(tree) != head or integration._branch(tree) != branch
+            or integration._git(tree, "write-tree") != index or not _tracked_tree_matches(worktree, tree, tip)):
+        raise ValueError("The Prove workspace changed during synchronization. Inspect it before continuing.")
+    target = main_commit(root)
+    integration.check_new_paths(tree, tip, target)
+    _git(tree, "reset", "--hard", target, check=True)
+    link_runtime_state(tree, root)
+    symlink_lake_cache(tree, root)
+    return dict(result, main_sha=target)
+
+
+def _remove_worktree(name: str, tree: Path, root: Path) -> None:
+    """Keep the branch and the files if any Git operation fails."""
+    branch = agent_branch(name)
+    ref = _owned_tree(name, tree, root)
+    if tree.exists():
         if _git(tree, "status", "--porcelain", check=True).stdout.strip():
             staged = _git(tree, "diff", "--cached", "--name-only", "--no-renames", "-z", check=True).stdout
             if staged:

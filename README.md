@@ -378,6 +378,40 @@ difference and `unknown` if the original record is unavailable. Check
 a matching record from a previous decision. The comparison cannot approve
 a result or replace a check.
 
+### Changes after a merge
+
+Prove keeps a worker and its claims active if the merge does not affect
+its assignment. Unity checks the worker's base revision, private changes,
+Lean imports and target dependencies. If the inputs changed or the scope
+is uncertain, Unity saves the work before it updates the checkout.
+Read the `worker_refreshed` event in the Prove state. The `recovery_ref`
+field identifies saved commits and tracked changes. The `recovery_files`
+field gives the path under `.unity/` for other saved files.
+
+Optimize can keep an independent patch or receive it from a worker after
+a merge. Unity checks the original commit and patch. It applies the patch
+in a separate worktree at the current revision. It repeats the checks and
+measurements. The new candidate identifies the previous candidate in
+`replay_of`. The primary must select the new candidate before integration.
+The original baseline, budgets and final review still apply.
+
+### Dependency reports
+
+For all eight commands, `python -m unity.measure` includes an `impact`
+section. Each completed invocation can supply a dependency record.
+`current` compares the last record with the project. The scope is
+`unchanged`, `affected` or `full`. The report uses hashes for the task
+identifiers and inputs. A change can affect a task through an old or a
+new dependency. If the dependency data is incomplete, use a full check.
+Create and Verify have project reviews only. They require a full check.
+
+`comparisons` compares consecutive invocations of the same run. For tasks
+that the prediction identifies as unaffected, Unity compares available
+results from fresh checks. A `match` applies only to the compared tasks
+and results. A `disagreement` identifies a different result. The value
+is `unavailable` if there is no comparable result. A prediction cannot
+skip a check or change the command decision.
+
 ### Recovery after an interrupted merge
 
 Prove, Solve, Autoformalize, Formalize, Bump and Optimize save a local

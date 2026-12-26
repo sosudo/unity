@@ -168,6 +168,8 @@ def review_candidate(
     return {
         "status": status,
         "stage": "declaration_review",
+        # The controller stores the latest import scope separately from acceptance.
+        **({"_dependency_files": blueprint._dependency_files(project_root, kernel)} if not issues else {}),
         "mode": mode,
         "candidate_id": candidate.get("candidate_id", ""),
         "candidate_commit": candidate.get("commit_sha", ""),
