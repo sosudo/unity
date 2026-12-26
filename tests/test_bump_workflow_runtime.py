@@ -1849,6 +1849,57 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*(row["task"] for row in self.controller.workers.values()))
         await self.controller.reap_workers()
 
+    async def test_current_root_error_precedes_an_older_unconfirmed_diagnostic(self):
+        state = self.controller.state()
+        old, current = sorted(state["tasks"])
+        file = state["tasks"][current]["files"][0]
+        self.controller.refresh(self.authoritative_build_result([self.error(file)]), authoritative_full_build=True)
+        self.assertTrue(self.controller.state()["tasks"][old]["diagnostics"])
+        self.controller.writers = self.roster.agents[:1]
+        with patch.object(self.controller, "worker", new=AsyncMock()):
+            self.controller.launch_ready()
+            chosen = self.controller.workers["Alice"]["task_id"]
+            await self.finish_continuation_workers()
+        self.assertEqual(chosen, current)
+        self.assertEqual(self.controller.state()["tasks"][old]["attempts"], 0)
+
+    async def test_repair_guidance_excludes_old_builds_and_unconfirmed_errors(self):
+        self.controller.refresh(self.authoritative_build_result(), authoritative_full_build=True)
+        state = self.controller.state()
+        tid = next(iter(state["tasks"]))
+        for field, changed in (("main_sha", "old"), ("files", {})):
+            with self.subTest(field=field):
+                stale = deepcopy(state)
+                stale["orphan_failure_receipt"]["source_identity"][field] = changed
+                self.assertFalse(self.controller._repair_evidence(stale)[0])
+        state["config"]["revision"] += 1
+        self.assertFalse(self.controller._repair_evidence(state)[0])
+        self.controller.writers = self.roster.agents[:1]
+        with patch.object(bump_workflow, "spawn", new=AsyncMock()) as spawn:
+            self.controller.launch_ready()
+            await self.finish_continuation_workers()
+        self.assertIn("available library", spawn.call_args.args[2])
+        self.assertNotIn("unknown identifier in", spawn.call_args.args[2])
+        self.assertTrue(self.controller._repair_evidence(self.controller.state())[0][tid]["root"])
+
+    async def test_scheduled_repair_unblocks_consumer_and_keeps_attempt_limits(self):
+        self.controller.writers = self.roster.agents[:1]
+        self.controller.max_attempts = 1
+        with bump_tasks.transaction(self.paths.forum) as state:
+            other, root = sorted(state["tasks"])
+            state["tasks"]["blocked"] = dict(bump_tasks._task("blocked", "repair", [], ["C.lean"]),
+                                              dependencies=[root])
+        selected = []
+        with patch.object(self.controller, "worker", new=AsyncMock()):
+            for _ in range(2):
+                self.controller.launch_ready()
+                selected.append(self.controller.workers["Alice"]["task_id"])
+                await self.finish_continuation_workers()
+            self.controller.launch_ready()
+        self.assertFalse(self.controller.workers)
+        self.assertEqual(selected, [root, other])
+        self.assertEqual(self.controller.state()["tasks"]["blocked"]["attempts"], 0)
+
     async def test_merged_candidate_author_gets_exact_pending_task_without_budget_reset(self):
         tid = self.continuation_fixture()
         with patch.object(self.controller, "worker", new=AsyncMock()):
@@ -2042,6 +2093,7 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
             state = self.controller.state()
             self.assertEqual(state["tasks"][tid]["attempts"], 3)
             self.assertIn(old_tree, state["tasks"][tid]["previous_worktrees"])
+            self.assertFalse(self.controller._repair_evidence(state)[0].get(tid, {}).get("failed"))
             await self.controller.workers["Bob"]["task"]
             await self.controller.reap_workers()
 

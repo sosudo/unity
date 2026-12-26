@@ -11,7 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from unity import blueprint, worktree
+from unity import blueprint, measure, worktree
+from unity.core.integration import digest
 from unity.forum import server
 from unity.prove import prove_runtime as runtime, prove_state as store
 
@@ -271,19 +272,137 @@ class PreservationTests(unittest.IsolatedAsyncioTestCase):
         state["main_sha"] = self.merge("lean-toolchain")
         self.assertIn("B", runtime._affected_declarations(self.root, state, "A"))
 
-    async def test_live_merge_keeps_independent_claim_and_refreshes_consumer(self):
+    async def run_workers(self, names, worker, *, reset=True):
+        """Use the controller, worktrees and Forum. Replace only external worker calls and context."""
         paths = SimpleNamespace(project_root=self.root, unity=self.unity, forum=self.forum)
-        agents = [SimpleNamespace(name=name, backend="claude_code") for name in "ABC"]
+        agents = [SimpleNamespace(name=name, backend="claude_code") for name in names]
         roster = SimpleNamespace(agents=agents, primary=agents[0])
-        for field in ("PROJECT_ROOT", "FORUM_DIR"):
-            self.enterContext(patch.object(server, field))
+        with ExitStack() as stack:
+            for field in ("PROJECT_ROOT", "FORUM_DIR"):
+                stack.enter_context(patch.object(server, field))
+            for name in ("_preamble", "_workspace_brief", "_target_context", "load_prompt"):
+                stack.enter_context(patch.object(runtime, name, return_value=""))
+            stack.enter_context(patch.object(runtime.library, "library_context", return_value=""))
+            stack.enter_context(patch.object(runtime.library, "library_subagents", return_value=[]))
+            stack.enter_context(patch.object(runtime, "spawn", side_effect=worker))
+            return await asyncio.wait_for(runtime.run_prove_runtime(roster, paths, {}, "", reset_state=reset), 10)
+
+    async def test_schedule_assigns_the_blocking_target_then_independent_work(self):
+        self.chunks[0]["dependencies"] = ["C"]
+        self.chunks[2]["dependencies"] = []
+        self.dag.write_text(json.dumps(dict(chunks=self.chunks, dependency_base=self.before)))
         calls = []
+
+        async def worker(agent, system, prompt, cwd, mcp, **kwargs):
+            with measure.call(agent):
+                await asyncio.sleep(0)
+                calls.append(prompt.split("current target declaration is `")[1].split("`")[0])
+
+        with measure.record("prove", self.root, {}):
+            await self.run_workers("xy", worker)
+        self.assertEqual(calls, ["C", "B"])
+        rows = self.log_rows()
+        choices = [row for row in rows if row["event"] == "schedule"]
+        self.assertEqual([row["eligible"] for row in choices], [3, 3])
+        self.assertEqual([row["reasons"]["unblocks"] for row in choices], [1, 0])
+        expected = {agent: digest(["task", decl]) for agent, decl in zip("xy", calls)}
+        self.assertEqual({row["agent"]: row["task_sha256"] for row in choices}, expected)
+        self.assertEqual({row["agent"]: row["context"]["task_sha256"] for row in rows
+                          if row["event"] == "call"}, expected)
+
+    def log_rows(self):
+        path, = self.unity.glob("logs/measure/prove/*/*.jsonl")
+        return list(map(json.loads, path.read_text().splitlines()))
+
+    async def test_repair_uses_the_checked_diagnostic_and_preserves_candidate_rules(self):
+        self.dag.write_text(json.dumps(dict(chunks=self.chunks[:1], dependency_base=self.before)))
+        prompts = []
+
+        async def worker(agent, system, prompt, cwd, mcp, **kwargs):
+            prompts.append(prompt)
+            if len(prompts) < 3:
+                row = store.register_strategy(self.forum, agent.name, "test rewrite", "A")["strategy"]
+                store.claim_strategy(self.forum, row["strategy_id"], agent.name, self.before)
+                store.emit_candidate(self.forum, row["strategy_id"], agent.name, self.before)
+                await asyncio.Event().wait()
+
+        def reject(candidate_id, author):
+            store.begin_merge(self.forum, candidate_id, author)
+            store.finish_merge(self.forum, candidate_id, success=False, author=author,
+                               error="lake build failed: " + "x"*1100 + " unsolved goals",
+                               verification={"status": "failed", "stage": "build"})
+
+        with patch.object(server, "sync_to_main", reject), measure.record("prove", self.root, {}):
+            state = await self.run_workers("x", worker)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("first failed tactic", prompts[1])
+        self.assertIn("different proof method", prompts[2])
+        for prompt in prompts[1:]:
+            self.assertIn("sync_from_main", prompt)
+            self.assertIn("supersedes", prompt)
+        self.assertEqual(state["declarations"]["A"]["status"], "unresolved")
+        checks = [row for row in self.log_rows() if row["event"] == "check"]
+        self.assertEqual([row["task_sha256"] for row in checks], [digest(["task", "A"])] * 2)
+
+    async def test_saved_strategy_failures_and_parallel_work_change_guidance(self):
+        self.dag.write_text(json.dumps(dict(chunks=self.chunks[:1], dependency_base=self.before)))
+        store.initialize_from_dag(self.forum, self.dag, self.before)
+        for method in ("rewrite", "induction"):
+            row = store.register_strategy(self.forum, "x", method, "A", method)["strategy"]
+            store.mark_strategy_incorrect(self.forum, row["strategy_id"], "x", "false intermediate lemma")
+        prompts = []
+
+        async def worker(agent, system, prompt, cwd, mcp, **kwargs):
+            prompts.append(prompt)
+
+        await self.run_workers("xy", worker, reset=False)
+        self.assertEqual(len(prompts), 2)
+        for prompt in prompts:
+            self.assertIn("different strategy family", prompt)
+            self.assertIn("revise the parent plan", prompt)
+        self.assertIn("independent method", prompts[1])
+
+    async def test_provider_failure_keeps_private_work_and_does_not_reject_the_strategy(self):
+        from unity.spawn import ProviderLimit
+
+        async def worker(agent, system, prompt, cwd, mcp, **kwargs):
+            with measure.call(agent):
+                entry = store.register_strategy(self.forum, agent.name, "use a rewrite", "A", "rewrite")
+                store.claim_strategy(self.forum, entry["strategy"]["strategy_id"], agent.name, self.before)
+                (cwd / "A.lean").write_text("unfinished proof")
+                raise ProviderLimit("Quota exhausted")
+
+        with self.assertRaises(ProviderLimit), measure.record("prove", self.root, {}):
+            await self.run_workers("x", worker)
+        self.assertEqual((worktree.agent_worktree(self.root, "x") / "A.lean").read_text(), "unfinished proof")
+        state = store.load_state(self.forum)
+        self.assertEqual(next(iter(state["strategies"].values()))["status"], "registered")
+        self.assertFalse(state["candidates"])
+        prompts = []
+
+        async def resume(agent, system, prompt, cwd, mcp, **kwargs):
+            prompts.append((prompt, (cwd / "A.lean").read_text()))
+
+        with measure.record("prove", self.root, {"continue_": True}):
+            await self.run_workers("x", resume, reset=False)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(prompts[0][1], "unfinished proof")
+        self.assertIn("provider recovers", prompts[0][0])
+        self.assertNotIn("different proof method", prompts[0][0])
+        path = sorted(self.unity.glob("logs/measure/prove/*/*.jsonl"))[-1]
+        choice, = [row for row in map(json.loads, path.read_text().splitlines()) if row["event"] == "schedule"]
+        self.assertEqual(choice["reasons"]["failed"], 0)
+
+    async def test_live_merge_keeps_independent_claim_and_refreshes_consumer(self):
+        calls = []
+        targets = []
         claimed = asyncio.Event()
         ready = asyncio.Event()
         kept = asyncio.Event()
 
         async def worker(agent, system, prompt, cwd, mcp, **kwargs):
             calls.append(agent.name)
+            targets.append(prompt.split("current target declaration is `")[1].split("`")[0])
             if agent.name == "B" and calls.count("B") == 1:
                 strategy = store.register_strategy(self.forum, "B", "independent", "B")["strategy"]
                 store.claim_strategy(self.forum, strategy["strategy_id"], "B", self.before)
@@ -304,16 +423,11 @@ class PreservationTests(unittest.IsolatedAsyncioTestCase):
             elif agent.name == "C":
                 ready.set()
 
-        with ExitStack() as stack:
-            for name in ("_preamble", "_workspace_brief", "_target_context", "load_prompt"):
-                stack.enter_context(patch.object(runtime, name, return_value=""))
-            stack.enter_context(patch.object(runtime.library, "library_context", return_value=""))
-            stack.enter_context(patch.object(runtime.library, "library_subagents", return_value=[]))
-            stack.enter_context(patch.object(runtime, "spawn", side_effect=worker))
-            state = await asyncio.wait_for(runtime.run_prove_runtime(roster, paths, {}, "", reset_state=True), 10)
+        state = await self.run_workers("ABC", worker)
         self.assertTrue(kept.is_set())
         self.assertEqual(calls.count("B"), 1)
         self.assertEqual(calls.count("C"), 2)
+        self.assertEqual(targets[:4], ["A", "B", "C", "C"])
         tree = worktree.agent_worktree(self.root, "B")
         self.assertEqual((tree / "B.lean").read_text(), "independent work")
         self.assertEqual(self.git("rev-parse", "HEAD", tree=tree), self.before)

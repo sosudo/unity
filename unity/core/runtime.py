@@ -21,7 +21,7 @@ from threading import Event
 
 from asyncclick import ClickException
 
-from . import integration
+from . import integration, schedule
 from .spawn import ProviderLimit
 
 
@@ -119,6 +119,55 @@ def _install_lake_guard(pipeline, paths, state, task_id, result, *, project: boo
                 f'UNITY_{pipeline.upper()}_TASK_ID': task_id,
             })
     return result
+
+
+def _migration_errors(state):
+    """Use only the compiler tasks from the last plan for the current revision."""
+    plan = next((event for event in reversed(state.get("events", []))
+                 if event.get("kind") in {"migration_plan_initialized", "migration_diagnostics_refreshed"}), {})
+    if not plan.get("main_sha") or plan["main_sha"] != state["formalization"].get("main_sha"):
+        return {}
+    errors = {}
+    for key in plan.get("compiler_tasks", []):
+        migration = state["formal_tasks"].get(key, {}).get("migration", {})
+        for row in migration.get("diagnostics", []):
+            if row.get("severity") == "error" and row.get("id") in migration.get("diagnostic_ids", []):
+                errors[key] = row.get("message", "")
+                break
+    return errors
+
+
+def _proof_failure(candidate):
+    """Exclude cached rejections, merge conflicts and failures outside the proof."""
+    build = candidate.get("build") or {}
+    check = candidate.get("verification") or {}
+    code = build.get("returncode")
+    if (candidate.get("status") == "failed" and not candidate.get("failure_kind")
+            and type(code) is int and (code > 0 or code == 0 and check.get("status") == "failed")):
+        kind = schedule.failure_kind(candidate.get("error", ""))
+        if kind != "provider":
+            return kind
+
+
+def _formal_evidence(state_api, state):
+    """Count fresh build and verification results for the current source and task revisions."""
+    results = {key: {"root": True} for key in _migration_errors(state)}
+    samples = {}
+    for candidate in state.get("formal_candidates", {}).values():
+        check = candidate.get("verification") or {}
+        verified = (candidate.get("status") == "merged" and check.get("status") == "passed"
+                    and not check.get("native_pending"))
+        if not (verified or _proof_failure(candidate)) or not state_api.candidate_is_current(state, candidate):
+            continue
+        row = results.setdefault(candidate["task_id"], {})
+        outcome = "verified" if verified else "failed"
+        row[outcome] = row.get(outcome, 0) + 1
+        elapsed = [schedule._number(record.get("seconds")) for record in (candidate.get("build"), check) if record]
+        if elapsed and None not in elapsed:
+            samples.setdefault(candidate["task_id"], []).append(sum(elapsed))
+    for key, values in samples.items():
+        results[key]["seconds"] = sum(values) / len(values)
+    return results
 
 
 def _formal_task_assignments(
@@ -1063,6 +1112,15 @@ def _rejection_recovery_prompt(hooks, state_api, state: dict, author: str, task_
     latest = max(relevant, key=lambda item: item.get("updated_at", item.get("created_at", 0)), default=None)
     if not latest or latest["status"] != "failed":
         return ""
+    advice = ""
+    if not latest.get("blockers") and (kind := _proof_failure(latest)):
+        merged_at = max((row.get("updated_at", 0) for row in relevant if row["status"] == "merged"), default=0)
+        failed = [row for row in relevant if row.get("updated_at", row.get("created_at", 0)) >= merged_at
+                  and _proof_failure(row) == kind]
+        families = {state.get("strategies", {}).get(row.get("strategy_id"), {}).get("family_key")
+                    for row in failed if row.get("stage", "complete") == "complete"}
+        advice = schedule.advice(latest["error"], repeats=len(failed), strategies=len(families - {None, ""}),
+                                 task_id=task_id)
     evidence = " ".join(
         f"Read artifact {record['artifact_id']} for full evidence."
         for record in (latest.get("build") or {}, latest.get("verification") or {})
@@ -1071,6 +1129,7 @@ def _rejection_recovery_prompt(hooks, state_api, state: dict, author: str, task_
     return (
         f"RECOVER REJECTED CANDIDATE {latest['candidate_id']} at {latest['commit_sha']}: "
         f"{latest.get('error', '')[:2000]}\n{evidence}\n"
+        + (advice + "\n" if advice else "")
         + ("EXACT BLOCKERS (may belong to other already-complete tasks):\n"
            + hooks._blocker_recovery_context(latest["blockers"])
            + "Follow each blocker's required_action. Prerequisite IDs need evidence-record/witness repairs; "
@@ -2309,6 +2368,13 @@ class FormalWorkers:
                 critic_repair=critic_repair, direct_critic_repair=direct_critic_repair,
                 work_context="\n".join(work_context),
             )
+        if not (repair or repair_blockers or recovery or followup or (self.pipeline != "solve" and direct_critic_repair)):
+            parallel = not strategy and any(self.roles.get(owner) == "formalizing" and not running.done()
+                                            and self.active_target(owner) == task_id
+                                            for owner, running in self.tasks.items())
+            hint = schedule.advice(_migration_errors(current).get(task_id, ""), parallel=parallel, task_id=task_id)
+            if hint:
+                task_prompt += "\n" + hint
         checkpoint = prepared.get("checkpoint") or prepared.get("parked_checkpoint")
         if checkpoint:
             task_prompt += (
@@ -2468,11 +2534,21 @@ class FormalWorkers:
             for name, running in self.tasks.items()
             if not running.done() and self.roles.get(name) == "formalizing"
         ]
-        for name, task_id in self.hooks._formal_task_assignments(
-            ready, unassigned, active_targets,
-            available_to=lambda owner, target: self.state_api.task_available_to(current, owner, target),
-        ):
-            self.launch(name, task_id)
+        if not unassigned:
+            return
+        evidence = _formal_evidence(self.state_api, current)
+        for name in unassigned:
+            eligible = [task["task_id"] for task in ready
+                        if self.state_api.task_available_to(current, name, task["task_id"])]
+            if not eligible:
+                continue
+            ranked = schedule.rank(eligible, current["formal_tasks"], active=active_targets, evidence=evidence)
+            ordered = [current["formal_tasks"][key] for key in ranked]
+            for _, task_id in self.hooks._formal_task_assignments(ordered, [name], active_targets):
+                self.launch(name, task_id)
+                if name in self.tasks:
+                    schedule.record(ranked, task_id, name)
+                    active_targets.append(task_id)
 
     def candidate_workers(self, candidate: dict) -> list[str]:
         """List the active workers that match the task or the author of the candidate."""

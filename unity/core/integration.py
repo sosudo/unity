@@ -33,10 +33,20 @@ def digest(value):
 
 def affected(dependencies: dict[str, set[str]], changed) -> set[str]:
     """Return the changed inputs and all direct and indirect consumers."""
+    return downstream(consumers_of(dependencies), changed)
+
+
+def consumers_of(dependencies):
+    """Index the consumers once for all tasks in the same graph."""
     consumers = {}
     for target, inputs in dependencies.items():
         for item in inputs:
             consumers.setdefault(item, set()).add(target)
+    return consumers
+
+
+def downstream(consumers, changed):
+    """Follow edges from changed inputs to their consumers."""
     result = set(changed)
     pending = list(result)
     while pending:

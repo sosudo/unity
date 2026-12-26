@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -30,7 +30,7 @@ from . import artifacts
 from . import spawn as _shared_spawn
 from . import worktree as _shared
 from .config import Agent, Paths, load_paths, load_roster
-from .core import integration
+from .core import integration, schedule
 from .core import spawn as _spawn_core
 from .core import workflow as _workflow_core
 from .core import workspace
@@ -3042,6 +3042,13 @@ class Controller:
             self, optimize_workflow.jobs, lambda: optimize_workflow.stopped(self.paths), function, args, kwargs,
         )
 
+    def _candidate_check(self, task_id):
+        """Measure the build and verification jobs separately from the scoring agent."""
+        async def check(function, *args, **kwargs):
+            with schedule.measure(task_id):
+                return await self.checked_job(function, *args, **kwargs)
+        return check
+
     async def worker(self, agent, task_id: 'str | None', tree, profile, interrupt, instruction="",
                      *, phase_dispatch_id: 'str | None' = None, score_request_id: 'str | None' = None):
         state = self.state()
@@ -3071,6 +3078,16 @@ class Controller:
             if task_id:
                 instruction = (f"Work on task {task_id}; read optimize_brief and optimize_task. "
                     "Use the forum, record evidence and submit a candidate or a concrete no-improvement/blocker result.")
+                _, problems = self._candidate_evidence(state)
+                history = problems.get(task_id, [])
+                failure = history[-1] if history else ""
+                kind = schedule.failure_kind(failure)
+                hint = schedule.advice(failure, task_id=task_id,
+                    repeats=sum(schedule.failure_kind(item) == kind for item in history),
+                    parallel=any(row.get("task_id") == task_id and name != agent.name
+                                 for name, row in self.workers.items()))
+                if hint:
+                    instruction += " " + hint
             else:
                 instruction = (f"This is a {profile} phase turn, not an assigned optimization task. "
                     "Read optimize_brief and follow this phase's instructions. "
@@ -3364,6 +3381,44 @@ class Controller:
             state["setup_changes"] = {**journal, "optimization_improvement": False}
         optimize_workflow.write_json(path, {**journal, "status": "complete"})
 
+    @staticmethod
+    def _candidate_evidence(state):
+        """Read checked results for this revision. Ignore stale scores and worker exits."""
+        counts = defaultdict(lambda: {"verified": 0, "failed": 0, "authors": set()})
+        problems = defaultdict(list)
+        for row in sorted(state["candidates"].values(), key=lambda c: c.get("at") or ""):
+            tid, check = row.get("task_id"), row.get("verification")
+            if (tid not in state["tasks"] or row.get("task_revision") != state["tasks"][tid]["revision"]
+                    or row.get("base_main_sha") != state["main_sha"]
+                    or row.get("config_revision") != state["config"]["revision"]
+                    or not isinstance(check, dict)):
+                continue
+            # check_candidate attaches the patch details after the verifier seals its report.
+            report = {k: v for k, v in check.items() if k not in {"files", "diff_sha256", "commit_sha"}}
+            if (not optimize_verification._valid(report)
+                    or (report.get("task") or {}).get("task_id") != tid
+                    or report.get("metric_sha256") != state["metric"].get("sha256")
+                    or report.get("config_revision") != state["config"]["revision"]):
+                continue
+            if row.get("status") in {"checked", "selected"} and check.get("passed") is True:
+                counts[tid]["verified"] += 1
+                counts[tid]["authors"].add(row.get("author"))
+            elif row.get("status") == "rejected" and check.get("passed") is False:
+                build = check.get("build") or {}
+                if build.get("source_stable") is not True:
+                    continue
+                errors = [d.get("message", "") for d in build.get("errors", ())
+                          if d.get("path") in state["tasks"][tid]["files"]]
+                issues = {d.get("kind") for d in check.get("issues", ())}
+                metrics = issues & {"metric_regression", "no_improvement_found"}
+                if errors or (metrics and issues == metrics):
+                    failure = errors[0] if errors else sorted(metrics)[0]
+                    if schedule.failure_kind(failure) == "provider":
+                        continue
+                    counts[tid]["failed"] += 1
+                    problems[tid].append(failure)
+        return counts, problems
+
     def launch_ready(self):
         if optimize_workflow.stopped(self.paths):
             return
@@ -3374,15 +3429,22 @@ class Controller:
         ready = optimize_workflow.tasks.ready_tasks(state)
         frontier_limit = max(1, math.ceil(len(self.writers) / max(1, len(ready))))
         dispatched = {(r["author"], r["task_id"], r.get("task_revision", 0), r.get("base_main_sha")) for r in active["dispatched"]}
+        evidence = None
         for agent in self.writers:
             if agent.name in self.workers:
                 continue
-            for task in ready:
-                tid = task["task_id"]
-                if (agent.name, tid, task["revision"], state["main_sha"]) in dispatched:
-                    continue
-                if sum(row["task_id"] == tid for row in self.workers.values()) >= frontier_limit:
-                    continue
+            running = Counter(row["task_id"] for row in self.workers.values())
+            eligible = [task["task_id"] for task in ready if running[task["task_id"]] < frontier_limit
+                        and (agent.name, task["task_id"], task["revision"], state["main_sha"]) not in dispatched]
+            if not eligible:
+                continue
+            if evidence is None:
+                evidence, _ = self._candidate_evidence(state)
+            # Prefer independent work to a duplicate of another writer's checked patch.
+            covered = {tid: 1 for tid, result in evidence.items()
+                       if result["verified"] and agent.name not in result["authors"]}
+            ranked = schedule.rank(eligible, state["tasks"], active=running, evidence=evidence, tier=covered)
+            for tid in ranked:
                 tree = optimize_workflow.task_worktree(self.paths, agent.name, tid)
                 optimize_workflow.tasks.record_dispatch(self.paths.forum, agent.name, tid)
                 with optimize_workflow.tasks.transaction(self.paths.forum) as current:
@@ -3391,6 +3453,7 @@ class Controller:
                 interrupt = asyncio.Event()
                 worker = asyncio.create_task(self.worker(agent, tid, tree, "optimizing", interrupt))
                 self.workers[agent.name] = {"task": worker, "interrupt": interrupt, "task_id": tid, "tree": tree}
+                schedule.record(ranked, tid, agent.name)
                 break
 
     async def reap_workers(self):
@@ -3453,7 +3516,7 @@ class Controller:
             return evidence
         result = await optimize_workflow.verification.verify_candidate_scored(tree, before_root=root,
             baseline=state["baseline"], metric=state["metric"],
-            scope=state["scope"], task=task, evaluator=self.evaluator(), run_checked=self.checked_job,
+            scope=state["scope"], task=task, evaluator=self.evaluator(), run_checked=self._candidate_check(task["task_id"]),
             before_cache=None if candidate.get("replay_of") and not candidate.get("verification") else self.measurement_cache or state["baseline"],
             after_cache=candidate.get("verification"),
             project_root=root, lake_args=state["config"].get("lake_args", []),
@@ -3561,7 +3624,7 @@ class Controller:
             checked = await optimize_workflow.verification.verify_candidate_scored(tree, before_root=root,
                 baseline=state["baseline"], metric=state["metric"], scope=state["scope"],
                 task=state["tasks"][candidate["task_id"]], project_root=root,
-                evaluator=self.evaluator(), run_checked=self.checked_job,
+                evaluator=self.evaluator(), run_checked=self._candidate_check(candidate["task_id"]),
                 before_cache=result.get("comparison"),
                 lake_args=state["config"].get("lake_args", []), config_revision=state["config"]["revision"])
             if not checked["passed"]:

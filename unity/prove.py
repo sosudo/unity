@@ -25,7 +25,7 @@ from . import orchestrator as _shared_orchestrator
 from . import spawn as _shared_spawn
 from .blueprint import build_prove_dag
 from .config import load_paths, load_roster
-from .core import integration, state as _state_core
+from .core import integration, schedule, state as _state_core
 from .core.command import _retrospective_enabled
 from .lake import architect
 from .orchestrator import (
@@ -1912,6 +1912,43 @@ class Mcp:
 prove_mcp = Mcp()
 
 
+def _proof_history(state):
+    """Read failed checks and rejected methods. Keep released claims and transport errors separate."""
+    evidence, failures, families = {}, {}, {}
+    for row in state.get("candidates", {}).values():
+        decl, check = row.get("decl"), row.get("verification") or {}
+        if row.get("status") == "rejected" and row.get("critic_rejection_reason"):
+            error = row["critic_rejection_reason"]
+        elif (row.get("status") == "failed" and check.get("status") == "failed"
+              and check.get("stage") in {"build", "declaration_review"}):
+            error = row.get("merge_error") or check
+        else:
+            continue
+        if schedule.failure_kind(error) != "provider":
+            failures.setdefault(decl, []).append((row.get("updated_at", 0), error))
+    for decl, rows in failures.items():
+        evidence[decl] = {"failed": len(rows)}
+    for row in state.get("strategies", {}).values():
+        if row.get("status") != "incorrect":
+            continue
+        decl, reason = row.get("decl"), row.get("incorrect_reason", "")
+        if schedule.failure_kind(reason) != "provider":
+            families.setdefault(decl, set()).add(row.get("strategy_family") or row.get("strategy_key"))
+            failures.setdefault(decl, []).append((row.get("updated_at", 0), reason))
+
+    def advice(decl, *, parallel=False, diagnostic=None):
+        """Count repeated failures of the same kind on this declaration only."""
+        rows = failures.get(decl, ())
+        if diagnostic is None:
+            diagnostic = max(rows, key=lambda item: item[0], default=(0, ""))[1]
+        kind = schedule.failure_kind(diagnostic)
+        repeats = sum(schedule.failure_kind(error) == kind for _, error in rows) if kind else 1
+        return schedule.advice(diagnostic, repeats=max(repeats, 1), strategies=len(families.get(decl, ())),
+                               parallel=parallel, task_id=decl)
+
+    return evidence, advice
+
+
 class Runtime:
     """Use Forum events to control the Prove workers and check their progress."""
 
@@ -2266,21 +2303,49 @@ class Runtime:
             interrupt_event = asyncio.Event()
             interrupts[agent_name] = interrupt_event
             worker_starts[agent_name] = time.monotonic()
-            tasks[agent_name] = asyncio.create_task(
-                self.spawn(
-                    agent,
-                    system,
-                    task_prompt,
-                    worktrees[agent_name],
-                    self.prove_mcp.for_checkout(mcp, worktrees[agent_name]),
-                    subagents=subagents,
-                    interrupt_event=interrupt_event,
-                    env_overrides=({"UNITY_PROVE_CODEX_REASONING_EFFORT": efforts[agent_name]}
-                                   if agent.backend == "codex" and efforts[agent_name] is not None
-                                   else None),
-                ),
-                name=f"prove:{agent_name}",
-            )
+            with schedule.task(assigned_decl):
+                tasks[agent_name] = asyncio.create_task(
+                    self.spawn(
+                        agent,
+                        system,
+                        task_prompt,
+                        worktrees[agent_name],
+                        self.prove_mcp.for_checkout(mcp, worktrees[agent_name]),
+                        subagents=subagents,
+                        interrupt_event=interrupt_event,
+                        env_overrides=({"UNITY_PROVE_CODEX_REASONING_EFFORT": efforts[agent_name]}
+                                       if agent.backend == "codex" and efforts[agent_name] is not None
+                                       else None),
+                    ),
+                    name=f"prove:{agent_name}",
+                )
+
+        def assign(current, names, checkpoints=None):
+            """Rank the original target set. Include workers still active after a merge."""
+            declarations = current.get("declarations", {})
+            targets = [name for name, row in declarations.items() if row.get("status") != "solved"]
+            if not targets and checkpoints is not None:
+                return
+            tier = {name: 1 for name in targets if any(
+                dep in declarations and declarations[dep].get("status") != "solved"
+                for dep in declarations[name].get("dependencies", ()))}
+            active = [worker_decls[name] for name, job in tasks.items() if not job.done() and name in worker_decls]
+            evidence, advice = _proof_history(current)
+            for name in names:
+                ranked = schedule.rank(targets, declarations, active=active, evidence=evidence, tier=tier)
+                target = next(iter(ranked), None)
+                saved = (checkpoints or {}).get(name, {})
+                prompt = normal_task
+                if saved.get("recovery_ref") or saved.get("recovery_files"):
+                    prompt = f"Inspect your previous work before starting again. Checkpoint: {saved}\n" + prompt
+                if target:
+                    guide = advice(target, parallel=target in active)
+                    if guide:
+                        prompt += "\n" + guide
+                launch(name, prompt, target_decl=target)
+                if target:
+                    schedule.record(ranked, target, name)
+                    active.append(target)
 
         async def cancel(agent_name: 'str', reason: 'str') -> 'None':
             task = tasks.get(agent_name)
@@ -2304,16 +2369,7 @@ class Runtime:
             except (asyncio.CancelledError, Exception):
                 pass
 
-        unresolved_decls = [
-            decl for decl, declaration in initial_state.get("declarations", {}).items()
-            if declaration.get("status") != "solved"
-        ]
-        for index, agent in enumerate(roster.agents):
-            target_decl = (
-                unresolved_decls[index % len(unresolved_decls)]
-                if unresolved_decls else None
-            )
-            launch(agent.name, target_decl=target_decl)
+        assign(initial_state, agents)
 
         quiescent_revision = None
         try:
@@ -2401,11 +2457,12 @@ class Runtime:
                             f"[cyan]mechanically reviewing {event['candidate_id']} for {target_decl}[/cyan]"
                         )
                         try:
-                            await asyncio.to_thread(
-                                self.forum_server.sync_to_main,
-                                event["candidate_id"],
-                                "Unity",
-                            )
+                            with schedule.measure(target_decl):
+                                await asyncio.to_thread(
+                                    self.forum_server.sync_to_main,
+                                    event["candidate_id"],
+                                    "Unity",
+                                )
                         except Exception as exc:
                             self._console.print(
                                 f"[red]mechanical review for {event['candidate_id']} failed: {exc!r}[/red]"
@@ -2450,6 +2507,12 @@ class Runtime:
                             for strategy_id in event.get("unpaused_strategies", [])
                         } - {None}
                         candidate = state["candidates"].get(event["candidate_id"], {})
+                        check = candidate.get("verification") or {}
+                        if check.get("stage") in {"build", "declaration_review"}:
+                            _, advice = _proof_history(state)
+                            guide = advice(event["decl"], diagnostic=event.get("error") or check)
+                            if guide:
+                                retry_task += "\n" + guide
                         if candidate.get("author"):
                             owners.add(candidate["author"])
                         for name in owners:
@@ -2518,22 +2581,7 @@ class Runtime:
                                 )
                         for name in restart:
                             worker_decls.pop(name, None)
-                        current = self.prove_state.load_state(paths.forum)
-                        remaining = [
-                            decl for decl, item in current.get("declarations", {}).items()
-                            if item.get("status") != "solved"
-                        ]
-                        if remaining:
-                            for index, name in enumerate(restart):
-                                saved = checkpoints[name]
-                                notice = ""
-                                if saved.get("recovery_ref") or saved.get("recovery_files"):
-                                    notice = f"Inspect your previous work before starting again. Checkpoint: {saved}\n"
-                                launch(
-                                    name,
-                                    notice + normal_task,
-                                    target_decl=remaining[index % len(remaining)],
-                                )
+                        assign(self.prove_state.load_state(paths.forum), restart, checkpoints)
                     elif kind == "worktree_synced":
                         pending_sync.discard(event.get("author"))
                     elif kind == "strategy_registered" and not merging:

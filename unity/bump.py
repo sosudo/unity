@@ -18,7 +18,7 @@ import tempfile
 import time
 import tomllib
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -43,6 +43,7 @@ from .core import delta as _delta_core
 from .core import project as _project_core
 from .core import representation as _representation_core
 from .core import runtime as _runtime_core
+from .core import schedule
 from .core import spawn as _spawn_core
 from .core import spec, workspace
 from .core import state as _state_core
@@ -6527,6 +6528,15 @@ class Controller:
         if previous:
             instruction += (" Earlier attempts are retained at " + ", ".join(previous) +
                             ". Inspect and recover relevant partial work into your leased files if useful.")
+        if profile == "repairing":
+            _, problems = self._repair_evidence(state)
+            history = problems.get(task_id, [])
+            failure = history[-1] if history else ""
+            kind = schedule.failure_kind(failure)
+            hint = schedule.advice(failure, task_id=task_id,
+                repeats=sum(schedule.failure_kind(item) == kind for item in history))
+            if hint:
+                instruction += " " + hint
         if profile == "critic":
             instruction = "As primary, review the current snapshot and full migration diff; submit_migration_verdict."
         async with self.agent_locks[agent.name]:
@@ -6801,6 +6811,45 @@ class Controller:
         except ValueError as exc:
             if str(exc) not in {"stale state revision", "stale rename scheduling evidence"}: raise
 
+    @staticmethod
+    def _repair_evidence(state):
+        """Use current compiler errors and checked patches. A worker exit is not a repair result."""
+        counts, problems = defaultdict(Counter), defaultdict(list)
+        head, revision = state["main_sha"], state["config"]["revision"]
+        receipt = state.get("orphan_failure_receipt") or {}
+        identity = receipt.get("source_identity") or {}
+        if identity.get("main_sha") == head and receipt.get("config_revision") == revision:
+            # A task can retain old diagnostics when a new build checked only part of the project.
+            errors = {(d["path"], d["id"]) for d in receipt.get("errors", ()) if d.get("path") and d.get("id")}
+            for tid, task in state["tasks"].items():
+                for d in task.get("diagnostics", ()):
+                    path = d.get("path")
+                    if ((path, d.get("id")) in errors and path in task["files"]
+                            and path in identity.get("files", {})
+                            and identity["files"][path] == state["files"].get(path, {}).get("sha256")):
+                        counts[tid]["root"] = True
+                        problems[tid].append(d.get("message", ""))
+                        break
+        for row in sorted(state["candidates"].values(), key=lambda c: c.get("submitted") or ""):
+            tid = row.get("task_id")
+            if tid not in state["tasks"]:
+                continue
+            if row.get("status") == "merged":
+                counts[tid]["verified"] += 1
+            elif (row.get("status") == "rejected" and row.get("base_main_sha") == head
+                  and row.get("config_revision") == revision and isinstance(row.get("feedback"), dict)):
+                build = row["feedback"].get("build") or {}
+                if build.get("source_stable") is True:
+                    for error in build.get("errors", ()):
+                        if (error.get("path") in state["tasks"][tid]["files"]
+                                and schedule.failure_kind(error.get("message", "")) != "provider"):
+                            if not counts[tid]["failed"]:
+                                problems[tid].clear()  # A project diagnostic is not a failed candidate.
+                            problems[tid].append(error.get("message", ""))
+                            counts[tid]["failed"] += 1
+                            break
+        return counts, problems
+
     def launch_ready(self):
 
         if bump_workflow.stopped(self.paths):
@@ -6816,11 +6865,17 @@ class Controller:
             if (agent.name in self.workers or agent.name in self.helpers or self.agent_locks[agent.name].locked()
                     or self.capacity_cooling(agent.name)):
                 continue
-            ready = sorted(state["tasks"].values(), key=lambda row: (
-                row.get("kind") not in {"configuration", "dependency", "imports"}, row["task_id"]))
-            for item in ready:
-                if not self.writer_eligible(state, item, agent):
-                    continue
+            eligible = {tid: task.get("kind") not in {"configuration", "dependency", "imports"}
+                        for tid, task in state["tasks"].items() if self.writer_eligible(state, task, agent)
+                        and task["attempts"] < self.max_attempts
+                        and all(state["chunk_attempts"].get(cid, 0) < self.max_attempts for cid in task["chunk_ids"])
+                        and not any(path in state["leases"] for path in task["files"])}
+            if not eligible:
+                continue
+            counts, _ = self._repair_evidence(state)
+            ranked = schedule.rank(sorted(eligible), state["tasks"], evidence=counts, tier=eligible)
+            for tid in ranked:
+                item = state["tasks"][tid]
                 try:
                     assignment = bump_tasks.claim(self.paths.forum, agent.name, item["task_id"],
                                                   max_attempts=self.max_attempts)
@@ -6836,6 +6891,7 @@ class Controller:
                 task = asyncio.create_task(self.worker(agent, item["task_id"], tree, profile, interrupt))
                 self.workers[agent.name] = {"task": task, "interrupt": interrupt, "task_id": item["task_id"],
                                            "tree": tree, "agent": agent}
+                schedule.record(ranked, tid, agent.name)
                 state = self.state()
                 break
 
@@ -7630,7 +7686,8 @@ class Controller:
             for name, record in owners:
                 await bump_workflow.stop_worker(record["task"], record["interrupt"])
             await self.reap_workers()
-            result = await self.checked_job(self.integrate, candidate)
+            with schedule.measure(candidate["task_id"]):
+                result = await self.checked_job(self.integrate, candidate)
             if not result["accepted"]:
                 with bump_tasks.transaction(self.paths.forum) as state:
                     state["candidates"][candidate["candidate_id"]].update(status="rejected", feedback=result)

@@ -362,6 +362,33 @@ sum of invocation times. It excludes the interval between invocations.
 - Measurement is separate from the budget record. A log error does not stop a
   pipeline. A missing or damaged record can prevent a complete report.
 
+### Task selection and repair
+
+Prove, Bump, Optimize, Solve, Formalize and Autoformalize order eligible
+tasks before they assign new work. Create and Verify keep their existing
+Forum assignments. A directed repair, review, claim or private workspace
+keeps its existing protection.
+
+Unity first compares the number of active workers on each task and the
+priority group for the command. It then estimates the benefit of a task
+from its checked results, the number of downstream tasks and, for Bump,
+current compiler errors. It compares reported charges, worker time and
+verification time separately. Missing data has neutral weight. Each
+assignment since the first consideration or last selection increases
+the waiting score. Equal scores retain the previous order.
+
+The `scheduling` list in a measurement invocation records each ranked
+selection and the available check times. A selection includes a task
+hash, the agent, the number of eligible tasks and the reasons for the
+score. Continuation uses the records from the same run. The score
+estimates priority only. It cannot change a budget or approve work.
+
+Unity gives repair instructions for recognized failures. For example,
+an unknown identifier calls for a library search. Repeated tactic
+failures call for a different proof method. A provider failure leaves
+the work available for recovery. It does not count as a failed proof.
+The existing provider retry limits and verification checks still apply.
+
 ### Verification evidence
 
 When a command saves a decision, the report includes `evidence`. This record

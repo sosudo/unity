@@ -14,7 +14,7 @@ from time import monotonic_ns, time_ns
 from uuid import uuid4
 
 from .config import find_unity_dir
-from .core import impact, validation
+from .core import impact, schedule, validation
 
 _run = ContextVar("measurement", default=None)
 _call = ContextVar("worker_call", default=None)
@@ -133,6 +133,13 @@ class _Run:
             directory = _directory(root, command, invocation)
         directory.mkdir(parents=True, exist_ok=True)
         self.path = directory / (invocation + ".jsonl")
+        self.history = schedule.History()
+        if resume and command not in {"create", "verify"}:
+            try:
+                _load(directory, command, history=self.history)
+            except Exception:
+                # Partial history cannot establish the cost of a task.
+                self.history = schedule.History()
         selection = {k: options[k] for k in ("targets", "project_scope", "metric", "version", "modules")
                      if options.get(k) is not None}
         self.initial = _snapshot(root, command)
@@ -143,6 +150,8 @@ class _Run:
 
     def write(self, event, **fields):
         self.count += 1
+        with suppress(Exception):
+            self.history.observe(event, fields)
         with suppress(Exception):
             _append(self.path, dict(event=event, seq=self.count, **fields))
 
@@ -222,6 +231,8 @@ def call(agent, log_context=None):
     fields = {**_worker(agent), "call_id": uuid4().hex}
     if isinstance(log_context, dict):
         fields["context"] = {k: log_context[k] for k in ("run_id", "phase", "task_id") if k in log_context}
+    if run.command == "prove" and schedule._target.get():
+        fields.setdefault("context", {})["task_sha256"] = schedule._target.get()
     token = _call.set(fields["call_id"])
     run.write("call", **fields, status="unfinished", seconds=None)
     outcome = "returned"
@@ -285,7 +296,7 @@ def _rows(path):
             yield row
 
 
-def _load(directory, command):
+def _load(directory, command, *, history=None):
     invocations, calls, attempts = [], {}, {}
     for path in sorted(directory.glob("*.jsonl")):
         if not _ID.fullmatch(path.stem):
@@ -298,10 +309,14 @@ def _load(directory, command):
         end = None
         for row in rows:
             event = row.pop("event")
-            if end is not None or event not in {"attempt", "call", "end"}:
+            if end is not None or event not in {"attempt", "call", "end", "schedule", "check"}:
                 raise ValueError("Invalid measurement event")
+            if history is not None:
+                history.observe(event, row)
             if event == "end":
                 end = row
+            elif event in {"schedule", "check"}:
+                start.setdefault("scheduling", []).append(dict(row, event=event))
             else:
                 row["invocation_id"] = path.stem
                 (calls if event == "call" else attempts)[row[event + "_id"]] = row
