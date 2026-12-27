@@ -553,6 +553,113 @@ gives exit code zero for `--check`. The next report shows the last check
 for that invocation under `independent`. A missing check or a stale result
 has status `unknown`. The local records are not signed.
 
+### Controlled trials
+
+Leave `UNITY_TRIAL` unset for ordinary runs. To record a trial, save a JSON
+file outside the project. Use the same study name, repository name, task
+name and repetition number for each condition in a pair.
+
+```json
+{"study":"example","repository":"Lib","task":"Example.target","trial":1,"condition":"A"}
+```
+
+Start each trial with the same project inputs and initial Unity library.
+Use the normal command and the roster for the condition. For example, run
+the following command in a prepared project.
+
+```sh
+UNITY_TRIAL=/absolute/path/trial.json unity prove --targets All
+```
+
+Set the same variable for `--continue`. The trial uses a copy of
+`~/.unity/library`, including learned strengths, skills and subagents.
+Unity keeps the initial copy and a separate working copy for each
+invocation in the run directory. Continuation starts from the initial
+copy. It checks the original labels, settings, code and library digest.
+Keep these private files out of public reports. The trial does not isolate
+the process from the host file system or provider history.
+
+| Prove condition | Workers | Assignment | Discussion | After a merge |
+|---|---:|---|---|---|
+| A | 1 | Independent | Off | Save work and synchronize all |
+| B | 4 | Independent | Off | Save work and synchronize all |
+| C | 4 | Shared | Off | Save work and synchronize all |
+| D | 4 | Shared | On | Save work and synchronize all |
+| E | 4 | Shared | On | Keep independent work active |
+
+The worker count includes the primary. Independent workers can start on
+the same target and use the same method. Each sees its own proof records.
+Shared assignment uses the scheduler and shared claims. In A through C,
+the Forum tools and worker instructions omit discussion. The primary
+can still inspect proof records for review. Project files, Git history
+and the critic report remain accessible. The other seven commands use
+the condition as a label. All commands keep their acceptance checks,
+provider rules and budgets.
+
+Collect a result before you change the project. Supply the number of
+human edits if you know it. Only an explicit `--check` runs a checker.
+Use a trusted program and reference. The capture command saves
+`publication-<digest>.json` in the run directory and prints the same
+record. Use `--run-id` to select a run. A successful export can contain a
+failed or unknown check. Read `independent` and `alerts`.
+
+```sh
+python -m unity.publish capture prove --human-edits 0 --check python /path/to/unity/docs/check-lean.py /path/to/reference.json
+```
+
+The record identifies the original inputs, code, tools, prompts, roster,
+settings and library. It includes the final revision, reported costs and
+tokens, elapsed time, failed calls, interruptions and available resource
+observations. The memory peak covers the controller process during its
+lifetime. Build times include the Prove inspection build and the
+controller builds for Bump and Optimize. Formalize, Autoformalize and
+Solve use the times of new candidate checks. A check can include a
+build. Do not add these times to estimate elapsed time. Missing values
+stay unknown. The checker receives a digest of the trial
+history, its own identity and the edit count. The record has a digest
+for error detection. It has no signature.
+
+Before a comparison, list all planned tasks, conditions and repetitions
+in a separate file. For example, this plan requires ten results.
+
+```json
+{"study":"example","command":"prove","conditions":["A","B","C","D","E"],
+ "tasks":[{"repository":"Lib","task":"Example.target"}],"trials":2}
+```
+
+```sh
+python -m unity.publish compare plan.json results/publication-*.json
+```
+
+The report lists missing trials and check disagreements. A confirmed
+autonomous result requires a current approval, a passing independent
+check, a complete record and zero reported edits. The lower and upper
+bounds count all unknown results as failures and successes respectively.
+The denominator includes the missing trials.
+
+Each paired difference is the right condition minus the left condition.
+The comparison requires the same inputs, Unity build, checker, settings
+and total enforceable budget. Unity can verify that budget only when all
+workers have Claude limits. For A, compare the same model and reasoning
+settings with the total allowance split across four workers in the other
+condition. Other pairs require identical rosters. The report lists the
+reasons for excluded pairs. Each measure uses only pairs with both
+observations. Check the pair counts before you interpret the means.
+
+Unity averages repetitions for each task, then tasks for each repository.
+Each repository has equal weight. The 95 percent interval uses 2,000
+bootstrap samples of the repositories with a fixed random seed. Fewer
+than two repositories give no interval. Small samples can give unstable
+estimates. The report does not change a pipeline decision.
+
+To run the ten local change and recovery checks from a source checkout,
+use the following command. The JSON report gives the scope of each check.
+A missing test or toolchain gives an unknown result.
+
+```sh
+PYTHONPATH="$PWD:$PWD/tests" python tests/test_publication_changes.py
+```
+
 ## Roster Configuration
 
 Your roster lives in `.unity/agents.yaml` — one entry per agent. The easiest way to build it is the agents tab in the webview (presets + a form), but here's what the fields mean if you're filling them in yourself:

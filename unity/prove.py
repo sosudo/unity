@@ -25,7 +25,7 @@ from . import orchestrator as _shared_orchestrator
 from . import spawn as _shared_spawn
 from .blueprint import build_prove_dag
 from .config import load_paths, load_roster
-from .core import integration, schedule, state as _state_core
+from .core import integration, schedule, state as _state_core, trial
 from .core.command import _retrospective_enabled
 from .lake import architect
 from .orchestrator import (
@@ -144,6 +144,11 @@ class State:
             if reset:
                 state.clear()
                 state.update(self._default_state())
+            condition = trial.condition()
+            if state.get("condition") and state["condition"] != condition:
+                raise ValueError("The Prove condition changed. Check the saved run.")
+            if condition:
+                state["condition"] = condition
             retained = state.get("dependency_base") == main_sha
             declarations = state.setdefault("declarations", {})
             wanted = set()
@@ -383,12 +388,15 @@ class State:
             if decl and state["declarations"][decl].get("status") == "candidate_pending":
                 pending = [candidate["candidate_id"] for candidate in state["candidates"].values()
                            if candidate.get("decl") == decl
+                           and (state.get("condition") != "B" or candidate.get("author") == author)
                            and candidate.get("status") in {
                                "submitted", "acceptable", "verifying", "merging", "merge_blocked"
                            }]
                 return {"status": "candidate_pending", "decl": decl, "candidates": pending}
             key = self.normalize_strategy(description)
             for strategy in state["strategies"].values():
+                if state.get("condition") == "B" and strategy.get("creator") != author:
+                    continue
                 if strategy.get("decl", "") != decl or strategy.get("status") not in self._ACTIVE_STRATEGIES:
                     continue
                 if strategy.get("strategy_key") == key:
@@ -1659,10 +1667,11 @@ class Contract:
             # A plain `lake build` only covers default targets and their imports.
             # Keep nondefault/unreferenced project modules in the inspection scope,
             # and refresh their oleans instead of importing missing or stale output.
-            build = subprocess.run(
-                ['lake', 'build', *(f'+{module}:olean' for module in modules)],
-                cwd=root, capture_output=True, text=True, env=environment,
-            )
+            with trial.build_time():
+                build = subprocess.run(
+                    ['lake', 'build', *(f'+{module}:olean' for module in modules)],
+                    cwd=root, capture_output=True, text=True, env=environment,
+                )
             if build.returncode != 0:
                 output = '\n'.join(part for part in (build.stdout, build.stderr) if part)
                 raise ValueError('Lean prove inspection module build failed: ' + output[-4000:])
@@ -1912,6 +1921,70 @@ class Mcp:
 prove_mcp = Mcp()
 
 
+def _trial_prompt(name, text):
+    """Keep the common search, build, repair and review instructions in each condition."""
+    if name == "PROVE_TOOLS":
+        text = text.replace("discard the caller's current attempt", "save the caller's current attempt")
+    if trial.condition() == "D":
+        if name == "prove/PROVING":
+            return (text[:text.index("After a merge event")]
+                    + "Unity saves work and synchronizes all workers after each merge. "
+                    "Check the saved work before you claim a new strategy.\n\n"
+                    + text[text.index("## Coordination"):])
+        return text
+    if name == "PROVE_TOOLS":
+        return (
+            text[:text.index("## Forum")]
+            + "## Proof controls\n\n"
+            "Use forum_brief(author) or prove_status(decl?) for current work. "
+            "Use register_strategy(author, description, decl?, strategy_family?) and "
+            "claim_strategy(strategy_id, author) before submission. "
+            "Use unclaim_strategy(strategy_id, author, reason?) to release a claim. "
+            "Use mark_strategy_incorrect(strategy_id, author, reason, evidence?) for an invalid method.\n"
+            + text[text.index("### Candidates"):text.index("- `endorse_candidate")]
+            + text[text.index("- `sync_to_main"):text.index("- `prove_status")]
+            + text[text.index("- `artifact_info"):text.index("- `publish_finding")]
+            + text[text.index("## Lean LSP"):]
+        )
+    if name == "prove/PROVING":
+        return (
+            "Prove the exact targets in .unity/dag.json. Inspect the target packet, your files and "
+            "the previous .unity/CRITIC.md if present. Check the instructions against the source.\n\n"
+            + text[text.index("## Initial library"):text.index("## Continue useful")]
+            + text[text.index("Replace the target"):text.index("- If no strategy closes")]
+            + text[text.index("## Mechanical"):text.index("- Endorsement and objection")]
+            + text[text.index("Persist through Mathlib"):]
+        )
+    if name == "prove/RETROSPECTIVE":
+        return (text[:text.index(", `ledger_get")]
+                + " and the Git log.\n\n" + text[text.index("Extract and record"):text.index("Promote reusable")]
+                + "Never overwrite an existing library file. Extend it and remove duplicates.\n\n"
+                + text[text.index("Only accepted proof"):])
+    return text
+
+
+def _trial_config(servers, name, env):
+    """Give the native Forum server and the shell bridge the same worker identity."""
+    condition = trial.condition()
+    if not condition:
+        return servers, env
+    identity = {"UNITY_AGENT_NAME": name, "UNITY_PROVE_CONDITION": condition}
+    if "unity-forum" in servers:
+        spec = servers["unity-forum"]
+        spec = {**spec, "env": {**spec.get("env", {}), **identity}}
+        servers = {**servers, "unity-forum": spec}
+    return servers, {**(env or {}), **identity}
+
+
+def _private_history(state, author):
+    """Exclude other workers' attempts and shared measurements from advice."""
+    return _proof_history({
+        "private": True,
+        "candidates": {k: row for k, row in state["candidates"].items() if row.get("author") == author},
+        "strategies": {k: row for k, row in state["strategies"].items() if row.get("creator") == author},
+    })
+
+
 def _proof_history(state):
     """Read failed checks and rejected methods. Keep released claims and transport errors separate."""
     evidence, failures, families = {}, {}, {}
@@ -1944,7 +2017,7 @@ def _proof_history(state):
         kind = schedule.failure_kind(diagnostic)
         repeats = sum(schedule.failure_kind(error) == kind for _, error in rows) if kind else 1
         return schedule.advice(diagnostic, repeats=max(repeats, 1), strategies=len(families.get(decl, ())),
-                               parallel=parallel, task_id=decl)
+                               parallel=parallel, task_id=None if state.get("private") else decl)
 
     return evidence, advice
 
@@ -2226,6 +2299,9 @@ class Runtime:
         initial_state = self.prove_state.initialize_from_dag(
             paths.forum, paths.unity / "dag.json", main_sha, reset=reset_state
         )
+        condition = trial.condition()
+        independent = condition in ("A", "B")
+        quiet = independent or condition == "C"
 
         tools_ref = self.load_prompt("PROVE_TOOLS")
         context = self.library.library_context()
@@ -2248,7 +2324,7 @@ class Runtime:
         merge_followups: 'dict[str, tuple[str, str]]' = {}
         worker_decls: 'dict[str, str]' = {}
         worker_starts = {}
-        question_wakeups = self.QuestionWakeups(paths.forum)
+        question_wakeups = None if quiet else self.QuestionWakeups(paths.forum)
 
         normal_task = (
             "Coordinate proof work through the Forum. You may privately inspect the target and "
@@ -2271,6 +2347,23 @@ class Runtime:
             "continue by stating and proving missing helper lemmas. Share checked partial progress and "
             "exact remaining goals; avoid ending a turn with only a repeated search blocker."
         )
+        if condition == "D":
+            normal_task = normal_task.replace(
+                "If a candidate is merged, call sync_from_main before claiming more work.",
+                "Unity saves work and synchronizes all workers after each merge.",
+            )
+        if quiet:
+            normal_task = (
+                "Check prove_status before each change of method or target. Use your own worktree. "
+                "Start with a focused search of the project and Mathlib. Prove missing helper lemmas. "
+                "Register and claim a strategy. Release a claim if you stop work on it. "
+                "Continue until you solve the target or can identify a specific blocker. "
+                "Unity saves work and synchronizes all workers after each merge. "
+                + ("Work independently. Use only your own strategies, files and proof attempts."
+                   if independent else
+                   "Check shared claims. Use assist_strategy(strategy_id, author, contribution?) "
+                   "to help with an active strategy. Do not duplicate an active strategy.")
+            )
 
         def launch(
             agent_name: 'str',
@@ -2282,6 +2375,8 @@ class Runtime:
             if existing is not None and not existing.done():
                 return
             task_prompt = self._prove_workspace_context(root, worktrees[agent_name], agent_name) + task_prompt
+            if quiet:
+                task_prompt = task_prompt.replace("files, commits and Forum findings", "files and commits")
             if target_decl:
                 worker_decls[agent_name] = target_decl
             assigned_decl = worker_decls.get(agent_name)
@@ -2297,8 +2392,13 @@ class Runtime:
             agent = agents[agent_name]
             system = (
                 self._preamble(agent, roster, icrl_enabled=False)
-                + self._workspace_brief(paths, agent_name)
+                + ("" if quiet else self._workspace_brief(paths, agent_name))
                 + shared_prompt
+            )
+            servers, env = _trial_config(
+                self.prove_mcp.for_checkout(mcp, worktrees[agent_name]), agent_name,
+                {"UNITY_PROVE_CODEX_REASONING_EFFORT": efforts[agent_name]}
+                if agent.backend == "codex" and efforts[agent_name] is not None else None,
             )
             interrupt_event = asyncio.Event()
             interrupts[agent_name] = interrupt_event
@@ -2310,12 +2410,10 @@ class Runtime:
                         system,
                         task_prompt,
                         worktrees[agent_name],
-                        self.prove_mcp.for_checkout(mcp, worktrees[agent_name]),
+                        servers,
                         subagents=subagents,
                         interrupt_event=interrupt_event,
-                        env_overrides=({"UNITY_PROVE_CODEX_REASONING_EFFORT": efforts[agent_name]}
-                                       if agent.backend == "codex" and efforts[agent_name] is not None
-                                       else None),
+                        env_overrides=env,
                     ),
                     name=f"prove:{agent_name}",
                 )
@@ -2330,16 +2428,25 @@ class Runtime:
                 dep in declarations and declarations[dep].get("status") != "solved"
                 for dep in declarations[name].get("dependencies", ()))}
             active = [worker_decls[name] for name, job in tasks.items() if not job.done() and name in worker_decls]
-            evidence, advice = _proof_history(current)
+            if not independent:
+                evidence, advice = _proof_history(current)
             for name in names:
-                ranked = schedule.rank(targets, declarations, active=active, evidence=evidence, tier=tier)
+                if independent:
+                    # Shared schedule history includes other workers' choices, cost and waiting time.
+                    evidence, advice = _private_history(current, name)
+                    ranked = {
+                        key: {"independent": True, "tier": tier.get(key, 0), **evidence.get(key, {})}
+                        for key in sorted(targets, key=lambda key: tier.get(key, 0))
+                    }
+                else:
+                    ranked = schedule.rank(targets, declarations, active=active, evidence=evidence, tier=tier)
                 target = next(iter(ranked), None)
                 saved = (checkpoints or {}).get(name, {})
                 prompt = normal_task
                 if saved.get("recovery_ref") or saved.get("recovery_files"):
                     prompt = f"Inspect your previous work before starting again. Checkpoint: {saved}\n" + prompt
                 if target:
-                    guide = advice(target, parallel=target in active)
+                    guide = advice(target, parallel=not independent and target in active)
                     if guide:
                         prompt += "\n" + guide
                 launch(name, prompt, target_decl=target)
@@ -2490,7 +2597,10 @@ class Runtime:
                                 "strategy and commit the complete corrected patch with supersedes set."
                                 if name == candidate.get("author") else ""
                             )
-                            launch(name, repair_task + author_instruction)
+                            if independent and name != candidate.get("author"):
+                                launch(name, target_decl=event["decl"])
+                            else:
+                                launch(name, repair_task + author_instruction)
                     elif kind in {"candidate_merge_failed", "candidate_verification_failed"}:
                         artifact_note = (
                             f" Full build output is {event['build_artifact_id']}."
@@ -2509,7 +2619,8 @@ class Runtime:
                         candidate = state["candidates"].get(event["candidate_id"], {})
                         check = candidate.get("verification") or {}
                         if check.get("stage") in {"build", "declaration_review"}:
-                            _, advice = _proof_history(state)
+                            _, advice = (_private_history(state, candidate.get("author"))
+                                         if independent else _proof_history(state))
                             guide = advice(event["decl"], diagnostic=event.get("error") or check)
                             if guide:
                                 retry_task += "\n" + guide
@@ -2522,7 +2633,10 @@ class Runtime:
                                 "before emitting a corrected candidate linked through supersedes."
                                 if name == candidate.get("author") else ""
                             )
-                            launch(name, retry_task + author_instruction, target_decl=event["decl"])
+                            if independent and name != candidate.get("author"):
+                                launch(name, target_decl=event["decl"])
+                            else:
+                                launch(name, retry_task + author_instruction, target_decl=event["decl"])
                     elif kind == "candidate_merge_blocked":
                         candidate = state["candidates"].get(event["candidate_id"], {})
                         blocker = event.get("blocker", {})
@@ -2553,7 +2667,7 @@ class Runtime:
 
                         active = {name for name, task in tasks.items() if not task.done()}
                         now = time.monotonic()
-                        keep = {name for name in active if self._independent_worker(
+                        keep = {name for name in active if condition in (None, "E") and self._independent_worker(
                             worktrees[name], name, worker_decls.get(name), current, affected)}
                         restart = [name for name in agents if name not in keep]
                         checkpoints = {}
@@ -2584,7 +2698,7 @@ class Runtime:
                         assign(self.prove_state.load_state(paths.forum), restart, checkpoints)
                     elif kind == "worktree_synced":
                         pending_sync.discard(event.get("author"))
-                    elif kind == "strategy_registered" and not merging:
+                    elif kind == "strategy_registered" and not merging and not independent:
                         idle = next((name for name in agents
                                      if name != event.get("author") and name not in tasks), None)
                         if idle:
@@ -2595,9 +2709,9 @@ class Runtime:
                             )
 
                 state = self.prove_state.load_state(paths.forum)
-                for name, decl, question_id, author in question_wakeups.poll(
+                for name, decl, question_id, author in (() if quiet else question_wakeups.poll(
                     state, agents, tasks, worker_decls
-                ):
+                )):
                     launch(
                         name,
                         f"Forum question {question_id} from {author} is addressed to you. "
@@ -2680,6 +2794,10 @@ async def prove(targets, continue_):
     roster = load_roster(paths.agents_yaml, use_learned_strength=False)
     primary_env = _primary_env_overrides(roster)
     mcp = prove_mcp.for_checkout(build_mcp(paths, forum_icrl=False), paths.project_root)
+    if trial.condition():
+        name = roster.primary.name
+        mcp, env = _trial_config(mcp, name, (primary_env or {}).get(name))
+        primary_env = {name: env}
     resume = resume_point(paths, "prove", continue_)
     if resume == "exploration":
         resume = "proving"

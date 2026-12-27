@@ -14,7 +14,7 @@ from time import monotonic_ns, time_ns
 from uuid import uuid4
 
 from .config import find_unity_dir
-from .core import impact, schedule, validation
+from .core import impact, schedule, trial, validation
 
 _run = ContextVar("measurement", default=None)
 _call = ContextVar("worker_call", default=None)
@@ -125,6 +125,7 @@ class _Run:
         self.start = monotonic_ns()
         self.active = set()
         self.prove_check = None
+        self.timings = {}
         self.count = 0
         resume = bool(options.get("continue_"))
         invocation = f"{time_ns():019d}-{uuid4().hex}"
@@ -146,12 +147,28 @@ class _Run:
         self.header = dict(command=command, run_id=directory.name, invocation_id=invocation,
                            started_ns=time_ns(), continued=resume, initial=self.initial,
                            selection=selection, unity=_implementation())
-        self.write("start", **self.header)
+
+    def begin(self):
+        """Require a complete initial record before a controlled command can start."""
+        original = {}
+        if self.header["continued"]:
+            with suppress(Exception):
+                original = next(_rows(self.path.parent / (self.header["run_id"] + ".jsonl")))
+        if "UNITY_TRIAL" in os.environ:
+            trial.prepare(self, original)
+            self.count = 1
+            _append(self.path, dict(event="start", seq=1, **self.header))
+        elif "trial" in original or (self.path.parent / "initial-library").exists():
+            raise trial.TrialError("Set UNITY_TRIAL to the original trial file before continuation.")
+        else:
+            self.write("start", **self.header)
 
     def write(self, event, **fields):
         self.count += 1
         with suppress(Exception):
             self.history.observe(event, fields)
+            if event == "check" and "trial" in self.header:
+                self.timings["verification_seconds"] = self.timings.get("verification_seconds", 0) + fields["seconds"]
         with suppress(Exception):
             _append(self.path, dict(event=event, seq=self.count, **fields))
 
@@ -179,30 +196,48 @@ class _Run:
                                            final, context=context)
             if evidence and outcome == "completed":
                 dependencies = impact.capture(final, evidence, **context, prove_check=self.prove_check)
-        self.write("end", outcome=outcome, seconds=_duration(self.start), final=final,
+        extra = {}
+        if "trial" in self.header:
+            with suppress(Exception):
+                extra["resources"] = trial.resources(self, target)
+        self.write("end", outcome=outcome, seconds=_duration(self.start), final=final, **extra,
                    rejected_start=bool(rejected), evidence=evidence, dependencies=dependencies)
 
 
 @contextmanager
 def record(command, cwd, options):
-    """Keep the command result and exceptions unchanged if measurement fails."""
+    """Require trial setup only for controlled runs. Keep ordinary measurements optional."""
     run = None
-    with suppress(Exception):
+    try:
         directory = find_unity_dir(cwd)
         if directory:
             run = _Run(directory.parent, command, options)
+    except Exception:
+        pass
     token = _run.set(run)
     outcome = None
     try:
-        yield
-    except BaseException as exc:
-        outcome = status(exc)
-        raise
+        if not run and "UNITY_TRIAL" in os.environ:
+            raise trial.TrialError("Cannot open the trial record. Check the project directory.")
+        if run:
+            try:
+                run.begin()
+            except trial.TrialError:
+                raise
+            except Exception:
+                if "UNITY_TRIAL" in os.environ:
+                    raise trial.TrialError("Cannot prepare the trial. Check the library, roster and log directory.") from None
+        try:
+            yield
+        except BaseException as exc:
+            outcome = status(exc)
+            raise
+        finally:
+            if run:
+                with suppress(Exception):
+                    run.finish(outcome)
     finally:
         _run.reset(token)
-        if run:
-            with suppress(Exception):
-                run.finish(outcome)
 
 
 def record_prove_check(root, checked):

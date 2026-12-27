@@ -13,7 +13,7 @@ from rich.console import Console
 
 from .spawn import FailedTurn, ProviderLimit, solve_mcp_with_runtime_env, spawn
 from . import worktree, library
-from .core import integration, spec, validation
+from .core import integration, spec, trial, validation
 
 _console = Console()
 _PROMPTS = Path(__file__).parent / "prompts"
@@ -68,7 +68,11 @@ def load_prompt(name: str) -> str:
     if "/" in name:
         cmd, phase = name.split("/", 1)
         mark_phase(cmd, phase.lower())
-    return (_PROMPTS / f"{name}.md").read_text()
+    text = (_PROMPTS / f"{name}.md").read_text()
+    if trial.condition() in ("A", "B", "C", "D"):
+        from .prove import _trial_prompt
+        return _trial_prompt(name, text)
+    return text
 
 
 def stop_requested(cwd) -> bool:
@@ -168,6 +172,13 @@ def _preamble(
     icrl_enabled: bool = True,
 ) -> str:
     if not icrl_enabled:
+        if trial.condition() in ("A", "B", "C"):
+            return (
+                f"You are agent '{agent.name}', running model '{agent.model}' "
+                f"(backend: {agent.backend}). The primary agent is '{roster.primary.name}'.\n"
+                "Discussion is off. Use only the listed proof controls on unity-forum. "
+                "Do not exchange messages or read Forum files.\n\n"
+            )
         team = "\n".join(
             f"- {a.name}: {a.model} ({a.backend})"
             f"{' [primary]' if a.is_primary else ''}"
@@ -248,7 +259,8 @@ async def dispatch(
         obstacles/questions, ledger highlights. Empty on a fresh run (nothing binding yet);
         it earns its keep at phase boundaries, critic-loop iterations, and --continue runs.
         Intra-phase freshness comes from the forum_brief tool instead."""
-        if unity_dir is None or os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off":
+        if unity_dir is None or os.getenv("UNITY_FORUM_BRIEF", "on").lower() == "off" \
+                or trial.condition() in ("A", "B", "C"):
             return ""  # UNITY_FORUM_BRIEF=off -> H3 substrate ablation
         try:
             if brief_provider is not None:

@@ -21,7 +21,7 @@ from threading import Event
 
 from asyncclick import ClickException
 
-from . import integration, schedule
+from . import integration, schedule, trial
 from .spawn import ProviderLimit
 
 
@@ -871,6 +871,7 @@ def _integrate_candidate(
         result = hooks._apply_formal_candidate(
             paths, candidate, task, timings=timings, rollback_receipt=rollback_receipt,
         )
+        trial.formal_time(result)
         jobs.check_cancelled()
         blockers = result.get("blockers", [])
         if (not result.get("ok") and blockers

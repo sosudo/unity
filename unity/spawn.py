@@ -16,7 +16,7 @@ from rich.console import Console
 from . import measure
 from .config import Agent
 from .core.spawn import ExecutionPolicy, FailedTurn, ProviderLimit, check_quota, codex_outcome, codex_status
-from .core import spawn as _spawn_core
+from .core import spawn as _spawn_core, trial
 from .core.spawn import (
     _agent_env, _idle_guard, _max_retries, _process_group_wrapper, _retry_sleep, _ts, _write_codex_agents,
 )
@@ -484,7 +484,7 @@ async def spawn(agent: Agent, system_prompt: str, prompt: str, cwd: Path,
         elif agent.backend == "antigravity":
             kwargs["mcp_profile"] = mcp_profile
         with measure.call(agent, log_context):
-            return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
+            return await backend(agent, trial.prompt(system_prompt), trial.prompt(prompt), cwd, mcp_servers, **kwargs)
     except BaseException as exc:
         cleanup_failed = bool(execution_policy is not None and
                               isinstance(exc, execution_policy.cleanup_error))

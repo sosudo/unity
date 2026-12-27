@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+from .core import trial
+
 _DEFAULT_TOOLS = "Read,Write,Edit,Bash,Glob,Grep,WebSearch,WebFetch,Agent,Skill"
 
 
@@ -10,7 +12,8 @@ SUBDIRS = ("tactics", "lemmas", "references", "subagents", "skills")
 
 
 def library_dir() -> Path:
-    return Path.home() / ".unity" / "library"
+    """Use the private working copy for a controlled trial."""
+    return trial.library() or Path.home() / ".unity" / "library"
 
 
 def ensure_library() -> Path:
@@ -98,7 +101,7 @@ def library_context() -> str:
         sections.append("\n".join(lines))
     if not sections:
         return ""
-    return (
+    return trial.prompt(
         "**Unity library** — `~/.unity/library/`\nUse `Read` to access any file listed below.\n\n"
         + "\n\n".join(sections)
     )
@@ -125,7 +128,7 @@ def library_subagents() -> list[dict]:
         out.append({
             "name": meta.get("name", md.stem),
             "description": meta.get("description", ""),
-            "prompt": body,
+            "prompt": trial.prompt(body),
             "tools": tools,
         })
     return out

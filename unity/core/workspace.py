@@ -24,6 +24,7 @@ from threading import Event, get_ident
 from typing import Mapping, Sequence
 
 from .. import artifacts
+from . import trial
 
 
 @contextmanager
@@ -199,7 +200,7 @@ def run(
                 else:
                     timings["process_seconds"] = finished - acquired
 
-    with maybe_locked():
+    with maybe_locked(), trial.build_time() if task_id == "workflow-build" else nullcontext():
         jobs.check_cancelled()
         # leanclient starts the Lake shim as a process-group leader, then kills
         # that group on close. Keep the real server inside it, not in a detached

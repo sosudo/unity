@@ -23,6 +23,7 @@ import asyncclick as click
 from .. import measure
 from ..artifacts import _atomic_write
 from ..config import Agent, require_unity_dir
+from . import trial
 
 
 CompletionCallback = Callable[[str | None], Awaitable[str | None]]
@@ -233,6 +234,8 @@ def _agent_env(
     env_overrides: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the environment for an agent process."""
+    if path := trial.library():
+        env_overrides = {**(env_overrides or {}), "_UNITY_TRIAL_LIBRARY": str(path)}
     if agent.backend == "claude_code":
         # Override keys only; the SDK merges these into the CLI child it spawns.
         # All three model slots are pinned to agent.model so routing can't cross agents.
@@ -1547,7 +1550,7 @@ async def spawn(hooks, _pipeline_external_tools_prompt, bind_runtime_env, pipeli
         elif agent.backend == "antigravity":
             kwargs["mcp_profile"] = mcp_profile
         with measure.call(agent, log_context):
-            return await backend(agent, system_prompt, prompt, cwd, mcp_servers, **kwargs)
+            return await backend(agent, trial.prompt(system_prompt), trial.prompt(prompt), cwd, mcp_servers, **kwargs)
     except (hooks.SpawnCleanupError if bump else ()):
         cleanup_failed = True
         raise

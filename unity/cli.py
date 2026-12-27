@@ -872,7 +872,7 @@ async def mcp(server, tool, args, args_file):
         fsrv.FORUM_DIR = paths.forum
         fsrv.PROJECT_ROOT = paths.unity.resolve().parent
         fsrv.ICRL_ENABLED = not active_prove
-        client = Client(fsrv.mcp)
+        client = Client(fsrv.prove_server() if active_prove or os.getenv("UNITY_PROVE_CONDITION") else fsrv.mcp)
     else:
         if not structured:
             specs = build_mcp(paths)

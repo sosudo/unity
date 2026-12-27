@@ -8,10 +8,12 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 import re
 import time
 import uuid
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 from fastmcp import FastMCP
@@ -1633,14 +1635,19 @@ def sync_from_main(author: str, reason: str = "") -> dict:
     released = prove_store.release_author_claims(
         FORUM_DIR, author, reason or "synchronizing from main"
     )
-    synced = worktree.force_sync_from_main(root, author)
+    if prove_store.load_state(FORUM_DIR).get("condition") in ("A", "B", "C", "D"):
+        synced = worktree.sync_prove_worker(root, author)
+        synced["worktree"] = str(worktree.agent_worktree(root, author))
+    else:
+        synced = worktree.force_sync_from_main(root, author)
     result = prove_store.record_sync(FORUM_DIR, author, synced["main_sha"], released)
     _typed_post("global", "Global Discussion", author, "worktree_sync",
                 {"main_sha": synced["main_sha"], "released_strategies": released,
                  "reason": reason},
                 f"SYNC FROM MAIN {synced['main_sha']}"
                 + (f": {reason[:300]}" if reason else ""))
-    return {**result, "worktree": synced["worktree"]}
+    return {**result, "worktree": synced["worktree"],
+            **{key: value for key, value in synced.items() if key.startswith("recovery_")}}
 
 
 @mcp.tool()
@@ -2106,6 +2113,108 @@ def forum_stats() -> dict:
     return {"by_act": by_act, "by_author": by_author}
 
 
+def prove_server():
+    """Give the native server and the shell bridge the same Prove tools."""
+    condition = prove_store.load_state(FORUM_DIR).get("condition")
+    requested = os.getenv("UNITY_PROVE_CONDITION")
+    if requested and requested != condition:
+        raise ValueError("The worker and the project have different Prove conditions.")
+    if condition not in ("A", "B", "C"):
+        return mcp
+    name = os.getenv("UNITY_AGENT_NAME")
+    if not name:
+        raise ValueError("A controlled Prove worker needs its agent name.")
+    try:
+        phase = json.loads((FORUM_DIR.parent / "state.json").read_text()).get("phase")
+    except (OSError, ValueError):
+        phase = None
+    # The primary must inspect the evidence for all workers during review.
+    private = condition in ("A", "B") and phase not in ("critic", "retrospective")
+    controls = FastMCP("unity-forum")
+
+    @controls.tool(name="prove_status")
+    def status(decl: str = "", include_type_contract: bool = False) -> dict:
+        """Get target and proof records for this worker."""
+        data = prove_status(decl, include_type_contract)
+        data["findings"] = [] if decl else {}
+        data["events"] = []
+        if private:
+            for key, field in (("strategies", "creator"), ("candidates", "author")):
+                rows = data[key]
+                if decl:
+                    data[key] = [row for row in rows if row.get(field) == name]
+                else:
+                    data[key] = {k: row for k, row in rows.items() if row.get(field) == name}
+            for row in ([data["declaration"]] if decl else data["declarations"].values()):
+                row.pop("accepted_candidate", None)
+            for row in (data["strategies"] if decl else data["strategies"].values()):
+                row.pop("pause_reason", None)
+        return data
+
+    @controls.tool(name="forum_brief")
+    def brief(author: str, chunk: str = "") -> str:
+        """Get a summary of the target status and active strategies."""
+        if author != name:
+            raise ValueError("Use your own agent name.")
+        data = status(chunk)
+        targets = [data["declaration"]] if chunk else data["declarations"].values()
+        strategies = data["strategies"] if chunk else data["strategies"].values()
+        return json.dumps({
+            "targets": {row["decl"]: row["status"] for row in targets},
+            "strategies": [{k: row.get(k) for k in ("strategy_id", "decl", "status", "owner", "description")}
+                           for row in strategies if row["status"] in prove_store._ACTIVE_STRATEGIES],
+        })
+
+    def bind(tool):
+        """Permit calls only for the current worker and its visible records."""
+        @wraps(tool)
+        def call(**kwargs):
+            if kwargs.get("author", name) != name:
+                raise ValueError("Use your own agent name.")
+            if private:
+                if kwargs.get("artifact_id"):
+                    record = artifact_info(kwargs["artifact_id"])
+                    candidate = record["metadata"].get("candidate_id")
+                    if ((record["producer"] and record["producer"] != name)
+                            or (candidate and candidate not in status()["candidates"])):
+                        raise ValueError("Use your own proof records.")
+                for key, field in (("strategy_id", "strategies"), ("candidate_id", "candidates"),
+                                   ("supersedes", "candidates")):
+                    if kwargs.get(key) and kwargs[key] not in status()[field]:
+                        raise ValueError("Use your own proof records.")
+            result = tool(**kwargs)
+            if private:
+                for key in ("paused_strategies", "unpaused_strategies"):
+                    result.pop(key, None)
+                    result.get("event", {}).pop(key, None)
+                result.get("strategy", {}).pop("pause_reason", None)
+            return result
+        controls.tool(call)
+
+    for tool in (register_strategy, claim_strategy, unclaim_strategy, mark_strategy_incorrect,
+                 emit_candidate, sync_to_main, sync_from_main, artifact_info, artifact_read):
+        bind(tool)
+    if condition == "C":
+        bind(assist_strategy)
+
+    @controls.tool(name="artifact_snapshot_file")
+    def snapshot(path: str, known_sha256: str = "", offset: int = 0,
+                 limit: int = artifact_store.DEFAULT_READ_LIMIT) -> dict:
+        """Read a source file in the project or your worktree."""
+        root = _require_project_root().resolve()
+        cwd = Path.cwd().resolve()
+        target = ((cwd if cwd.is_relative_to(root) else root) / path).resolve()
+        if target.is_relative_to(worktree.agent_worktree(root, name)):
+            relative = target.relative_to(worktree.agent_worktree(root, name))
+        else:
+            relative = target.relative_to(root)
+        if set(relative.parts) & {".unity", ".git", ".worktrees"}:
+            raise ValueError("Use a project source file.")
+        return artifact_snapshot_file(str(target), known_sha256, offset, limit)
+
+    return controls
+
+
 # ── entrypoint (must stay at end of module so all tools above are registered) ──
 
 def run(
@@ -2120,7 +2229,7 @@ def run(
     PROJECT_ROOT = Path(project_root).resolve() if project_root else FORUM_DIR.resolve().parent.parent
     ICRL_ENABLED = icrl_enabled
     FORUM_DIR.mkdir(parents=True, exist_ok=True)
-    mcp.run()
+    (mcp if icrl_enabled else prove_server()).run()
 
 
 def main() -> None:

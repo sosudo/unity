@@ -185,4 +185,7 @@ def load_roster(path: Path, *, use_learned_strength: bool = True) -> Roster:
                 is_primary=(i == primary_idx and j == 0),
             ))
 
-    return Roster(agents=agents)
+    from .core.trial import check_roster
+    roster = Roster(agents=agents)
+    check_roster(roster)
+    return roster
