@@ -18,6 +18,13 @@ brief omits necessary detail. Refresh before changing direction or editing a can
 - `assist_strategy(strategy_id, author, contribution?)` joins owned work with a distinct contribution.
 - `unclaim_strategy(strategy_id, author, reason?)` releases a viable direction.
 - `mark_strategy_incorrect(strategy_id, author, reason)` records why a direction cannot work.
+- Test critical claims with Lean LSP `lean_run_code` or a compatible enabled Axle check.
+  Keep scratch files in `$TMPDIR`. Do not start a project build.
+  Call `record_claim_check(author, strategy_id, claim, assumptions, tool, lean, outcome, evidence, limits)`
+  on a strategy that you own or assist. Include the exact Lean snippet, tool and environment,
+  result or witness, and the limits of the check. Use `supported` for the checked scope,
+  `counterexample` for a checked witness, or `inconclusive` for an error, timeout, missing tool
+  or incomplete proof. Inspect the report artifact before you reuse any result.
 - `publish_finding(author, kind, title, content, confidence, target?, strategy_id?, evidence?, supersedes?)`
   publishes live knowledge. Kinds are agent-chosen; confidence is an integer from 0 to 100. Use
   `supersedes` to replace an active finding invalidated or refined by new evidence.

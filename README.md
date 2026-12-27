@@ -169,6 +169,14 @@ statuses. Safe stop requests preserve work and stop Formalize's registered
 verification jobs; compilation alone does not mean the requested source has
 been faithfully formalized.
 
+Autoformalize and Formalize review statements with more unfinished dependents
+first. If a new statement has at least two dependents, Unity asks the writer
+to submit it for early review. The writer can still submit a complete proof.
+The review record lists the exact Git revision. Its `lean_files` entries
+identify copies of the output files by artifact ID and hash. Reviewers use
+these files to check the quantifiers, assumptions, implications, boundary
+conditions, domains and definitions. They also check for omitted claims.
+
 Current validation covers offline regressions and native Lean fixtures; a full
 provider-backed Formalize run has not yet been validated.
 
@@ -220,6 +228,18 @@ checkpoint old private work before reassignment. Runs finish only after both gat
 Legacy solve runs with a version-1 formal contract cannot reuse their old verification evidence;
 their files remain preserved, but continuing requires a fresh solve run.
 
+During discovery, workers use the existing Lean tools to check critical claims.
+`record_claim_check` saves the claim, assumptions, Lean text, tool, evidence,
+limitations and result. The result is a worker report. It cannot approve the
+paper. A compiler failure alone is inconclusive. The Solve brief shows recent
+reports for the same problem and solution revision.
+
+Each paper reviewer searches for counterexamples and reconstructs the argument.
+Reviewers alternate which check they do first. While the decision is pending,
+the review interface withholds peer decisions, discussion and metrics. It gives
+access to the submitted paper. Unity retains the reviews in the local state for
+continuation. This interface does not isolate the underlying file system.
+
 ### Create
 
 Create requires a final specification, a task graph, Lean sources, critic approval and
@@ -251,6 +271,33 @@ Read `.unity/verify-approval.json` for the evidence and assumptions for each pro
 Unity does not run the supplied program to obtain these results. It builds the Lean project
 and checks the cited theorems. The critic assesses the connection to the original program.
 Test agreement applies only to the recorded inputs.
+
+The `levels` field gives the scope of the evidence for each property. This
+assessment is separate from the critic's result. A counterexample has no
+positive level. V0 means that a model exists. A final report requires a build.
+
+| Level | Evidence |
+|---|---|
+| V1 | The project builds. The exact operation or theorem form is unconfirmed. |
+| V2 | The Lean theorem has the planned precondition, postcondition and model application. |
+| V3 | A supplied test record for this operation, source hash and assumptions agrees with the cases that the critic cited. |
+| V4 | A separate theorem equates the model to the stated program semantics on the same inputs. |
+| V5 | The equality uses the exact text of one source file and the stated assumptions as arguments to the semantics function. |
+
+For V2 and above, the plan identifies the source file, line, operation name,
+Lean definitions and assumptions in `operation`. Unity compares the checked
+Lean type with `∀ x, pre x → post x (model x)`. For V3 through V5, the theorem
+must also prove `pre sample ∧ ¬ post sample bad` for one input. This establishes
+that a valid input exists and the postcondition rejects one incorrect result.
+V4 and V5 use a bridge proof. They do not require test records.
+
+For V3, supply a JSON file under `.unity/source/` before the run. Its fields
+are `program` (operation name), `model` (Lean name), `source_sha256`,
+`assumptions` and `cases`. Each case contains `input`, `program` and `model`.
+An optional `category` identifies typical, boundary, exception or random cases.
+The critic cites the file in `trace`. Unity checks the record without running it.
+The critic must assess the test harness, the specification and the semantics
+of the language. Even V5 does not certify a compiled binary.
 
 First, go to the sources tab and add the code sources you want verified.
 
@@ -284,6 +331,23 @@ Every source declaration is inventoried as a chunk, including clean declarations
 Useful partial repairs can merge while unrelated or newly exposed declarations still fail. Integration refreshes current diagnostics and releases leases only after the owning worker has stopped. Configuration edits, dependency resolution, and their checks are controller-serialized; workers cannot run shared `lake update` or `lake clean`. Lake `-K` options are consistent across controller and worker checks.
 
 Final acceptance requires fresh project outputs, successful default and supplemental builds, an explicit source-hole/`#exit` audit, portable patch replay, and the configured primary's review of the current migration diff. Compilation and critic judgment are reported separately; neither is claimed as a cross-version semantic-equivalence certificate. Existing holes are disclosed, not newly proved. Two separate artifact records describe project changes and evidence-backed workflow changes.
+
+After an accepted migration, you can compare selected modules in the original
+project. Use this command only for a trusted Lean project. Replace the example
+names with local modules in dependency order.
+
+```sh
+python -m unity.measure bump --check python -m unity.check_bump Base Example
+```
+
+The check compiles the committed sources in temporary directories. It uses
+the installed toolchains and their libraries. It compares declarations,
+elaborated types, definition data and transitive axioms separately. Missing
+toolchains, unavailable packages and failed builds can give unknown results.
+The report includes examples of merged repairs and their parent revisions.
+Unity does not apply these patches. The independent result identifies the
+file `preservation-<digest>.json` in the run's measurement directory. A match
+does not establish equivalence of imported definitions or downstream projects.
 
 By default, `--project-scope build` covers Lake's current default modules and their local import closure. Add `--module MyProject.Example` for supplemental modules or use `--project-scope all`. Exclusions and uncompiled drafts are explicit; the Forum can request documented coverage/configuration changes. Optional `--dependency NAME=REV` flags constrain resolution rather than freezing every transitive package. Use `--lake-option=-Kenv=dev` when needed. Bump no longer automatically adds LeanArchitect. `unity bump --continue` resumes the saved compiler-driven target without resetting attempts; old preservation-workflow checkpoints are rejected rather than silently reinterpreted.
 

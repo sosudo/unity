@@ -12,12 +12,15 @@ import json
 import os
 import re
 import sys
+from functools import wraps
 from pathlib import Path
+from typing import Literal
 
 from fastmcp import FastMCP
 
 from .. import artifacts, worktree
 from .. import solve as _pipeline
+from ..config import Paths
 from ..solve import solve_contract, solve_state, solve_spec as solve_files, solve_representation
 from . import server as discussion
 from ..core import server as _server_core
@@ -35,6 +38,35 @@ FORUM_DIR = Path("forum")
 PROJECT_ROOT: Path | None = None
 PROFILE = "solving"
 PROFILES = {"solving", "solution_review", "chunking", "formalizing", "critic", "retrospective", "source_repair", "representation_review"}
+
+
+def _pending_paper(state):
+    """Use only the submitted paper during an independent review."""
+    if PROFILE == "solution_review" and state["phase"] == "solution_review":
+        return state["solution_candidates"].get(state["solution"]["current_candidate"], {})
+
+
+def _paper_inputs(paper):
+    """Keep the paper identity and the component references for a repair request."""
+    keys = ("candidate_id", "author", "artifact_id", "sha256", "status", "solution_revision")
+    return {**{key: paper[key] for key in keys if key in paper},
+            "components": [{"result_id": part["result_id"], "task_id": part["task_id"]}
+                           for part in paper.get("components", ())]}
+
+
+def _after_review(tool):
+    """Withhold discussion and unrelated artifacts while the decision is pending."""
+    @wraps(tool)
+    def call(*args, **kwargs):
+        if PROFILE == "solution_review" and (paper := _pending_paper(solve_state.load_state(FORUM_DIR))) is not None:
+            if tool.__name__ not in {"artifact_info", "artifact_read"}:
+                raise ValueError("Wait for the paper decision before you use the discussion tools.")
+            artifact_id = args[0] if args else kwargs.get("artifact_id")
+            if not artifact_id or artifact_id != paper.get("artifact_id"):
+                raise ValueError("Read only the current paper artifact during review.")
+        return tool(*args, **kwargs)
+    return call
+
 
 _forum = _server_core.FormalForum(_hooks, _pipeline)
 _root = _forum._root
@@ -76,10 +108,10 @@ _finish_repair_handoff = _forum._finish_repair_handoff
 prepare_formal_worktree = _forum.prepare_formal_worktree
 run = _forum.run
 main = _forum.main
-forum_post = _forum.forum_post
-forum_read = _forum.forum_read
-artifact_info = _forum.artifact_info
-artifact_read = _forum.artifact_read
+forum_post = _after_review(_forum.forum_post)
+forum_read = _after_review(_forum.forum_read)
+artifact_info = _after_review(_forum.artifact_info)
+artifact_read = _after_review(_forum.artifact_read)
 read_finding = _forum.read_finding
 register_strategy = _forum.register_strategy
 claim_strategy = _forum.claim_strategy
@@ -90,8 +122,8 @@ yield_task = _forum.yield_task
 mark_strategy_incorrect = _forum.mark_strategy_incorrect
 publish_finding = _forum.publish_finding
 report_obstacle = _forum.report_obstacle
-ask_question = _forum.ask_question
-answer_question = _forum.answer_question
+ask_question = _after_review(_forum.ask_question)
+answer_question = _after_review(_forum.answer_question)
 emit_formalization_candidate = _forum.emit_formalization_candidate
 finalize_formalization = _forum.finalize_formalization
 sync_from_main = _forum.sync_from_main
@@ -106,12 +138,23 @@ def configure(forum_dir: Path, project_root: Path, profile: str = "solving") -> 
 
 
 def solve_status() -> dict:
-    """Return exact authoritative state for the current solve run."""
-    return solve_state.load_state(FORUM_DIR)
+    """Return the Solve state. Limit a pending paper review to its inputs."""
+    state = solve_state.load_state(FORUM_DIR)
+    paper = _pending_paper(state)
+    if paper is None:
+        return state
+    current = state["solution"]["current_candidate"]
+    return {
+        **{key: state[key] for key in ("run_id", "phase", "problem_sha256")},
+        "solution": {key: state["solution"][key] for key in ("current_candidate", "revision", "status")},
+        "solution_candidates": {current: _paper_inputs(paper)},
+    }
 
 
 def solve_metrics() -> dict:
     """Return compact run-scoped timing, worker, token, and cost telemetry."""
+    if PROFILE == "solution_review" and _pending_paper(solve_state.load_state(FORUM_DIR)) is not None:
+        return {"status": "withheld"}
     if PROFILE in {"solving", "solution_review", "retrospective"}:
         return _informal_metrics()
     return read_metrics(FORUM_DIR, _root())
@@ -415,8 +458,12 @@ def _informal_metrics() -> dict:
 def _informal_brief(author: str) -> str:
     """Return a bounded, prioritized digest of the live solve state."""
     author = _author(author)
-    state = solve_state.load_state(FORUM_DIR)
+    state = solve_status()
     solution = state["solution"]
+    if (paper := _pending_paper(state)) is not None:
+        return (f"Problem SHA-256: {state['problem_sha256']}\n"
+                f"Review paper {solution['current_candidate']} at artifact {paper['artifact_id']} "
+                f"SHA-256 {paper['sha256']}. Read the original problem and this exact paper.")
     formal = state["formalization"]
     lines = [
         f"SOLVE RUN {state.get('run_id') or 'uninitialized'}",
@@ -499,6 +546,15 @@ def _informal_brief(author: str) -> str:
             )
     if solution.get("reopen_reason"):
         lines.append(f"Solution blocker/reopen reason: {solution['reopen_reason']}")
+    checks = [item for item in state.get("claim_checks", [])
+              if item["solution_revision"] == solution["revision"] and item["problem_sha256"] == state["problem_sha256"]
+              and state["strategies"].get(item["strategy_id"], {}).get("status") != "cancelled"
+              and state["informal_tasks"].get(item["task_id"], {}).get("status") not in {"superseded", "cancelled"}]
+    if checks:
+        lines.append("EARLY LEAN CHECKS (reported by workers). Check the assumptions before you use a result.")
+        for item in checks[-8:]:
+            lines.append(f"- {item['outcome']} {item['task_id'] or 'global'} {item['strategy_id']} "
+                         f"({item['artifact_id']}): {item['claim'][:200]}")
     chunking_attempts = [
         item for item in state.get("chunking_attempts", [])
         if item.get("candidate_id") == accepted_id
@@ -728,6 +784,7 @@ def create_informal_task(
     return result
 
 
+@_after_review
 def _informal_publish_finding(
     author: str,
     kind: str,
@@ -753,6 +810,38 @@ def _informal_publish_finding(
     )
     _mirror(author, f"FINDING {result['finding_id']}: {title}", content, target)
     return result
+
+
+def record_claim_check(
+    author: str, strategy_id: str, claim: str, assumptions: str, tool: str, lean: str,
+    outcome: Literal["supported", "counterexample", "inconclusive"], evidence: str, limits: str,
+) -> dict:
+    """Save a worker's early Lean check. This report cannot approve or close a task."""
+    author = _author(author)
+    if outcome not in {"supported", "counterexample", "inconclusive"}:
+        raise ValueError("Use supported, counterexample or inconclusive.")
+    if not all(text.strip() for text in (claim, assumptions, tool, lean, evidence, limits)):
+        raise ValueError("Supply the claim, assumptions, tool, Lean code, evidence and limits.")
+    with solve_state.transaction(FORUM_DIR) as state:
+        strategy = state["strategies"].get(strategy_id, {})
+        if (state["phase"] != "solving" or strategy.get("phase") != "solving"
+                or strategy.get("status") != "claimed" or not solve_state.strategy_is_current(state, strategy)
+                or not solve_state.participates(strategy, author)):
+            raise ValueError("Use a current solving strategy that you own or assist.")
+        revision, target = state["solution"]["revision"], strategy["target"]
+        task = state["informal_tasks"].get(target, {})
+        if target and (task.get("solution_revision") != revision or task.get("status") in {"superseded", "cancelled"}):
+            raise ValueError("The informal task must be current.")
+        solve_files.require_problem_matches(Paths.from_unity_dir(_root() / ".unity"), state)
+        context = dict(author=author, run_id=state["run_id"], problem_sha256=state["problem_sha256"],
+                       solution_revision=revision, task_id=target, strategy_id=strategy_id,
+                       claim=claim, tool=tool, outcome=outcome)
+        report = dict(context, assumptions=assumptions, lean=lean, evidence=evidence, limits=limits)
+        artifact = artifacts.store_text(_artifacts_dir(), json.dumps(report, ensure_ascii=False, sort_keys=True),
+                                        kind="solve_claim_check", producer=author, source=strategy_id)
+        item = dict(context, artifact_id=artifact["artifact_id"], sha256=artifact["sha256"])
+        state.setdefault("claim_checks", []).append(item)
+    return item
 
 
 def emit_informal_result(
@@ -845,8 +934,8 @@ def review_solution_candidate(
         FORUM_DIR, candidate_id, author, verdict, review,
         evidence=evidence, issues=issues,
     )
-    _mirror(author, f"SOLUTION REVIEW {candidate_id}: {verdict}", review)
-    return result
+    paper = _paper_inputs(result["candidate"])
+    return {"candidate": dict(paper, reviews=[result["review"]]), "review": result["review"]}
 
 
 def propose_source_fix(
@@ -902,7 +991,7 @@ INFORMAL_COORDINATION = (
 )
 PROFILE_TOOLS = {
     "solving": INFORMAL_COMMON + INFORMAL_COORDINATION + (
-        create_subgoal, create_informal_task, emit_informal_result,
+        create_subgoal, create_informal_task, record_claim_check, emit_informal_result,
         review_informal_result, emit_solution_candidate,
     ),
     "solution_review": INFORMAL_COMMON + (

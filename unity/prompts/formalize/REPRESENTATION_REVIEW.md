@@ -3,12 +3,15 @@ targeted task within formalize, not a pipeline phase or a final proof review. In
 review artifact: source anchors, statements, definitions/meaning dependencies and accepted revision.
 If the specification explicitly adopted a source repair, read its bound repair text too; review the
 encoding against that explicit amended claim and preserve the distinction from the original source.
-Your private worktree may be older or contain unrelated work; do not edit it or review its files as
-though they were the supplied snapshot. Read exact source with `git show <bound-main-sha>:<file>`
-when needed. Never use a later file edit as evidence about an earlier review input.
+Use `artifact_read` on each applicable `lean_files` entry. Each entry gives the file at `main_sha`
+and its SHA-256. Use `git --no-replace-objects show <main_sha>:<file>` for other declarations.
+Keep private work unchanged. Do not use a later edit as evidence for this review.
 
-Check quantifiers, domains, hypotheses, conclusions, binder/API argument order and representation
-definitions. For unfamiliar APIs, inspect their actual declarations before assuming what they mean.
+Compare each source claim with its Lean statement in both directions. Check for omitted claims,
+added or removed assumptions, reversed implications and changes to the order of quantifiers.
+Check the domain, strict and non-strict inequalities, conclusions, definitions and API argument order.
+Test a boundary case when it can distinguish the statements. Explain how each difference affects
+the claim. For an unfamiliar API, inspect its declaration.
 If the artifact contains a source diagnosis, read its evidence before repeating the earlier alarm.
 A false-alarm diagnosis calls for a fresh representation judgment, not automatic approval.
 A missing proof is expected here, not evidence that an encoding or source statement is wrong.

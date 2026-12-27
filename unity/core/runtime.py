@@ -2545,7 +2545,15 @@ class FormalWorkers:
             ranked = schedule.rank(eligible, current["formal_tasks"], active=active_targets, evidence=evidence)
             ordered = [current["formal_tasks"][key] for key in ranked]
             for _, task_id in self.hooks._formal_task_assignments(ordered, [name], active_targets):
-                self.launch(name, task_id)
+                if (self.pipeline in {"autoformalize", "formalize"} and ranked[task_id]["unblocks"] > 1
+                        and (current["formalization"].get("contract") or {}).get("representation_review_policy") == 1
+                        and current["formal_tasks"][task_id].get("representation", {}).get("status") != "adopted"):
+                    self.launch(name, task_id, context_note=(
+                        f'{ranked[task_id]["unblocks"]} unfinished tasks depend on this statement. '
+                        "Give priority to its review. Prefer stage='representation' before extensive proof work."
+                    ))
+                else:
+                    self.launch(name, task_id)
                 if name in self.tasks:
                     schedule.record(ranked, task_id, name)
                     active_targets.append(task_id)

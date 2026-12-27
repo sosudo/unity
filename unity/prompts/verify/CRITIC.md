@@ -32,6 +32,18 @@ Use one of these values for `kind`.
   Check that this theorem connects the property to the specified program semantics.
 - `counterexample` requires a concrete `witness` that shows the requested property is false.
 
+Compare the planned operation with the original source line and the actual Lean definitions.
+Use the exact planned assumptions if they are correct. Check the valid input and the
+incorrect output in the theorem. Review the range of real inputs that the assumptions
+exclude. Check that the program semantics describe the implementation independently.
+An occurrence of a name or a string in a theorem cannot establish this.
+
+For `tested`, use `trace` to name a supplied JSON record relative to `.unity/source/`.
+It must identify the operation in `program`, the Lean definition in `model`, the source
+file hash in `source_sha256`, the `assumptions` and the same `cases`. Check the test
+harness and the original results. Inspect `typical`, `boundary`, `exception` and `random`
+cases when available. Disclose gaps. Do not create or edit a supplied record.
+
 For example, a decision for one property can have this form.
 
 ```json

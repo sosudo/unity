@@ -413,7 +413,7 @@ async def _run_reviewed(pipeline, continue_, targets):
     report = {"identity": identity}
     if not creating:
         properties = verify_properties(paths, saved["inputs"]["files"], saved["properties"])
-        evidence = verify_evidence(root, properties, decision)
+        evidence = verify_evidence(root, properties, decision, levels=report.setdefault("levels", {}))
         report.update(inputs=saved["inputs"], properties=properties, correspondence=evidence)
     _check_inputs()
     _check_stop()
@@ -428,7 +428,9 @@ async def _run_reviewed(pipeline, continue_, targets):
         raise ValueError("The project changed during the retrospective")
     if not creating:
         for key, entry in evidence.items():
-            click.echo(f"{key}  {entry['kind']}  (critic review)")
+            record = report["levels"][key]
+            click.echo(f"{key}  {entry['kind']}  (critic review)  {record['level'] or ''}  {record['scope']}")
+        click.echo("The critic assesses the semantics. Unity did not execute the supplied program.")
         click.echo(f"Verify evidence in {receipt}")
     mark_done(paths, pipeline)
 

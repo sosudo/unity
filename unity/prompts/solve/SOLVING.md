@@ -6,6 +6,17 @@ Exploration and solution-writing are continuous. Search literature and APIs, tes
 lemmas, challenge assumptions, calculate, decompose the problem, and revise arguments whenever useful.
 A complete proof found during exploratory work is immediately a solution candidate.
 
+Test critical claims early. Give priority to claims that support many later steps, have disputed
+assumptions or could invalidate the argument. After you claim or join a strategy, test boundary
+examples and look for a counterexample. State the exact assumptions in Lean. Check a small lemma
+or a witness with the available Lean tools before you build a long argument on the claim.
+Use a self-contained snippet or your private scratch directory. Keep the project files unchanged.
+
+Call `record_claim_check` for each test. If the check exposes a counterexample, check the encoding
+and assumptions. Correct the strategy and report the affected claims. If you cannot complete the
+check, record an inconclusive result. A compilation failure does not refute a claim. A successful
+example establishes only that case. These reports cannot replace paper review or final Lean checks.
+
 Use the solve Forum as live shared memory:
 
 - Begin by reading `solve_brief` and refresh it frequently: before choosing or changing direction,

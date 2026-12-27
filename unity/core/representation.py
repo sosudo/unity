@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import time
 from contextlib import contextmanager
 from copy import deepcopy
@@ -13,6 +14,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .. import artifacts as review_artifacts
+from . import integration
 from .spawn import ProviderLimit
 
 
@@ -635,8 +638,15 @@ class Representation:
     attempted_reviewers = attempted_reviewers
 
     def pending_representation_reviews(self, state: 'dict') -> 'list[dict]':
-        return [record for key in state.get("formal_tasks", {})
-                if (record := self.current_representation_review(state, key)) and record["status"] == "pending"]
+        """Review statements with more unfinished dependents first. Keep the order for ties."""
+        tasks = state.get("formal_tasks", {})
+        pending = [record for key in tasks
+                   if (record := self.current_representation_review(state, key)) and record["status"] == "pending"]
+        if self.PIPELINE in {"autoformalize", "formalize"} and len(pending) > 1:
+            consumers = integration.consumers_of({key: task.get("dependencies", []) for key, task in tasks.items()
+                                                   if task.get("status") != "complete"})
+            pending.sort(key=lambda row: -len(integration.downstream(consumers, [row["task_id"]])))
+        return pending
 
     claim_representation_review = claim_representation_review
     _source_issue = _source_issue
@@ -683,10 +693,26 @@ class Representation:
                  prompts / self.PIPELINE / "SOURCE_REPAIR.md")
         return self._state().digest({path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
 
+    def _review_files(self, root, record):
+        """Save each output file from the accepted commit. Keep the exact UTF-8 bytes."""
+        revision = record["main_sha"]
+        if not self._state()._FULL_SHA_RE.fullmatch(revision):
+            raise ValueError("Representation review requires a full commit ID")
+        files = {}
+        for path in sorted({output["file"] for output in record["input"]["outputs"]}):
+            data = subprocess.check_output(
+                ["git", "--no-replace-objects", "cat-file", "blob", f"{revision}^{{commit}}:{path}"],
+                cwd=root, stderr=subprocess.PIPE,
+            )
+            files[path] = review_artifacts.store_text(
+                root / ".unity" / "artifacts", data.decode("utf-8"), kind=f"{self.PIPELINE}_representation_source",
+                producer="Unity", source=f"{revision}:{path}",
+            )
+        return files
+
     async def _review_turn(self, agent, roster, paths, task_id, interrupt_event, *,
                            orchestrator, build_mcp, runtime, workers, worktree, cleanup_error=()):
         """Claim one review and save the result of the attempt."""
-        from .. import artifacts as review_artifacts
         pipeline = self.PIPELINE
         review_preamble = orchestrator._preamble
         review_stop_requested = orchestrator.stop_requested
@@ -715,6 +741,8 @@ class Representation:
                         "declarations": {name: contract["targets"][name] for name in record["input"]["targets"]},
                         "repairs": {key: state["source_repairs"][key] for key in record["input"]["repairs"]},
                         "source_diagnosis": record.get("source_diagnosis")}
+            if pipeline in {"autoformalize", "formalize"}:
+                material["lean_files"] = await asyncio.to_thread(self._review_files, paths.project_root, record)
             artifact = review_artifacts.store_text(paths.project_root / ".unity" / "artifacts",
                 json.dumps(material, sort_keys=True), kind=f"{pipeline}_representation_review",
                 producer="Unity", source=record["input_sha256"])

@@ -33,6 +33,12 @@ and a nonempty list of `source_files` relative to `.unity/source/`. Use `helper`
 intermediate facts. Unity also checks chunks of type `theorem` as properties.
 Keep the ID, summary and files of each requested property unchanged after this phase.
 Check the scope and file names in `.unity/verify-input.json`. Do not run supplied programs.
+For each applicable property, include an `operation` object. For example, use
+`{"file":"src/main.c","line":12,"name":"inc","model":"App.inc","pre":"App.valid","post":"App.result","semantics":"App.execute","assumptions":"32-bit unsigned input with modular addition."}`.
+Use the one-based line of the operation in a listed source file. Give the exact names
+of the planned Lean definitions. Use a separate definition for the program semantics
+when available. State the execution assumptions. Unity records these fields with the
+property. Keep the requested property intact if it needs a different form.
 Do not hand-write a topological ordering — the system toposorts the DAG. Axle's `extract_decls` can help
 when the source is already Lean or close to it.
 

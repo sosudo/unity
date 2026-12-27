@@ -8,6 +8,24 @@ file lists unchanged. You can refine the helper tasks. Do not run supplied progr
 Record the exact Lean theorem for each model proof. Identify all assumptions between
 the model and the supplied code. Give the critic evidence for each correspondence claim.
 
+Read the planned `operation`. Check boundary inputs, errors and the assumptions
+for representative inputs. Look for supplied test records. Report discrepancies and
+separate model errors from program errors. Never produce a test record by guessing.
+
+When the property has a precondition and a postcondition, use the planned definitions.
+If applicable, prove
+`(∀ x, pre x → post x (model x)) ∧ pre sample ∧ ¬ post sample bad`.
+Use a representative input and a deliberately incorrect output. This checks that a
+valid input exists and that the postcondition can reject an error on that input.
+Use a tuple for multiple arguments if appropriate. Keep stronger or different
+properties intact. The evidence report can recognize only some forms of theorem.
+
+For a correspondence proof, prove a separate equality
+`∀ x, pre x → model x = semantics x`. You can omit a precondition that is unnecessary.
+For a single text file, an interpreter can take the exact source text and the exact
+assumptions as string arguments before `x`. Check that it implements the required
+semantics. Do not use a copy of the model or an interpreter that ignores its arguments.
+
 Read first: `.unity/UNITY.md` (the verification goals), `.unity/source/` (the code), `.unity/dag.json`,
 the existing Lean project, and the forum (`forum_brief` — also injected into your preamble).
 

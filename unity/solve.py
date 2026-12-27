@@ -1968,8 +1968,9 @@ class Runtime:
                 "Collaboratively solve the original problem in natural language. Coordinate through "
                 "the solve Forum, but develop your own exact candidate paper at "
                 f"`{draft.relative_to(paths.project_root)}`. You may investigate privately before a "
-                "direction is coherent; then refresh the brief, register and claim a distinct strategy, "
-                "publish useful findings early, and ask for help on concrete blockers. Submit the exact "
+                "direction is coherent. Refresh the brief. Register and claim a distinct strategy. "
+                "Test critical claims early with Lean and record each result with record_claim_check. "
+                "Publish useful findings early and ask for help on concrete blockers. Submit the exact "
                 "draft immediately once it is a complete rigorous solution. Continue useful work until "
                 "the candidate interrupt or genuine quiescence."
             ))
@@ -2304,6 +2305,21 @@ def _prepare_solve_environment(root, *, run_architect: bool, validate_project: b
     _command_core.prepare_sources(_hooks, solve_jobs, root, run_architect, validate_project)
 
 
+def _publish_reviews(paths, candidate):
+    """Copy the saved reviews to the discussion only after the paper decision."""
+    try:
+        configure_forum(paths, "solution_review")
+        server = solve_runtime.solve_server
+        # A run that started with an older version can already contain some reviews.
+        posted = {(row["author"], row["content"]) for row in server.forum_read("global")["posts"]}
+        for item in candidate["reviews"]:
+            title = f"SOLUTION REVIEW {candidate['candidate_id']}: {item['verdict']}"
+            if (item["author"], title + "\n\n" + item["review"]) not in posted:
+                server._mirror(item["author"], title, item["review"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        click.echo(f"Unity saved the reviews but could not copy them to the discussion. {exc}")
+
+
 async def _review_current_solution(roster, paths, max_attempts: int | float) -> bool:
     """Run the independent semantic gate for the exact submitted paper."""
     state = solve_state.load_state(paths.forum)
@@ -2320,10 +2336,11 @@ async def _review_current_solution(roster, paths, max_attempts: int | float) -> 
         (
             agent for agent in roster.agents
             if solve_state.author_key(agent.name) != solve_state.author_key(candidate["author"])
-            and solve_state.author_key(agent.name) not in existing
         ),
         key=lambda agent: -agent.strength,
     )
+    order = {agent.name: i for i, agent in enumerate(reviewers)}
+    reviewers = [agent for agent in reviewers if solve_state.author_key(agent.name) not in existing]
     needed = max(0, quorum - approvals)
     objected = any(review.get("verdict") == "object" for review in candidate.get("reviews", []))
     if needed and not objected and len(reviewers) < needed:
@@ -2349,13 +2366,16 @@ async def _review_current_solution(roster, paths, max_attempts: int | float) -> 
                            == solve_state.author_key(reviewer.name) for review in reviews)):
                 break
             attempt += 1
+            first = ("Search for a counterexample first." if order[reviewer.name] % 2 == 0
+                     else "Reconstruct the argument first.")
             await dispatch(
                 [reviewer],
                 roster,
                 load_prompt("solve/SOLUTION_REVIEW"),
                 f"Independently review solution candidate `{candidate_id}` at immutable artifact "
                 f"`{candidate['artifact_id']}` with SHA-256 `{candidate['sha256']}` against the original "
-                "problem. Submit exactly one approve or object verdict through review_solution_candidate. "
+                f"problem. {first} Do both checks. Submit exactly one approve or object verdict through "
+                "review_solution_candidate. "
                 "Do not edit the paper.",
                 paths.project_root,
                 build_solve_mcp(paths, "solution_review"),
@@ -2378,7 +2398,8 @@ async def _review_current_solution(roster, paths, max_attempts: int | float) -> 
     approvals = solve_state.independent_reviewers(candidate, "approve")
     if objections:
         reason = " | ".join(review.get("review", "") for review in objections)
-        solve_state.reject_solution_candidate(paths.forum, candidate_id, "Unity", reason)
+        rejected = solve_state.reject_solution_candidate(paths.forum, candidate_id, "Unity", reason)
+        _publish_reviews(paths, rejected)
         click.echo(f"solution candidate {candidate_id} rejected: {reason[:500]}")
         return False
     if len(approvals) < quorum:
@@ -2391,6 +2412,7 @@ async def _review_current_solution(roster, paths, max_attempts: int | float) -> 
     solve_runtime._owned_outputs(paths, drafts=False)
     accepted = solve_state.accept_solution_candidate(paths.forum, candidate_id, "Unity")
     materialize_solution(paths, accepted)
+    _publish_reviews(paths, accepted)
     click.echo(f"accepted informal solution {candidate_id} ({accepted['sha256']})")
     return True
 

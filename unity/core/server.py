@@ -938,12 +938,15 @@ def brief(hooks, file_api, review_api, state_api, pipeline, author: str, task_id
 def formal_artifact_read(hooks, pipeline, artifact_id: str, offset: int = 0, limit: int = 12000) -> dict:
     """Read one page of an artifact."""
     page = hooks.artifacts.read_artifact(hooks._artifacts_dir(), artifact_id, offset=offset, limit=limit)
-    if page["kind"] != f'{pipeline}_finding_code':
+    review = pipeline in {"autoformalize", "formalize"} and page["kind"] == f"{pipeline}_representation_source"
+    if not review and page["kind"] != f'{pipeline}_finding_code':
         return page
     # Shared byte previews may split a UTF-8 character. Code must roundtrip
     # exactly; retain byte offsets, but return only whole characters.
     payload = hooks.artifacts.artifact_bytes(hooks._artifacts_dir(), artifact_id)
     if hashlib.sha256(payload).hexdigest() != page["sha256"]:
+        if review:
+            raise ValueError("The review source changed")
         raise ValueError("Finding code artifact changed; refusing retrieval")
     start, end = page["offset"], page["offset"] + page["returned_bytes"]
     if start < len(payload) and payload[start] & 0xC0 == 0x80:

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -12,7 +13,7 @@ from rich.console import Console
 
 from .spawn import FailedTurn, ProviderLimit, solve_mcp_with_runtime_env, spawn
 from . import worktree, library
-from .core import spec
+from .core import integration, spec, validation
 
 _console = Console()
 _PROMPTS = Path(__file__).parent / "prompts"
@@ -317,15 +318,181 @@ def verify_properties(paths, files, original=None):
                                   "source_files": sorted(sources)}
         if "statement" in row:
             properties[identifier]["statement"] = row["statement"]
+        # Earlier versions did not save this field. Do not infer a binding on continuation.
+        saved = original.get(identifier) if isinstance(original, dict) else None
+        if "operation" in row and (saved is None or isinstance(saved, dict) and "operation" in saved):
+            properties[identifier]["operation"] = row["operation"]
     if not properties:
         raise ValueError("Verify requires at least one property in dag.json")
-    if original is not None and (not isinstance(original, dict)
-                                 or any(properties.get(key) != value for key, value in original.items())):
+    if original is not None and (not isinstance(original, dict) or any(
+            key not in properties or properties[key] != value
+            or spec.digest(properties[key].get("operation")) != spec.digest(value.get("operation"))
+            for key, value in original.items())):
         raise ValueError("The original Verify properties changed during verification")
     return properties
 
 
-def verify_evidence(root, properties, decision):
+def _application(name, *args):
+    """Build an application of a named Lean constant without universe parameters."""
+    path = ["anonymous"]
+    for part in name.split("."):
+        path = ["str", path, part]
+    expr = ["const", path, []]
+    for arg in args:
+        expr = ["app", expr, arg]
+    return expr
+
+
+def _arguments(expr, name, arity):
+    """Match an exact application in a checked Lean type."""
+    args = []
+    while expr and expr[0] == "app":
+        args.append(expr[2])
+        expr = expr[1]
+    head = _application(name)
+    if name == "Eq" and expr and expr[0] == "const":
+        head[2] = expr[2]  # Equality has one universe parameter.
+    return args[::-1] if expr == head and len(args) == arity else []
+
+
+def _trace(files, operation, entry):
+    """Compare the critic's cases with a supplied record. Never execute the program."""
+    trace = entry.get("trace")
+    if not isinstance(trace, str) or trace not in files:
+        return None
+    try:
+        record = json.loads(files[trace].read_bytes(), object_pairs_hook=validation._object)
+        if not isinstance(record, dict):
+            return None
+        expected = {"program": operation["name"], "model": operation["model"],
+                    "assumptions": entry["assumptions"],
+                    "source_sha256": hashlib.sha256(files[operation["file"]].read_bytes()).hexdigest()}
+        if any(record.get(key) != value for key, value in expected.items()):
+            return None
+        cases = record.get("cases")
+        if validation._encode(cases) != validation._encode(entry["cases"]):
+            return None
+        seen = {}
+        kinds = set()
+        for case in cases:
+            key = spec.digest(case["input"])
+            result = spec.digest(case["program"])
+            if seen.setdefault(key, result) != result:
+                return None
+            if case.get("category") in ("typical", "boundary", "exception", "random"):
+                kinds.add(case["category"])
+        return {"file": trace, "inputs": len(seen), "categories": sorted(kinds)}
+    except (ValueError, OverflowError, RecursionError):
+        return None
+
+
+def _uses_artifact(contract, name):
+    """Require references to the source and assumptions in the body of the semantics function."""
+    body = next((row["value"] for row in contract.get("bindings", [])
+                 if row["name"] == _application(name)[1]), None)
+    for _ in range(3):
+        if not body or body[0] != "lam":
+            return False
+        body = body[3]
+    def references(expr):
+        # Lean counts from the innermost binder. Follow a local value only if the body uses it.
+        match expr[0]:
+            case "bvar":
+                return {expr[1]}
+            case "app":
+                if expr[1][0] != "lam":
+                    return references(expr[1]) | references(expr[2])
+                inner, value = expr[1][3], expr[2]
+            case "proj":
+                return references(expr[3])
+            case "lam" | "forallE":
+                inner, value = expr[3], None
+            case "letE":
+                inner, value = expr[4], expr[3]
+            case _:
+                return set()
+        used = references(inner)
+        outer = {i - 1 for i in used if i}
+        return outer | references(value) if value and 0 in used else outer
+
+    return {1, 2} <= references(body)
+
+
+def _verify_level(files, prop, entry, kernel):
+    """Report the scope of the available evidence. Keep the critic's decision separate."""
+    result = {"level": None, "assumptions": entry["assumptions"], "program_executed": False}
+    if entry["kind"] == "counterexample":
+        return {**result, "scope": "The critic reported a counterexample."}
+    result.update(level="V1", scope="The project builds. The link to the requested operation is unknown.")
+    op = prop.get("operation")
+    if not isinstance(op, dict) or not all(isinstance(op.get(k), str) and op[k].strip()
+                                          for k in ("file", "name", "model", "pre", "post", "assumptions")):
+        return result
+    filename, number = op["file"], op.get("line")
+    if filename not in prop["source_files"] or filename not in files or type(number) is not int:
+        return result
+    try:
+        source = files[filename].read_bytes().decode()
+    except UnicodeDecodeError:
+        return result
+    lines = source.splitlines()
+    result["source_anchor"] = bool(1 <= number <= len(lines) and re.search(
+        r"(?<!\w)" + re.escape(op["name"]) + r"(?!\w)", lines[number - 1]))
+    result["assumptions_match"] = op["assumptions"] == entry["assumptions"]
+    if not result["source_anchor"] or not result["assumptions_match"]:
+        return result
+    model, pre, post = op["model"], op["pre"], op["post"]
+    if any(kernel.get(n, {}).get("kind") != "def" for n in (model, pre, post)):
+        return result
+    theorem = kernel[entry["theorem"].strip()]["contract"]["type"]
+    pair = _arguments(theorem, "And", 2)
+    claim = pair[0] if pair else theorem
+    x = ["bvar", 1]
+    if not (claim[0] == "forallE" and claim[3][0] == "forallE"
+            and claim[3][2] == _application(pre, ["bvar", 0])
+            and claim[3][3] == _application(post, x, _application(model, x))):
+        return result
+    result.update(level="V2", scope="Lean checked the model property.", nonvacuous=False, rejects_fault=False)
+    guards = _arguments(pair[1], "And", 2) if pair else []
+    if guards:
+        sample = _arguments(guards[0], pre, 1)
+        negated = _arguments(guards[1], "Not", 1)
+        fault = _arguments(negated[0], post, 2) if negated else []
+        result.update(nonvacuous=bool(sample), rejects_fault=bool(sample and fault and sample[0] == fault[0]))
+    if entry["kind"] == "tested":
+        result["trace"] = _trace(files, op, entry)
+        if result["trace"] and result["rejects_fault"]:
+            result.update(level="V3", scope="The supplied results agree on the recorded inputs.")
+    if entry["kind"] != "proved" or not result["rejects_fault"]:
+        return result
+    semantics = op.get("semantics")
+    if not isinstance(semantics, str) or kernel.get(semantics, {}).get("kind") != "def":
+        return result
+    # A direct or indirect alias of the model provides no independent semantics.
+    dependencies = {name: row["deps"] for name, row in kernel.items()}
+    if model in integration.downstream(dependencies, [semantics]):
+        return result
+    contract = kernel[entry["bridge"].strip()]["contract"]
+    bridge = contract["type"]
+    if bridge[0] != "forallE" or bridge[2] != claim[2]:
+        return result
+    body = bridge[3]
+    if body[0] == "forallE" and body[2] == claim[3][2]:
+        body = body[3]
+    else:
+        x = ["bvar", 0]
+    equation = _arguments(body, "Eq", 3)
+    if not equation or equation[1] != _application(model, x):
+        return result
+    if equation[2] == _application(semantics, x):
+        result.update(level="V4", scope="Lean checked equality with the stated program semantics.")
+    elif prop["source_files"] == [filename] and _uses_artifact(contract, semantics) and equation[2] == _application(
+            semantics, ["strVal", source], ["strVal", entry["assumptions"]], x):
+        result.update(level="V5", scope="The checked equality includes the source and assumptions as arguments.")
+    return result
+
+
+def verify_evidence(root, properties, decision, *, levels=None):
     """Check each reported outcome. Do not execute the supplied program."""
     from .prove import prove_contract
 
@@ -333,6 +500,7 @@ def verify_evidence(root, properties, decision):
     if not isinstance(evidence, dict) or evidence.keys() != properties.keys():
         raise ValueError("Verify requires correspondence evidence for each property")
     proofs = set()
+    kernel = {}
     for key, entry in evidence.items():
         if not isinstance(entry, dict):
             raise ValueError(f"invalid evidence for {key}")
@@ -366,6 +534,13 @@ def verify_evidence(root, properties, decision):
                 raise ValueError(f"missing or ambiguous Lean theorem: {name}")
             targets[name] = {"type_contract": prove_contract.freeze_contract(row["contract"], name)}
         prove_contract.verify_final(root, targets)
+    if levels is not None:
+        from .config import Paths
+
+        paths = Paths.from_unity_dir(root / ".unity")
+        files = {p.relative_to(paths.unity / "source").as_posix(): p for p in spec._source_files(paths)}
+        for key, entry in evidence.items():
+            levels[key] = _verify_level(files, properties[key], entry, kernel)
     return evidence
 
 
