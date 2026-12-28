@@ -100,6 +100,45 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
         result["source_identity"]["sha256"] = bump_verification.digest(result["source_identity"])
         return result
 
+    def trial(self, *, resume=False):
+        from unity import measure
+
+        spec = self.temp / "trial.json"
+        spec.write_text(json.dumps(dict(study="local", repository="A", task="upgrade", condition="x", trial=1)))
+        self.paths.agents_yaml.write_text(json.dumps({"agents": [
+            dict(names=["Alice", "Bob"], model="test", backend="claude_code", budget=1)]}))
+        self.enterContext(patch.dict(os.environ, UNITY_TRIAL=str(spec), HOME=str(self.temp)))
+        return measure.record("bump", self.root, {"continue_": resume})
+
+    def test_trial_counts_distinct_current_diagnostics_after_repair_and_continuation(self):
+        from unity import publish
+
+        a, b = self.error("A.lean"), self.error("B.lean")
+        second = dict(a, id="another")
+        with self.trial():
+            for errors in ([a, a, second], [a], []):
+                self.controller.refresh(self.authoritative_build_result(errors), authoritative_full_build=True)
+        with self.trial(resume=True):
+            self.controller.refresh(self.authoritative_build_result([a, b]), authoritative_full_build=True)
+        report = publish.capture(self.root, "bump", human_edits=0)
+        self.assertEqual([r["resources"]["root_errors"] for r in report["invocations"]], [2, 2])
+        self.assertEqual(report["root_errors"], 3)
+
+    def test_trial_distinguishes_missing_diagnostics_from_a_clean_full_build(self):
+        from unity import publish
+
+        with self.trial():
+            self.controller.refresh(self.authoritative_build_result())
+            stale = self.authoritative_build_result()
+            stale["config_revision"] += 1
+            self.controller.refresh(stale, authoritative_full_build=True)
+            unmapped = dict(self.error("A.lean"), path=None)
+            self.controller.refresh(self.authoritative_build_result([unmapped]), authoritative_full_build=True)
+        self.assertIsNone(publish.capture(self.root, "bump")["root_errors"])
+        with self.trial():
+            self.controller.refresh(self.authoritative_build_result([]), authoritative_full_build=True)
+        self.assertEqual(publish.capture(self.root, "bump")["root_errors"], 0)
+
     def stale_import_command_fixture(self):
         with bump_tasks.transaction(self.paths.forum) as state:
             state["tasks"] = {}

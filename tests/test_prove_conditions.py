@@ -104,6 +104,8 @@ class Conditions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.repo.git("show", ref + ":B.lean"), "private " + name)
             self.assertIn(ref, turns[name][1][1])
         if condition == "E":
+            for text in turns["y"][0][:2]:
+                self.assertIn("continue independent work on your active claim", text.lower())
             self.assertEqual(len(turns["y"]), 1)
             self.assertEqual((self.repo.root / ".worktrees/y/B.lean").read_text(), "private y")
 

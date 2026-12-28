@@ -22,7 +22,7 @@ from .orchestrator import (
     resume_point, review_identity, run_worktree_phase, stop_requested, toposort,
     verify_evidence, verify_inputs, verify_properties,
 )
-from .worktree import ensure_git_excludes
+from .worktree import complete_worktrees, ensure_git_excludes
 
 
 _DEFAULT_METRICS = Path(__file__).parent / "defaults" / "metrics"
@@ -147,21 +147,16 @@ async def complete():
     unity = find_unity_dir()
     if unity is None:
         raise click.ClickException("no .unity/ found in this project")
-    root = unity.parent
-    worktrees = root / ".worktrees"
-    if not click.confirm(f"Remove {unity}, {worktrees}, and their .gitignore entries?", default=False):
+    if not click.confirm(f"Remove {unity} and clean Unity worktrees?", default=False):
         raise click.Abort()
-
-    shutil.rmtree(unity)
-    shutil.rmtree(worktrees, ignore_errors=True)
-
-    gi = root / ".gitignore"
-    if gi.exists():
-        drop = {".unity/", ".worktrees/"}
-        kept = [ln for ln in gi.read_text().splitlines() if ln.strip() not in drop]
-        gi.write_text("\n".join(kept) + ("\n" if kept else ""))
-
-    click.echo(f"Removed {unity} and {worktrees}")
+    try:
+        kept = complete_worktrees(unity.parent)
+        if kept:
+            raise click.ClickException(f"Kept {unity}. Inspect the saved work at " + ", ".join(map(str, kept)))
+        shutil.rmtree(unity)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Removed {unity} and clean Unity worktrees")
 
 
 def _source_dir() -> Path:

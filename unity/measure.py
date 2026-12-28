@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from pathlib import Path
 from time import monotonic_ns, time_ns
 from uuid import uuid4
 
+from .artifacts import _atomic_write
 from .config import find_unity_dir
 from .core import impact, schedule, trial, validation
 
@@ -105,14 +107,17 @@ def _directory(root, command, run_id=None, *, resume=False):
     return base / run_id
 
 
-def _append(path, row):
+def _append(path, row, *, durable=False):
     data = validation._encode(row) + b"\n"
     if path.parent.resolve() != path.parent:
         raise ValueError("Redirected measurement directory")
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags if durable else flags | os.O_CREAT, 0o600)
     try:
         if os.write(fd, data) != len(data):
             raise OSError("Incomplete measurement")
+        if durable:
+            os.fsync(fd)
     finally:
         os.close(fd)
 
@@ -126,6 +131,7 @@ class _Run:
         self.active = set()
         self.prove_check = None
         self.timings = {}
+        self.reserved = None
         self.count = 0
         resume = bool(options.get("continue_"))
         invocation = f"{time_ns():019d}-{uuid4().hex}"
@@ -148,20 +154,56 @@ class _Run:
                            started_ns=time_ns(), continued=resume, initial=self.initial,
                            selection=selection, unity=_implementation())
 
-    def begin(self):
+    def begin(self, options=None):
         """Require a complete initial record before a controlled command can start."""
         original = {}
         if self.header["continued"]:
             with suppress(Exception):
                 original = next(_rows(self.path.parent / (self.header["run_id"] + ".jsonl")))
         if "UNITY_TRIAL" in os.environ:
-            trial.prepare(self, original)
+            trial.prepare(self, original, options)
+            if self.header["trial"].get("worker_call_limit") and not self.header["continued"]:
+                _atomic_write(self.path.parent / "worker-calls.json", b'{"ids":[]}')
             self.count = 1
             _append(self.path, dict(event="start", seq=1, **self.header))
         elif "trial" in original or (self.path.parent / "initial-library").exists():
             raise trial.TrialError("Set UNITY_TRIAL to the original trial file before continuation.")
         else:
             self.write("start", **self.header)
+
+    def start_call(self, fields):
+        """Reserve one call before dispatch. Include all invocations and all worker roles."""
+        limit = self.header.get("trial", {}).get("worker_call_limit")
+        if limit is None:
+            self.write("call", **fields, status="unfinished", seconds=None)
+            return
+        from .core.spawn import ProviderLimit
+        directory = self.path.parent
+        ledger = directory / "worker-calls.json"
+        try:
+            # The original header remains in place when the ledger is replaced.
+            with validation._open(directory / (directory.name + ".jsonl")) as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                ids = validation._record(ledger)["ids"]
+                if not isinstance(ids, list):
+                    raise ValueError("Invalid worker call count")
+                if ids != self.reserved:
+                    # Recheck the history on continuation and after a concurrent reservation.
+                    rows, calls, _ = _load(directory, self.command)
+                    if (any(row.get("trial") != self.header["trial"] for row in rows)
+                            or sorted(ids) != sorted(c["call_id"] for c in calls)):
+                        raise ValueError("Incomplete call history")
+                if len(ids) >= limit:
+                    raise ProviderLimit("The trial worker call limit is exhausted.")
+                self.reserved = None
+                self.count += 1
+                _append(self.path, dict(event="call", seq=self.count, **fields, status="unfinished",
+                                        seconds=None), durable=True)
+                ids.append(fields["call_id"])
+                _atomic_write(ledger, validation._encode(dict(ids=ids)))
+                self.reserved = ids
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ProviderLimit("Cannot verify or save the trial worker call count.") from exc
 
     def write(self, event, **fields):
         self.count += 1
@@ -221,7 +263,7 @@ def record(command, cwd, options):
             raise trial.TrialError("Cannot open the trial record. Check the project directory.")
         if run:
             try:
-                run.begin()
+                run.begin(options)
             except trial.TrialError:
                 raise
             except Exception:
@@ -268,8 +310,8 @@ def call(agent, log_context=None):
         fields["context"] = {k: log_context[k] for k in ("run_id", "phase", "task_id") if k in log_context}
     if run.command == "prove" and schedule._target.get():
         fields.setdefault("context", {})["task_sha256"] = schedule._target.get()
+    run.start_call(fields)
     token = _call.set(fields["call_id"])
-    run.write("call", **fields, status="unfinished", seconds=None)
     outcome = "returned"
     try:
         yield
@@ -432,6 +474,11 @@ def report(root: Path, command: str, run_id=None, *, checker=None):
     durations = [row["seconds"] for row in invocations]
     complete = (original and None not in durations
                 and all(row["seconds"] is not None for row in calls + attempts))
+    if complete and first.get("trial", {}).get("worker_call_limit") is not None:
+        complete = False
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            ids = validation._record(directory / "worker-calls.json")["ids"]
+            complete = isinstance(ids, list) and sorted(ids) == sorted(c["call_id"] for c in calls)
     request = dict(command=command, run_id=directory.name, invocation_id=last["invocation_id"],
                    initial=first["initial"] if original else None, final=last["final"],
                    selection=first["selection"], outcome=last["outcome"])

@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import asyncclick as click
@@ -181,18 +182,38 @@ async def _run_critics(hooks, state_api, roster, paths, max_attempts: int | floa
     )
 
 
+_retrospective_outputs = ContextVar("retrospective_outputs", default=None)
+
+
+def retrospective_outputs(cwd):
+    """Give the library and report paths only to the assigned retrospective worktree."""
+    outputs = _retrospective_outputs.get()
+    return outputs[1:] if outputs and outputs[0] == cwd.resolve() else ()
+
+
 async def _run_retrospective(hooks, build_pipeline_mcp, state_api, pipeline, roster, paths) -> dict:
     """Run one retrospective agent and validate its saved report."""
+    from .workflow import task_worktree
+
     run_id = state_api.load_state(paths.forum)["run_id"]
     project = pipeline in {"bump", "formalize"}
     report_path = (paths.forum if project else paths.unity) / "retrospective.json"
     result = {"run_id": run_id, "status": "incomplete", "reason": "no new retrospective result saved"}
+    token = None
     try:
         # Reset even on --continue: an earlier result from this run is not evidence
         # that the newly dispatched retrospective produced anything.
         hooks._save_retrospective_result(report_path, result)
         library_root = hooks.library.ensure_library().resolve()
         hooks.configure_forum(paths, "retrospective")
+        if not project:
+            view = task_worktree(hooks.worktree, paths, "view-retrospective")
+        if pipeline == "autoformalize":
+            root = paths.project_root.resolve()
+            if root.is_relative_to(library_root) or (library_root.is_relative_to(root)
+                    and not library_root.is_relative_to(paths.unity.resolve())):
+                raise ValueError("The retrospective library overlaps the source checkout.")
+            token = _retrospective_outputs.set((view.resolve(), library_root, report_path.resolve()))
         schemas = (
             {"run_id": run_id, "status": "written", "entries": [
                 {"path": "tactics/example.md", "evidence": ["artifact-id or checked source reference"]}
@@ -210,7 +231,7 @@ async def _run_retrospective(hooks, build_pipeline_mcp, state_api, pipeline, ros
             "the actual checked run artifacts or source locations supporting each lesson. "
             "Do not compute file hashes; Unity records them after reading the saved files. "
             "Do not inspect Unity installation internals. Save the report and end the turn.",
-            hooks.worktree.role_view(paths.project_root, "retrospective") if project else paths.project_root,
+            hooks.worktree.role_view(paths.project_root, "retrospective") if project else view,
             build_pipeline_mcp(paths, "retrospective"),
             tools_prompt=f"{hooks.PIPELINE.upper()}_RETROSPECTIVE_TOOLS", icrl_enabled=False,
             brief_provider=hooks._brief_provider(paths, "retrospective"), mcp_profile=pipeline,
@@ -224,6 +245,9 @@ async def _run_retrospective(hooks, build_pipeline_mcp, state_api, pipeline, ros
     except Exception as exc:
         result = {"run_id": run_id, "status": "incomplete",
                   "reason": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if token is not None:
+            _retrospective_outputs.reset(token)
     try:
         hooks._save_retrospective_result(report_path, result)
     except OSError as exc:
@@ -692,6 +716,20 @@ def save_incomplete_report(hooks, paths, name):
         hooks.click.echo(f"Warning: could not persist incomplete {name} report: {exc}")
 
 
+async def finish_retrospective(hooks, roster, paths, accepted):
+    """Check the accepted inputs and report again after the optional retrospective."""
+    if not hooks._retrospective_enabled():
+        return
+    await hooks._run_retrospective(roster, paths)
+    try:
+        checked = hooks.persist_report(paths, accepted=True)
+        if hooks.PIPELINE in {"solve", "autoformalize"} and checked != accepted:
+            raise ValueError("The accepted report changed during the retrospective.")
+    except (OSError, ValueError) as exc:
+        hooks._save_incomplete_report(paths)
+        raise click.ClickException(f"Project changed after acceptance; evidence preserved: {exc}") from exc
+
+
 async def finish_source_run(hooks, roster, paths, root):
     """Publish the report. Check an existing project again after the retrospective."""
     pipeline = hooks.PIPELINE
@@ -700,18 +738,11 @@ async def finish_source_run(hooks, roster, paths, root):
         click.echo(f"{pipeline} stopped safely; rerun with --continue to resume")
         return
     try:
-        hooks.persist_report(paths, accepted=True)
+        accepted = hooks.persist_report(paths, accepted=True)
     except (OSError, ValueError) as exc:
         hooks._save_incomplete_report(paths)
         raise click.ClickException(f"Could not publish the accepted snapshot report: {exc}") from exc
-    if hooks._retrospective_enabled():
-        await hooks._run_retrospective(roster, paths)
-        if pipeline in {"bump", "formalize"}:
-            try:
-                hooks.persist_report(paths, accepted=True)
-            except (OSError, ValueError) as exc:
-                hooks._save_incomplete_report(paths)
-                raise click.ClickException(f"Project changed after acceptance; evidence preserved: {exc}") from exc
+    await finish_retrospective(hooks, roster, paths, accepted)
     hooks.mark_done(paths, pipeline)
     if pipeline == "bump":
         click.echo("bump complete: selected original Lean declarations preserved and migration accepted")
@@ -842,6 +873,7 @@ def claude_worktree_options(message, cwd: 'Path', writable_roots: 'tuple[Path, .
     from claude_agent_sdk import HookMatcher
 
     source_root = cwd.resolve()
+    outputs = retrospective_outputs(cwd)
     shared = tuple(dict.fromkeys(path.resolve() for path in writable_roots))
     if any(path != source_root and source_root.is_relative_to(path) for path in shared):
         raise ValueError("Claude worktree access cannot include an ancestor of its source tree")
@@ -858,7 +890,9 @@ def claude_worktree_options(message, cwd: 'Path', writable_roots: 'tuple[Path, .
                 path = Path(value).expanduser()
                 if not path.is_absolute():
                     path = Path(data.get("cwd") or source_root) / path
-                if not path.resolve().is_relative_to(source_root):
+                path = path.resolve()
+                if not path.is_relative_to(source_root) and not (
+                        outputs and (path.is_relative_to(outputs[0]) or path == outputs[1])):
                     reason = f"Edit only your private worktree: {source_root}. Use Unity MCP for shared state."
             except (OSError, ValueError, RuntimeError):
                 reason = "Cannot resolve this write safely; provide a path inside your private worktree."
@@ -944,6 +978,7 @@ def create_worktree(owned, name, project_path, *, base, error):
     path.parent.mkdir(parents=True, exist_ok=True)
     owned._shared._git(project_path, "worktree", "add", "-b", branch, str(path), *([base] if base else []), check=True)
     owned.link_runtime_state(path, project_path)
+    owned._shared.record_worktree(project_path, path)
     return path
 
 

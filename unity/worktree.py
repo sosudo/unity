@@ -13,7 +13,7 @@ from pathlib import Path
 import fcntl
 
 from . import artifacts, candidate_review, lake
-from .core import integration
+from .core import integration, validation
 
 
 def _safe(name: str) -> str:
@@ -73,6 +73,7 @@ def create_worktree(name: str, project_path: Path, *, preserve_existing: bool = 
 
     lake.run(["git", "worktree", "add", "-b", f"worktree/{safe}", str(worktree_path)], cwd=project_path)
     (runtime_linker or link_runtime_state)(worktree_path, project_path)
+    record_worktree(project_path, worktree_path)
     return worktree_path
 
 
@@ -411,6 +412,127 @@ def _owned_tree(name: str, tree: Path, root: Path) -> str:
                 != _git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).stdout):
             raise RuntimeError(f"unexpected worktree or branch at {tree}")
     return ref
+
+
+def _entries(directory):
+    """Read all entries. Stop on an error and do not follow directory links."""
+    for path in directory.iterdir():
+        yield path
+        if not path.is_symlink() and path.is_dir():
+            yield from _entries(path)
+
+
+def _binding(root, tree):
+    """Bind the runtime files to one Git registration. Do not follow private links."""
+    admin = Path(_git(tree, "rev-parse", "--absolute-git-dir", check=True).stdout.strip())
+    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).stdout.strip())
+    if (admin.parent != common / "worktrees" or admin.resolve() != admin
+            or (tree / ".git").is_symlink()
+            or validation._read(admin / "gitdir").decode().rstrip("\n") != str(tree / ".git")):
+        raise ValueError("Check the Git worktree registration")
+    runtime = tree / ".unity"
+    if runtime.is_symlink() and runtime.resolve() == root / ".unity":
+        identity = str(runtime.readlink())
+    elif validation._record(runtime / "optimize-worktree.json") == {
+            "schema": "optimize-worktree-v1", "project_root": str(root)}:
+        # Keep changes to private Optimize copies, even if Git ignores them.
+        identity = integration.digest({
+            str(p.relative_to(runtime)): ["link", str(p.readlink())] if p.is_symlink()
+            else validation._digest(validation._read(p)) if not p.is_dir() else None
+            for p in _entries(runtime)
+        })
+    else:
+        raise ValueError("Check the private runtime")
+    return admin / "unity-worktree.json", dict(root=str(root), path=str(tree), branch=agent_branch(tree.name),
+                                                runtime=identity)
+
+
+def record_worktree(root: Path, tree: Path) -> None:
+    """Record a new workspace only once. Keep an unmarked workspace during completion."""
+    if not (tree / ".unity").exists():
+        return
+    try:
+        marker, record = _binding(root.resolve(), tree.resolve())
+        with marker.open("x") as file:
+            json.dump(record, file)
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.warning("Cannot record the worktree at %s. Keep it for inspection. %s", tree, exc)
+
+
+def _clean_worker(root, tree, registration):
+    """Check ownership and all versions of the files before Git removes the worktree."""
+    from . import worktree
+    from .core.runtime import _tracked_tree_matches
+
+    ref = _owned_tree(tree.name, tree, root)
+    head = main_commit(tree)
+    if registration != [f"worktree {tree}", f"HEAD {head}", f"branch {ref}"]:
+        return False
+    marker, expected = _binding(root, tree)
+    if (validation._record(marker) != expected
+            or _git(root, "merge-base", "--is-ancestor", head, "HEAD").returncode
+            or _git(tree, "status", "--porcelain", "--untracked-files=no", check=True).stdout
+            or not _tracked_tree_matches(worktree, tree, head)):
+        return False
+    others = _git(tree, "ls-files", "--others", "-z", "--", ".", ":!.unity", check=True).stdout
+    packages = tree / ".lake/packages"
+    return not others or (others == ".lake/packages\0" and packages.is_symlink()
+                          and packages.resolve() == root / ".lake/packages")
+
+
+def complete_worktrees(root: Path) -> list[Path]:
+    """Remove only clean Unity worktrees. Return each location that needs inspection."""
+    unity, workers = root / ".unity", root / ".worktrees"
+    if (unity.is_symlink() or workers.is_symlink() or (root / ".git").is_symlink()
+            or root.parent.name == ".worktrees"):
+        return [root]
+    # A Bump target can exist before the active pointer. A Prove checkpoint
+    # can hold the only copy of an ignored file.
+    for name in ("bump", "bump-origin.json", "optimize-worktree.json"):
+        item = unity / name
+        if item.exists() or item.is_symlink():
+            return [item]
+    saved = unity / "prove-workspaces"
+    if saved.is_symlink():
+        return [saved]
+    if saved.exists():
+        for path in saved.iterdir():
+            if path.suffix != ".json" or not path.is_file() or path.is_symlink():
+                return [path]
+            record = validation._record(path)
+            name = record.get("name")
+            if (not isinstance(name, str) or path.stem != _safe(name)
+                    or record != dict(name=name, root=str(root), path=str(agent_worktree(root, name)),
+                                      branch=agent_branch(name))):
+                return [path]
+    if any(path.name == ".git" for path in _entries(unity)):
+        return [unity]
+    if not (root / ".git").exists():
+        return [workers] if workers.exists() and any(workers.iterdir()) else []
+    if _git(root, "ls-files", "-z", "--", ".unity", ".worktrees", check=True).stdout:
+        return [root]
+    records = _git(root, "worktree", "list", "--porcelain", "-z", check=True).stdout.split("\0\0")
+    registered = {Path(row.partition("\0")[0].removeprefix("worktree ")): row.split("\0")
+                  for row in records if row}
+    if any(path.is_relative_to(unity) or (path.is_relative_to(workers) and path.parent != workers)
+           for path in registered):
+        return [root]
+    kept = []
+    for tree, record in registered.items():
+        if tree.parent != workers:
+            continue
+        try:
+            if tree.is_dir() and _clean_worker(root, tree, record):
+                _git(root, "worktree", "remove", str(tree), check=True)
+                continue
+        except (OSError, RuntimeError, ValueError):
+            pass
+        kept.append(tree)
+    if workers.exists():
+        kept.extend(p for p in workers.iterdir() if p not in kept)
+        if not kept and any(tree.parent == workers for tree in registered):
+            workers.rmdir()
+    return kept
 
 
 def _untracked_inputs(root: Path) -> bool:

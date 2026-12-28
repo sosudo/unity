@@ -119,6 +119,9 @@ def _interp(value, where: str):
 
 def load_roster(path: Path, *, use_learned_strength: bool = True) -> Roster:
     """Load and validate `agents.yaml`, flattening groups into per-instance agents."""
+    from .core.state import author_key
+    from .worktree import _safe
+
     if not path.is_file():
         raise ValueError(f"agents.yaml not found at {path}")
 
@@ -131,6 +134,7 @@ def load_roster(path: Path, *, use_learned_strength: bool = True) -> Roster:
     primary_idx = next((i for i, g in enumerate(groups) if g.get("primary")), 0)
 
     agents: list[Agent] = []
+    authors, worktrees = set(), set()
     for i, g in enumerate(groups):
         where = f"agents.yaml: group #{i + 1}"
         # `name: X` (one agent per entry, the default) or legacy `names: [X, Y]`
@@ -172,6 +176,13 @@ def load_roster(path: Path, *, use_learned_strength: bool = True) -> Roster:
             strength = float(raw_strength)
 
         for j, name in enumerate(names):
+            if not isinstance(name, str) or not (author := author_key(name)):
+                raise ValueError(f"{where}: each agent must have a nonempty name")
+            folder = _safe(name).casefold()
+            if author in authors or folder in worktrees:
+                raise ValueError(f"{where}: agent {name!r} shares an identity or worktree with another agent")
+            authors.add(author)
+            worktrees.add(folder)
             agents.append(Agent(
                 name=name,
                 model=model,

@@ -435,6 +435,11 @@ credentials."""
         """Load the Claude worktree settings when the worker needs them."""
         return autoformalize_orchestrator.claude_worktree_options
 
+    def _worktree_write_roots(self, cwd: Path) -> tuple[Path, ...]:
+        """Add the lesson library only for the assigned retrospective worker."""
+        roots = super()._worktree_write_roots(cwd)
+        return roots + _command_core.retrospective_outputs(cwd)[:1]
+
     _console = Console()
     CompletionCallback = _spawn_core.CompletionCallback
 

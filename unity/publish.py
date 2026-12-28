@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import shutil
 from collections import Counter, defaultdict
 from decimal import Decimal, DecimalException
@@ -19,6 +20,12 @@ from .core.integration import digest
 
 _LABELS = ("study", "repository", "task", "trial", "condition")
 _REQUEST = ("command", "run_id", "invocation_id", "initial", "final", "selection", "outcome")
+
+
+def _has_bump_inputs(settings):
+    """Require the recorded digest of the Bump inputs."""
+    value = settings.get("bump_inputs")
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
 def _checker(root, argv):
@@ -56,6 +63,12 @@ def _controls(report):
     if not all(trial.get(key) for key in ("roster", "library_sha256", "prompts_sha256", "tools_sha256",
                                          "settings", "lean")):
         issues.append("missing_controls")
+    if report["command"] == "bump" and not _has_bump_inputs(trial):
+        issues.append("missing_bump_inputs")
+    if "worker_call_limit" in trial:
+        limit = trial["worker_call_limit"]
+        if type(limit) is not int or limit < 1 or len(report["calls"]) > limit:
+            issues.append("invalid_call_limit")
     # A declared allowance is comparable only when the provider enforces it.
     roster = trial.get("roster") or []
     names = {a["name"] for a in roster}
@@ -141,6 +154,10 @@ def capture(root, command, run_id=None, *, human_edits=None, checker=None):
                   failed_attempts=sum(statuses[k] for k in failure_types), interrupted_attempts=interruptions,
                   invocations=[dict(invocation_id=row["invocation_id"], outcome=row["outcome"],
                                     seconds=row["seconds"], resources=row.get("resources")) for row in rows])
+    if command == "bump":
+        roots = [(row.get("resources") or {}).get("root_diagnostics") for row in rows]
+        result["root_errors"] = (len({key for batch in roots for key in batch})
+                                 if all(isinstance(batch, list) for batch in roots) else None)
     record = dict(result, sha256=digest(result))
     path = measure._directory(root, command, report["run_id"]) / f"publication-{record['sha256']}.json"
     try:
@@ -153,25 +170,53 @@ def capture(root, command, run_id=None, *, human_edits=None, checker=None):
     return record
 
 
+def _profile(worker):
+    """Identify a worker independently of the team size and the primary role."""
+    return digest({k: v for k, v in worker.items() if k not in ("name", "budget", "is_primary")})
+
+
+def _basis(a, b):
+    """Separate pairs by the enforced allowance and the type of team."""
+    settings = [r["controls"]["settings"] for r in (a, b) if r]
+    calls = any("worker_call_limit" in row for row in settings)
+    mixed = any(len({_profile(w) for w in row.get("roster") or []}) > 1 for row in settings)
+    return ("equal_calls" if calls else "equal_dollars"), mixed
+
+
 def _matched(a, b):
-    """Allow a change of worker count only for A. Require the same total allowance."""
+    """Require equal allowances. Only Prove A can change the number of workers."""
     if not a or not b:
         return ["missing_trial"]
     left, right = a["controls"], b["controls"]
     issues = set(left["issues"] + right["issues"])
-    for key in ("input_sha256", "unity", "budget_usd", "checker_sha256"):
+    for key in ("input_sha256", "unity", "checker_sha256"):
         if left[key] != right[key]:
             issues.add(key)
     if not left["checker_sha256"]:
         issues.add("unchecked")
-    configs = []
-    for row in (left, right):
-        config = dict(row["settings"])
-        if a["command"] == "prove" and "A" in (a["condition"], b["condition"]):
-            config["roster"] = sorted({digest({k: v for k, v in worker.items()
-                                              if k not in ("name", "budget", "is_primary")})
-                                       for worker in config.get("roster") or []})
-        configs.append(config)
+    configs = [dict(row["settings"]) for row in (left, right)]
+    basis, mixed = _basis(a, b)
+    if basis == "equal_calls":
+        limits = [row.get("worker_call_limit") for row in configs]
+        if any(type(n) is not int or n < 1 for n in limits) or limits[0] != limits[1]:
+            issues.add("worker_call_limit")
+        else:
+            issues.discard("unknown_budget")
+    elif left["budget_usd"] != right["budget_usd"]:
+        issues.add("budget_usd")
+    elif left["budget_usd"] is None:
+        issues.add("unknown_budget")
+    if a["command"] == "bump" and not all(map(_has_bump_inputs, configs)):
+        issues.add("missing_bump_inputs")
+    if a["command"] == "prove" and "A" in (a["condition"], b["condition"]):
+        solo, team = (config.pop("roster", []) for config in
+                      (configs if a["condition"] == "A" else reversed(configs)))
+        if mixed and len(solo) == 1:
+            team = [w for w in team if w.get("name") and w["name"] == solo[0].get("name")]
+            if basis == "equal_calls":
+                team = [w for w in team if w.get("budget") == solo[0].get("budget")]
+        if len(solo) != 1 or not any(_profile(w) == _profile(solo[0]) for w in team):
+            issues.add("settings")
     if configs[0] != configs[1]:
         issues.add("settings")
     return sorted(issues)
@@ -243,10 +288,10 @@ def compare(plan, records):
                               bounds=[values[1]/count, (values[1]+values[None])/count],
                               outcomes=dict(Counter(r["outcome"] for r in group if r)))
     for left, right in combinations(labels, 2):
-        excluded = []
-        effects = {key: defaultdict(list) for key in ("confirmed", "cost_usd", "seconds")}
+        groups = defaultdict(lambda: ([], {key: defaultdict(list) for key in ("confirmed", "cost_usd", "seconds")}))
         for pair, n in product(tasks, range(1, trials+1)):
             a, b = (indexed.get((*pair, n, label)) for label in (left, right))
+            excluded, effects = groups[_basis(a, b)]
             reasons = _matched(a, b)
             if reasons:
                 excluded.append(dict(repository=pair[0], task=pair[1], trial=n, reasons=reasons))
@@ -257,8 +302,9 @@ def compare(plan, records):
                     delta = float(Decimal(str(y)) - Decimal(str(x)))
                     if math.isfinite(delta):
                         effect[pair].append(delta)
-        contrasts.append(dict(left=left, right=right, excluded=excluded,
-                              **{key: _estimate(effect) for key, effect in effects.items()}))
+        for (basis, mixed), (excluded, effects) in sorted(groups.items()):
+            contrasts.append(dict(left=left, right=right, basis=basis, mixed_team=mixed, excluded=excluded,
+                                  **{key: _estimate(effect) for key, effect in effects.items()}))
     return dict(plan=plan, summary=summary, contrasts=contrasts, alerts=sorted(alerts, key=lambda a: a["run_id"]),
                 missing=sorted(expected - indexed.keys()), records=sorted(row["sha256"] for row in indexed.values()))
 

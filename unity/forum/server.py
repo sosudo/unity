@@ -1630,23 +1630,19 @@ def sync_to_main(candidate_id: str, author: str) -> dict:
 
 @mcp.tool()
 def sync_from_main(author: str, reason: str = "") -> dict:
-    """Discard the caller's worktree attempt and synchronize it exactly to current main."""
+    """Save private work, synchronize the worktree to main and release the caller's claims."""
     root = _require_project_root()
+    synced = worktree.sync_prove_worker(root, author)
     released = prove_store.release_author_claims(
         FORUM_DIR, author, reason or "synchronizing from main"
     )
-    if prove_store.load_state(FORUM_DIR).get("condition") in ("A", "B", "C", "D"):
-        synced = worktree.sync_prove_worker(root, author)
-        synced["worktree"] = str(worktree.agent_worktree(root, author))
-    else:
-        synced = worktree.force_sync_from_main(root, author)
     result = prove_store.record_sync(FORUM_DIR, author, synced["main_sha"], released)
     _typed_post("global", "Global Discussion", author, "worktree_sync",
                 {"main_sha": synced["main_sha"], "released_strategies": released,
                  "reason": reason},
                 f"SYNC FROM MAIN {synced['main_sha']}"
                 + (f": {reason[:300]}" if reason else ""))
-    return {**result, "worktree": synced["worktree"],
+    return {**result, "worktree": str(worktree.agent_worktree(root, author)),
             **{key: value for key, value in synced.items() if key.startswith("recovery_")}}
 
 

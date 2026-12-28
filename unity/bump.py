@@ -45,7 +45,7 @@ from .core import representation as _representation_core
 from .core import runtime as _runtime_core
 from .core import schedule
 from .core import spawn as _spawn_core
-from .core import spec, workspace
+from .core import spec, trial, workspace
 from .core import state as _state_core
 from .core import workflow as _workflow_core
 from .core.command import (
@@ -6487,6 +6487,8 @@ class Controller:
             for task in state["tasks"].values():
                 if task["kind"] == "configuration" and not task["files"]:
                     task["files"] = [name for name in bump_workflow.CONFIG_FILES if (self.paths.project_root / name).exists()]
+        if declaration_build:
+            trial.bump_diagnostics(state, declaration_build)
         return bool(declaration_build)
 
     async def build(self, *, modules=(), stream=False):

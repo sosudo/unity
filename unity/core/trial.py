@@ -53,7 +53,11 @@ def _labels(command):
     try:
         labels = validation._record(Path(os.environ["UNITY_TRIAL"]).expanduser().resolve())
         fields = {"study", "repository", "task", "condition"}
-        if (labels.keys() != fields | {"trial"} or type(labels["trial"]) is not int or labels["trial"] < 1
+        limit = labels.get("worker_call_limit", 1)
+        if type(limit) is not int or limit < 1:
+            raise TrialError("Set worker_call_limit to a positive integer.")
+        if (labels.keys() - {"worker_call_limit"} != fields | {"trial"}
+                or type(labels["trial"]) is not int or labels["trial"] < 1
                 or any(not isinstance(labels[k], str) or not labels[k].strip() for k in fields)):
             raise ValueError
     except (OSError, ValueError, KeyError):
@@ -129,7 +133,26 @@ def _tools():
     return validation._digest(validation._encode(tools))
 
 
-def prepare(run, original):
+def _bump_inputs(options, first):
+    """Identify the original Bump options. Keep private Lake values out of the log."""
+    from ..bump import bump_dependencies, bump_planner
+
+    try:
+        values = dict(
+            pins=bump_dependencies.parse_dependency_pins(options.get("dependency_values", ())),
+            lake=bump_dependencies.checked_lake_args(options.get("lake_options", ())),
+            checks=bump_planner.normalize([json.loads(v) for v in options.get("required_checks", ())]),
+        )
+    except (TypeError, ValueError) as exc:
+        raise TrialError("Check the trial dependency pins, Lake options and required checks.") from exc
+    previous = first.get("bump_options", {})
+    # An omitted option on continuation uses the value in the saved migration.
+    fields = {key: previous[key] if not value and key in previous else validation._digest(validation._encode(value))
+              for key, value in values.items()}
+    return dict(bump_options=fields, bump_inputs=validation._digest(validation._encode(fields)))
+
+
+def prepare(run, original, options=None):
     """Copy the initial library once. Use a new working copy for each invocation."""
     from ..config import load_env, load_roster
 
@@ -138,6 +161,8 @@ def prepare(run, original):
     first = original.get("trial", {})
     if run.header["continued"] and any(first.get(k) != v for k, v in labels.items()):
         raise TrialError("Continue with the original trial file and the original run.")
+    if command == "bump":
+        labels.update(_bump_inputs(options or {}, first))
     seed = run.path.parent / "initial-library"
     if not run.header["continued"]:
         source = Path.home() / ".unity/library"
@@ -195,6 +220,21 @@ def formal_time(result):
                 run.timings[key] = run.timings.get(key, 0) + seconds
 
 
+def bump_diagnostics(state, build):
+    """Count each source diagnostic once across current full builds in a trial."""
+    run = _current()
+    if not run or run.command != "bump" or "trial" not in run.header:
+        return
+    files = build["source_identity"]["files"]
+    roots = {validation._digest(validation._encode([path, row["id"]]))
+             for row in build.get("diagnostics", ())
+             if row.get("severity", "error") == "error" and row.get("id")
+             and (path := row.get("path")) and path in files
+             and files[path] == state["files"].get(path, {}).get("sha256")}
+    if roots or build["returncode"] == 0:
+        run.timings.setdefault("root_diagnostics", set()).update(roots)
+
+
 def resources(run, target):
     """Report only observed work and times. Keep the memory scope explicit."""
     result = dict(peak_memory_bytes=None, peak_memory_scope="controller_process_lifetime",
@@ -224,11 +264,16 @@ def resources(run, target):
     if run.command == "bump":
         from .runtime import _migration_errors
 
+        roots = result.pop("root_diagnostics", None)
+        if roots is not None:
+            result["root_diagnostics"] = sorted(roots)
+            result["root_errors"] = len(roots)
         with suppress(OSError, ValueError, KeyError, TypeError):
             state = validation._record(unity / "forum/bump/bump-workflow.json")
             plan = next((e for e in reversed(state["events"]) if e["kind"] in
                          {"migration_plan_initialized", "migration_diagnostics_refreshed"}), {})
-            if plan.get("main_sha") and plan["main_sha"] == state["formalization"]["main_sha"]:
+            if (roots is None and "config" not in state and plan.get("main_sha")
+                    and plan["main_sha"] == state["formalization"]["main_sha"]):
                 result["root_errors"] = len(_migration_errors(state))
         with suppress(OSError, ValueError, KeyError, TypeError):
             rows = validation._read(unity / "logs/bump-preparation.jsonl").splitlines()

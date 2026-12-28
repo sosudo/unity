@@ -54,6 +54,44 @@ class PreservationTests(unittest.IsolatedAsyncioTestCase):
     def private(self):
         return runtime._prove_worktree(self.root, self.unity, "worker", fresh=True)
 
+    def test_manual_sync_preserves_private_files_and_releases_the_claim_after_success(self):
+        store.initialize_from_dag(self.forum, self.dag, self.before)
+        tree = self.private()
+        self.enterContext(patch.object(server, "PROJECT_ROOT", self.root))
+        self.enterContext(patch.object(server, "FORUM_DIR", self.forum))
+        for condition in (None, "E", "D"):
+            with self.subTest(condition=condition):
+                with store.transaction(self.forum) as state:
+                    state["condition"] = condition
+                row = store.register_strategy(self.forum, "worker", f"proof {condition}", "B")["strategy"]
+                key = row["strategy_id"]
+                store.claim_strategy(self.forum, key, "worker", worktree.main_commit(self.root))
+                (tree / "B.lean").write_text("tracked")
+                (tree / "notes").write_text("private")
+                with patch.object(worktree, "sync_prove_worker", side_effect=ValueError("cannot save")):
+                    with self.assertRaisesRegex(ValueError, "cannot save"):
+                        server.sync_from_main("worker")
+                self.assertEqual(store.load_state(self.forum)["strategies"][key]["owner"], "worker")
+                self.assertEqual((tree / "B.lean").read_text(), "tracked")
+                result = server.sync_from_main("worker")
+                self.assertEqual(result["event"]["released_strategies"], [key])
+                self.assertEqual(self.git("show", result["recovery_ref"] + ":B.lean"), "tracked")
+                self.assertEqual((self.unity / result["recovery_files"] / "notes").read_text(), "private")
+                self.assertTrue(worktree.worktree_matches_main(self.root, "worker"))
+
+    async def test_ordinary_worker_keeps_independent_claim_after_a_merge(self):
+        from unity.prove import load_prompt
+        instructions = []
+
+        async def worker(agent, system, task, cwd, mcp, **kwargs):
+            instructions.append(task)
+
+        await self.run_workers("x", worker)
+        for text in (instructions[0], load_prompt("prove/PROVING")):
+            self.assertIn("continue independent work on your active claim", text.lower())
+            self.assertNotIn("call `sync_from_main(author, reason?)` immediately", text)
+        self.assertIn("save private work", load_prompt("PROVE_TOOLS"))
+
     def test_automatic_sync_saves_every_version_and_excludes_shared_state(self):
         tree = self.private()
         worktree.ensure_git_excludes(tree, (".lake/",))

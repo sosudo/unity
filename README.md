@@ -374,6 +374,25 @@ If Unity must recover work before it removes an agent worktree, it saves a Git r
 under `refs/unity/recovery/`. Use `git for-each-ref refs/unity/recovery/` to list these
 references. If recovery fails, keep the worktree and inspect the reported error.
 
+After a Prove merge, continue independent work on your active claim.
+Unity saves affected work before synchronization. An explicit
+`sync_from_main` also saves private work. It releases claims after the
+update. The result gives the Git reference for tracked changes and the
+path under `.unity/prove-workspaces/` for other saved files.
+
+Use distinct agent names. For example, `a.b` and `A_b` can select the
+same directory. Unity rejects this combination.
+
+After confirmation, `unity complete` checks each worktree before removal.
+It keeps branches and the project's `.gitignore`. It keeps `.unity` and
+reports locations to inspect if it finds private work, Bump data, saved
+files or worktrees with uncertain ownership. This can include worktrees
+from an earlier Unity version.
+
+Solve and Autoformalize run an optional retrospective in a separate
+worktree. After the attempt, Unity checks the accepted inputs and report
+again before it marks the run complete.
+
 | Command | Flags | What it does |
 |---|---|---|
 | `unity autoformalize` | `--continue` | whole paper/book (in `.unity/source/`) → Lean, faithfully |
@@ -579,6 +598,20 @@ copy. It checks the original labels, settings, code and library digest.
 Keep these private files out of public reports. The trial does not isolate
 the process from the host file system or provider history.
 
+To limit worker calls, add `"worker_call_limit": 40` to the trial file.
+Use a positive integer. All roles and all continuations share this limit.
+Unity reserves one call before dispatch. Failed and interrupted calls
+use one reservation each. Provider retries within a call use the same
+reservation. The provider limits stay in force. A limit stop has the
+`quota` status. The error message identifies the limit.
+
+For Bump, the trial records digests of the dependency pins, Lake options
+and required checks. On continuation, omit these options or repeat the
+original values. The report counts distinct source diagnostics from
+current full builds in `root_errors`. A repeated diagnostic counts once
+across the trial. A clean build gives zero if there were no earlier errors.
+Missing observations stay unknown.
+
 | Prove condition | Workers | Assignment | Discussion | After a merge |
 |---|---:|---|---|---|
 | A | 1 | Independent | Off | Save work and synchronize all |
@@ -638,11 +671,14 @@ bounds count all unknown results as failures and successes respectively.
 The denominator includes the missing trials.
 
 Each paired difference is the right condition minus the left condition.
-The comparison requires the same inputs, Unity build, checker, settings
-and total enforceable budget. Unity can verify that budget only when all
-workers have Claude limits. For A, compare the same model and reasoning
-settings with the total allowance split across four workers in the other
-condition. Other pairs require identical rosters. The report lists the
+The comparison requires the same inputs, Unity build, checker and settings.
+The report separates pairs with equal worker call limits (`equal_calls`)
+from pairs with equal total Claude dollar limits (`equal_dollars`).
+Equal call limits can give different costs. A missing cost stays unknown.
+For Prove A, use the same model and reasoning settings as the other
+condition. For a mixed team, use the name and settings of one team member.
+The report marks these pairs with `mixed_team` and estimates the differences
+separately. Other pairs require identical rosters. The report lists the
 reasons for excluded pairs. Each measure uses only pairs with both
 observations. Check the pair counts before you interpret the means.
 

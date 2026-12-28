@@ -146,9 +146,10 @@ candidate is committed to main immediately. No agent endorsement is required.
 - Endorsement and objection tools remain available for compatibility and exceptional manual input,
   but neither is part of the normal prove acceptance path.
 
-After a merge event, call `sync_from_main(author, reason?)` immediately. This intentionally discards
-tracked and untracked attempt work, synchronizes to accepted main, and releases obsolete claims. Do
-not claim another strategy before synchronization succeeds.
+After a merge event, check `prove_status`. Continue independent work on your active claim.
+Unity saves and synchronizes affected worktrees. If your worktree is stale when you need a new
+claim, call `sync_from_main(author, reason?)`. This saves private work and releases your claims
+after synchronization. Check the saved work before you claim a new strategy.
 
 ## Coordination
 

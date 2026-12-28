@@ -2561,9 +2561,8 @@ async def solve(continue_):
         click.echo("solve stopped safely; rerun with --continue to resume")
         return
 
-    persist_report(paths, accepted=True)
-    if _retrospective_enabled():
-        await _run_retrospective(roster, paths)
+    accepted = persist_report(paths, accepted=True)
+    await _command_core.finish_retrospective(_hooks, roster, paths, accepted)
     mark_done(paths, "solve")
     click.echo("solve complete: informal solution and Lean formalization accepted")
 

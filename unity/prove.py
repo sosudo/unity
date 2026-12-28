@@ -1923,8 +1923,6 @@ prove_mcp = Mcp()
 
 def _trial_prompt(name, text):
     """Keep the common search, build, repair and review instructions in each condition."""
-    if name == "PROVE_TOOLS":
-        text = text.replace("discard the caller's current attempt", "save the caller's current attempt")
     if trial.condition() == "D":
         if name == "prove/PROVING":
             return (text[:text.index("After a merge event")]
@@ -2326,6 +2324,12 @@ class Runtime:
         worker_starts = {}
         question_wakeups = None if quiet else self.QuestionWakeups(paths.forum)
 
+        merge_instruction = (
+            "Unity saves work and synchronizes all workers after each merge."
+            if condition == "D" else
+            "After a merge, continue independent work on your active claim. "
+            "Call sync_from_main if your worktree is stale when you need a new claim."
+        )
         normal_task = (
             "Coordinate proof work through the Forum. You may privately inspect the target and "
             "experiment first. On a later turn, inspect preserved files and findings, and reclaim a "
@@ -2341,17 +2345,11 @@ class Runtime:
             "worktree. Run lake build before committing "
             "and calling emit_candidate. Unity will mechanically build and review the exact declaration "
             "in main. If a candidate is merge-blocked, resolve the integration blocker and retry it; "
-            "do not resume proof search. If a candidate is merged, call sync_from_main before claiming "
-            "more work. Continue until no "
+            f"do not resume proof search. {merge_instruction} Continue until no "
             "unresolved declaration has useful work for you. If the needed library theorem is absent, "
             "continue by stating and proving missing helper lemmas. Share checked partial progress and "
             "exact remaining goals; avoid ending a turn with only a repeated search blocker."
         )
-        if condition == "D":
-            normal_task = normal_task.replace(
-                "If a candidate is merged, call sync_from_main before claiming more work.",
-                "Unity saves work and synchronizes all workers after each merge.",
-            )
         if quiet:
             normal_task = (
                 "Check prove_status before each change of method or target. Use your own worktree. "
@@ -2593,7 +2591,7 @@ class Runtime:
                             await cancel(name, f"candidate {event['candidate_id']} was objected")
                             author_instruction = (
                                 " Your prior candidate commit is not a clean base for a new one. First "
-                                "call sync_from_main to discard it, then register and claim a repair "
+                                "call sync_from_main to save it, then register and claim a repair "
                                 "strategy and commit the complete corrected patch with supersedes set."
                                 if name == candidate.get("author") else ""
                             )

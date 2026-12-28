@@ -52,8 +52,8 @@ state is needed.
   objection after checking the concern.
 - `sync_to_main(candidate_id, author)` — retry mechanical review for a `merge_blocked` candidate.
   Ordinary submitted candidates are processed automatically by the runtime.
-- `sync_from_main(author, reason?)` — discard the caller's current attempt and synchronize its
-  worktree to accepted main.
+- `sync_from_main(author, reason?)` — save private work, synchronize the worktree to accepted
+  main and release your claims. Use the returned recovery reference or file path to find saved work.
 - `prove_status(decl?)` — read authoritative declaration, strategy, finding, candidate, objection,
   and event state.
 

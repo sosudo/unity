@@ -165,6 +165,36 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                 prove_contract.inspect(self.root)
         self.assertEqual(self.records()[0]["resources"]["build_seconds"], 3)
 
+    def test_bump_trial_binds_normalized_pins_options_and_checks(self):
+        from unity import publish
+
+        def settings(**options):
+            with self.run_trial("bump", **options):
+                pass
+            return publish._controls(measure.report(self.root, "bump"))["settings"]
+
+        original = settings()
+        for key, value, other in (
+                ("dependency_values", ["a=v1.0.0", "b=v1.2.3"], ["a=v2.0.0"]),
+                ("lake_options", ["-Kenv=private-value"], ["-Kenv=other"]),
+                ("required_checks", ['["lake", "test"]'], ['["lake","build"]'])):
+            with self.subTest(key=key):
+                current = settings(**{key: value})
+                self.assertNotEqual(original["bump_inputs"], current["bump_inputs"])
+                self.assertNotIn("private-value", json.dumps(current))
+                with self.run_trial("bump", continue_=True):
+                    pass
+                equivalent = ['["lake","test"]'] * 2 if key == "required_checks" else value[::-1]
+                with self.run_trial("bump", continue_=True, **{key: equivalent}):
+                    pass
+                rows = self.records("bump")
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(all(row["trial"]["bump_inputs"] == current["bump_inputs"] for row in rows))
+                with self.assertRaises(trial.TrialError):
+                    with self.run_trial("bump", continue_=True, **{key: other}):
+                        self.fail("The trial accepted different inputs.")
+                self.assertNotEqual(current["bump_inputs"], settings(**{key: other})["bump_inputs"])
+
     def test_bump_counts_current_plan_and_timed_preparation_only(self):
         with self.run_trial("bump"):
             folder = self.unity / "forum/bump"

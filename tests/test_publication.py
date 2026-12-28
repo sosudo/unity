@@ -242,5 +242,9 @@ class ComparisonTests(unittest.TestCase):
         for command in publish.validation._COMMANDS - {"prove"}:
             plan = dict(_plan(["first", "second"]), command=command)
             records = [_record(label, command=command) for label in plan["conditions"]]
+            if command == "bump":
+                for row in records:
+                    row["controls"]["settings"]["bump_inputs"] = "a" * 64
+                    _seal(row)
             effect, = publish.compare(plan, records)["contrasts"]
             self.assertEqual(effect["confirmed"]["pairs"], 1)
