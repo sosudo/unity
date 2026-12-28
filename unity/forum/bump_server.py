@@ -303,7 +303,7 @@ def build_server(profile: str) -> FastMCP:
         return bump_workflow_server.build_server(profile)
     if profile not in PROFILE_TOOLS:
         raise ValueError("compiler Bump profile requires compiler-migration-v2 state")
-    server = FastMCP(f"unity-bump-forum-{profile}")
+    server = FastMCP(f"unity-bump-forum-{profile}", strict_input_validation=True)
     for tool in PROFILE_TOOLS[profile]:
         server.tool(tool)
     return server

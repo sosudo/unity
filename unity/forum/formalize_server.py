@@ -203,7 +203,7 @@ def build_server(profile: str) -> FastMCP:
     """Expose only the independent formalize tools required by this phase."""
     if profile not in PROFILES:
         raise ValueError(f"Unknown formalize MCP profile: {profile}")
-    server = FastMCP(f"unity-formalize-forum-{profile}")
+    server = FastMCP(f"unity-formalize-forum-{profile}", strict_input_validation=True)
     for tool in PROFILE_TOOLS[profile]:
         server.tool(tool)
     return server

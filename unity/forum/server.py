@@ -22,7 +22,7 @@ from .. import artifacts as artifact_store
 from ..prove import prove_state as prove_store
 from .. import worktree
 
-mcp = FastMCP("unity-forum")
+mcp = FastMCP("unity-forum", strict_input_validation=True)
 FORUM_DIR: Path = Path("forum")
 PROJECT_ROOT: Path | None = None
 ICRL_ENABLED: bool = True
@@ -2126,7 +2126,7 @@ def prove_server():
         phase = None
     # The primary must inspect the evidence for all workers during review.
     private = condition in ("A", "B") and phase not in ("critic", "retrospective")
-    controls = FastMCP("unity-forum")
+    controls = FastMCP("unity-forum", strict_input_validation=True)
 
     @controls.tool(name="prove_status")
     def status(decl: str = "", include_type_contract: bool = False) -> dict:

@@ -5527,7 +5527,7 @@ changes."""
     _CONFIG = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
     _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
     _LOCATION = re.compile(r"^(?:(error|warning|info):\s*)?(.+?\.lean):(\d+):(\d+):\s*(?:(error|warning|info):\s*)?(.*)$")
-    _DECL = re.compile(r"(?m)^[ \t]*(?:@\[[^\n]*\][ \t]*)?(?:(?:private|protected|noncomputable|unsafe|partial|local|scoped)\s+)*(theorem|lemma|def|abbrev|opaque|axiom|constant|instance|structure|class|inductive|example|initialize|builtin_initialize)\b(?:[ \t]+([\w'.«»]+))?")
+    _DECL = re.compile(r"(?m)^[ \t]*(?:@\[[^\n]*\][ \t]*)?" + _workflow_core.MODIFIERS + r"(theorem|lemma|def|abbrev|opaque|axiom|constant|instance|structure|class|inductive|example|initialize|builtin_initialize)\b(?:[ \t]+([\w'.«»]+))?")
     _TOKEN = re.compile(r"(?<![\w'])\b(sorry|admit|axiom|constant)\b(?![\w'])|(?m:^\s*(#exit)\b)")
 
     def digest(self, value) -> 'str':

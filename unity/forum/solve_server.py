@@ -1007,7 +1007,7 @@ def build_server(profile: str) -> FastMCP:
     """Expose only the independent solve tools required by this phase."""
     if profile not in PROFILES:
         raise ValueError(f"Unknown solve MCP profile: {profile}")
-    server = FastMCP(f"unity-solve-forum-{profile}")
+    server = FastMCP(f"unity-solve-forum-{profile}", strict_input_validation=True)
     for tool in PROFILE_TOOLS[profile]:
         name = {"_informal_brief": "solve_brief", "_informal_publish_finding": "publish_finding"}.get(tool.__name__, tool.__name__)
         server.tool(name=name)(tool)

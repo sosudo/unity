@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 
 DEFAULT_INLINE_THRESHOLD = 16_384
@@ -67,11 +69,14 @@ def _store_lock(artifacts_dir: Path) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes | BinaryIO) -> None:
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+            if hasattr(data, "read"):
+                shutil.copyfileobj(data, handle, length=65536)
+            else:
+                handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -116,7 +121,12 @@ def store_text(
     if not kind:
         raise ValueError("artifact kind must be non-empty")
     payload = content.encode("utf-8")
-    digest = hashlib.sha256(payload).hexdigest()
+    return _store_payload(artifacts_dir, payload, hashlib.sha256(payload).hexdigest(), len(payload),
+                          len(content.splitlines()), kind, producer, source, metadata)
+
+
+def _store_payload(artifacts_dir, payload, digest, size, lines, kind, producer, source, metadata):
+    """Save the content before the record that identifies it."""
     artifact_id = "artifact-" + uuid.uuid4().hex[:12]
     record = {
         "artifact_id": artifact_id,
@@ -124,8 +134,8 @@ def store_text(
         "kind": kind,
         "producer": producer.strip(),
         "source": source.strip(),
-        "bytes": len(payload),
-        "lines": len(content.splitlines()),
+        "bytes": size,
+        "lines": lines,
         "created_at": time.time(),
         "metadata": metadata or {},
     }
@@ -195,13 +205,63 @@ def preview_text(content: str, limit: int | None = None) -> str:
     payload = content.encode("utf-8")
     if len(payload) <= maximum:
         return content
+    return _preview(payload, payload, maximum)
+
+
+def _preview(first, last, maximum):
+    """Show the start and end of clipped text without partial UTF-8 characters."""
     marker = b"\n... [artifact preview clipped] ...\n"
     available = max(maximum - len(marker), 2)
     head_size = available * 2 // 3
     tail_size = available - head_size
-    head = payload[:head_size].decode("utf-8", errors="ignore")
-    tail = payload[-tail_size:].decode("utf-8", errors="ignore")
+    head = first[:head_size].decode("utf-8", errors="ignore")
+    tail = last[-tail_size:].decode("utf-8", errors="ignore")
     return head + marker.decode() + tail
+
+
+def compact_capture(artifacts_dir: Path, stdout: BinaryIO, stderr: BinaryIO, code: int) -> str | dict:
+    """Keep the two output streams in order. Omit command arguments from the record."""
+    with tempfile.TemporaryFile() as data:
+        seen = False
+        terminated = True
+        lines = 0
+        for stream in (stdout, stderr):
+            if not stream.seek(0, os.SEEK_END):
+                continue
+            stream.seek(0)
+            if seen:
+                data.write(b"\n")
+                lines += 1
+                terminated = True
+            seen = True
+            end = data.tell()
+            # Text mode converts CRLF and CR to LF, including across block boundaries.
+            with io.TextIOWrapper(stream, errors="replace") as text:
+                while block := text.read(65536):
+                    lines += len(re.findall(r"[\n\v\f\x1c-\x1e\x85\u2028\u2029]", block))
+                    encoded = block.encode()
+                    if body := encoded.rstrip(b"\n"):
+                        end = data.tell() + len(body)
+                        terminated = block.rstrip("\n")[-1] in "\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+                    data.write(encoded)
+            lines -= data.tell() - end
+            data.seek(end)
+            data.truncate()
+        size = data.tell()
+        data.seek(0)
+        if size <= inline_threshold():
+            return data.read().decode()
+        maximum = preview_limit()
+        first = data.read(maximum)
+        data.seek(max(0, size - maximum))
+        preview = first.decode() if size <= maximum else _preview(first, data.read(maximum), maximum)
+        data.seek(0)
+        digest = hashlib.file_digest(data, "sha256").hexdigest()
+        data.seek(0)
+        record = _store_payload(artifacts_dir, data, digest, size, lines + int(not terminated),
+                                "command_output", os.getenv("UNITY_AGENT_NAME", ""), "unity capture",
+                                {"exit_code": code})
+        return dict(record, preview=preview)
 
 
 def compact_text(

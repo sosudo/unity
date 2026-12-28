@@ -12,8 +12,8 @@ import re
 from pathlib import Path
 
 # Shared regular expressions. Each pipeline module keeps its own name for each one.
-DECL = re.compile(r"(?m)^(?:@[\[][^\n]*\]\s*)?(?:(?:private|protected|noncomputable)\s+)*(theorem|lemma|def|opaque|axiom)\s+([A-Za-z_][\w'.]*)\b")
-COMMAND = re.compile(r"(?m)^[ \t]*(?:@[\[][^\n]*\]\s*)?(?:(?:private|protected|noncomputable|local|scoped)\s+)*(?:theorem|lemma|def|opaque|axiom|instance|structure|class|inductive|namespace|section|end|open|variable|universe|attribute|notation|infix|prefix|postfix|syntax|macro|elab|initialize|set_option|export|import|mutual)\b")
+DECL = re.compile(r"(?m)^(?:@[\[][^\n]*\]\s*)?(?:(?:public|meta|private|protected|noncomputable)\s+)*(theorem|lemma|def|opaque|axiom)\s+([A-Za-z_][\w'.]*)\b")
+COMMAND = re.compile(r"(?m)^[ \t]*(?:@[\[][^\n]*\]\s*)?(?:(?:public|meta|private|protected|noncomputable|local|scoped)\s+)*(?:theorem|lemma|def|opaque|axiom|instance|structure|class|inductive|namespace|section|end|open|variable|universe|attribute|notation|infix|prefix|postfix|syntax|macro|elab|initialize|set_option|export|import|mutual)\b")
 # Commands can be nested under `open ... in`, `set_option ... in`, etc.
 # Scan keyword tokens anywhere outside comments/strings, not merely line starts.
 # This deliberately rejects some benign local syntax in edited fragments rather

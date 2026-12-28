@@ -297,33 +297,50 @@ def _worker(agent):
             "model": getattr(agent, "model", None)}
 
 
+def _provider_outcome(outcome, error=None, output=None):
+    """Separate an empty success from a missing response. Never save response text."""
+    if outcome == "success":
+        return "success" if output else "empty_success"
+    if outcome in ("stopped", "cancelled", "interrupted"):
+        return "interrupted"
+    if outcome in ("unknown", "returned"):
+        return "invalid_response"
+    return getattr(error, "provider_outcome", "worker_crash" if outcome == "failed" else outcome)
+
+
 @contextmanager
-def call(agent, log_context=None):
+def call(agent, log_context=None, *, stats=None):
     """Group all retries of a worker call. Keep prompts and credentials out of the log."""
     run = _run.get()
-    if run is None:
-        yield
-        return
     start = monotonic_ns()
     fields = {**_worker(agent), "call_id": uuid4().hex}
     if isinstance(log_context, dict):
         fields["context"] = {k: log_context[k] for k in ("run_id", "phase", "task_id") if k in log_context}
-    if run.command == "prove" and schedule._target.get():
+    if run and run.command == "prove" and schedule._target.get():
         fields.setdefault("context", {})["task_sha256"] = schedule._target.get()
-    run.start_call(fields)
-    token = _call.set(fields["call_id"])
+    if run:
+        run.start_call(fields)
+    token = _call.set(fields)
     outcome = "returned"
+    error = None
     try:
         yield
     except BaseException as exc:
+        error = exc
         outcome = status(exc)
         raise
     finally:
         _call.reset(token)
-        for meter in list(run.active):
-            if meter.fields["call_id"] == fields["call_id"]:
-                meter.finish(outcome if outcome != "returned" else "unknown")
-        run.write("call", **fields, status=outcome, seconds=_duration(start))
+        if run:
+            for meter in list(run.active):
+                if meter.fields["call_id"] == fields["call_id"]:
+                    meter.finish(outcome if outcome != "returned" else "unknown", error=error)
+        if error is not None or "provider_outcome" not in fields:
+            fields["provider_outcome"] = _provider_outcome(outcome, error)
+        if stats is not None:
+            stats.setdefault(agent.name, {})["provider_outcome"] = fields["provider_outcome"]
+        if run:
+            run.write("call", **fields, status=outcome, seconds=_duration(start))
 
 
 class attempt:
@@ -331,9 +348,10 @@ class attempt:
 
     def __init__(self, agent):
         self.run = _run.get()
+        self.call = _call.get()
         if self.run:
             self.start = monotonic_ns()
-            self.fields = dict(_worker(agent), call_id=_call.get(), attempt_id=uuid4().hex,
+            self.fields = dict(_worker(agent), call_id=(self.call or {}).get("call_id"), attempt_id=uuid4().hex,
                                cost_usd=None, known_cost_usd=None, usage=None, turns=None)
             self.run.active.add(self)
             self.pending()
@@ -355,12 +373,21 @@ class attempt:
                                    turns=turns if type(turns) is int and turns >= 0 else None)
                 self.run.write("attempt", **self.fields, status="unfinished", seconds=None)
 
-    def finish(self, outcome):
+    def finish(self, outcome, *, output=None, error=None):
         """Save the terminal status once."""
+        provider = _provider_outcome(outcome, error, output)
+        if self.call is not None:
+            self.call["provider_outcome"] = provider
+            self.call = None
         if self.run:
-            self.run.write("attempt", **self.fields, status=outcome, seconds=_duration(self.start))
+            self.run.write("attempt", **self.fields, status=outcome, provider_outcome=provider,
+                           seconds=_duration(self.start))
             self.run.active.discard(self)
             self.run = None
+
+    def failure(self, error):
+        """Record the cause before a retry or a stop."""
+        self.finish(status(error), error=error)
 
 
 def _rows(path):

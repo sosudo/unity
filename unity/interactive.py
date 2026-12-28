@@ -54,7 +54,7 @@ async def _codex_session(agent: Agent, system_prompt: str, cwd: Path, mcp: dict,
     _write_codex_agents(home, subagents)
     codex = AsyncCodex(config=CodexConfig(cwd=str(cwd), env=_agent_env(agent, home)))
     try:
-        if agent.api_key:
+        if agent.api_key and not agent.base_url:
             await codex.login_api_key(agent.api_key)
         thread = await codex.thread_start(
             model=agent.model, model_provider=provider,
@@ -84,8 +84,11 @@ async def _codex_session(agent: Agent, system_prompt: str, cwd: Path, mcp: dict,
 
 
 async def run_interactive(agent: Agent, system_prompt: str, cwd: Path, mcp: dict, subagents=()) -> None:
+    """Start a supported interactive session with the configured provider."""
+    session = {"claude_code": _claude_session, "codex": _codex_session}.get(agent.backend)
+    if session is None:
+        raise click.ClickException(
+            f"Unsupported interactive backend '{agent.backend}'. Select Claude or Codex."
+        )
     click.echo(f"Interactive session with '{agent.name}' ({agent.model}). Type 'exit' to leave.")
-    if agent.backend == "claude_code":
-        await _claude_session(agent, system_prompt, cwd, mcp, subagents)
-    else:
-        await _codex_session(agent, system_prompt, cwd, mcp, subagents)
+    await session(agent, system_prompt, cwd, mcp, subagents)

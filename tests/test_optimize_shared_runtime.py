@@ -188,6 +188,7 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
                 self.close = AsyncMock(side_effect=lambda: events.append("client closed"))
                 clients.append(self)
         module = SimpleNamespace(AsyncCodex=Client, CodexConfig=lambda **kw: SimpleNamespace(**kw),
+                                 ApprovalMode=SimpleNamespace(deny_all="never"),
                                  Sandbox=SimpleNamespace(full_access="full", workspace_write="workspace"))
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(sys.modules, {"openai_codex": module}), \
@@ -206,7 +207,7 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(vars(clients[0].config), {
             "cwd": "/fixture", "env": {"ONLY": "fixture"}, "codex_bin": "/fixture/codex"})
         self.assertEqual(clients[0].thread_start.call_args.kwargs, {
-            "model": "fixture-model", "model_provider": None, "sandbox": "full",
+            "model": "fixture-model", "model_provider": None, "sandbox": "full", "approval_mode": "never",
             "base_instructions": "system" + spawn._CODEX_MCP_NOTE, "cwd": "/fixture"})
         config.assert_called_once_with(Path(directory), agent("codex"), {}, writable_root=Path("/fixture"))
         agents.assert_called_once_with(Path(directory), ())
@@ -221,7 +222,8 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
             async def stream(self):
                 if self.number == 1:
                     raise RuntimeError("fixture transport failure")
-                yield SimpleNamespace(method="turn/completed", payload=None)
+                yield SimpleNamespace(method="turn/completed", payload=SimpleNamespace(
+                    turn=SimpleNamespace(status="completed")))
         class Client:
             def __init__(self, config):
                 number = len(clients) + 1
@@ -230,6 +232,7 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
                 self.thread_start = AsyncMock(return_value=SimpleNamespace(turn=AsyncMock(return_value=Handle(number))))
                 self.close = AsyncMock(side_effect=lambda: events.append(("close", number)))
         module = SimpleNamespace(AsyncCodex=Client, CodexConfig=lambda **kw: kw,
+                                 ApprovalMode=SimpleNamespace(deny_all="never"),
                                  Sandbox=SimpleNamespace(full_access="full", workspace_write="workspace"))
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(sys.modules, {"openai_codex": module}), \
@@ -256,7 +259,8 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     started.set()
                     await release.wait()
-                    yield SimpleNamespace(method="turn/completed", payload=None)
+                    yield SimpleNamespace(method="turn/completed", payload=SimpleNamespace(
+                        turn=SimpleNamespace(status="completed")))
                 finally:
                     events.append("stream closed")
         class Client:
@@ -268,6 +272,7 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
         async def cleanup(_receipt):
             events.append("group cleanup")
         module = SimpleNamespace(AsyncCodex=Client, CodexConfig=lambda **kw: kw,
+                                 ApprovalMode=SimpleNamespace(deny_all="never"),
                                  Sandbox=SimpleNamespace(full_access="full", workspace_write="workspace"))
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(sys.modules, {"openai_codex": module}), \
@@ -321,16 +326,18 @@ class SharedBackendDefaultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closed, [True])
 
     async def test_antigravity_default_options_and_missing_success_status_are_unchanged(self):
-        # Default callers historically accepted a result without explicit SUCCESS.
-        # Optimize continuation's stronger result check must not leak to them.
         stdout = SimpleNamespace(readline=AsyncMock(side_effect=[
-            b'{"event":"result","result":{"response":"done","usage":{"x":1}}}\n', b'']))
+            b'{"event":"result","result":{"response":"done","usage":{"x":1}}}\n', b'',
+            b'{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"x":1}}}\n', b'']))
         proc = SimpleNamespace(stdout=stdout, returncode=0, wait=AsyncMock(return_value=0))
         with patch("shutil.which", return_value="/fixture/agy"), \
                 patch("unity.config.find_unity_dir", return_value=Path("/fixture/.unity")), \
                 patch.object(asyncio, "create_subprocess_exec", new_callable=AsyncMock, return_value=proc) as launch, \
                 patch.object(spawn, "_agent_env", return_value={"ONLY": "fixture"}), \
                 patch.object(spawn, "_stop_requested", return_value=False):
+            with self.assertRaisesRegex(spawn.FailedTurn, "did not confirm"):
+                await spawn.antigravity_spawner(agent("antigravity"), "system", "task",
+                    Path("/fixture"), {}, own_process_group=True)
             result = await spawn.antigravity_spawner(agent("antigravity"), "system", "task",
                 Path("/fixture"), {}, own_process_group=True)
         self.assertEqual(result, "done")

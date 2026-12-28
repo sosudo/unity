@@ -859,7 +859,7 @@ PROFILE_TOOLS = {"preparing": COMMON + TASK_CONTEXT + WORK, "repairing": COMMON 
 
 def build_server(profile: str) -> FastMCP:
     if profile not in PROFILES: raise ValueError("unknown compiler Bump profile")
-    server = FastMCP("unity-bump-forum-" + profile)
+    server = FastMCP("unity-bump-forum-" + profile, strict_input_validation=True)
     for function in PROFILE_TOOLS[profile]: server.tool(function)
     return server
 

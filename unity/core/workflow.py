@@ -84,9 +84,11 @@ def mask_source(source: 'str') -> 'str':
     return "".join(chars)
 
 
-_IDENT = r"(?:«[^»\n]+»|[\w\u0080-\uffff][\w\u0080-\uffff'.]*)"
+_PART = r"(?:«[^»\n]+»|[\w\u0080-\uffff][\w\u0080-\uffff']*)"
+_IDENT = rf"{_PART}(?:\.{_PART})*"
+MODIFIERS = r"(?:(?:public|meta|private|protected|noncomputable|unsafe|partial|local|scoped)\s+)*"
 _COMMAND = re.compile(
-    r"^\s*(?:@\[[^\n]*?\]\s*)*(?:(?:private|protected|noncomputable|unsafe|partial|local|scoped)\s+)*"
+    r"^\s*(?:@\[[^\n]*?\]\s*)*" + MODIFIERS +
     r"(?P<kind>theorem|lemma|def|abbrev|opaque|axiom|constant|instance|inductive|structure|class|example|"
     r"namespace|section|end|mutual|import|open|variable|universe|set_option|attribute|export|"
     r"syntax|macro_rules|macro|elab_rules|elab|notation|infixl|infixr|infix|prefix|postfix|initialize|#exit)"
@@ -164,7 +166,7 @@ def scan_sources(hooks, root: 'Path', files, *, limitation, initial, after_exit)
             kind, rest = match["kind"], match["rest"].strip()
             if kind == "import":
                 if exit_line is None or line < exit_line:
-                    imports.extend(re.findall(hooks._IDENT, rest))
+                    imports.extend(re.findall(hooks._IDENT, re.sub(r"^all\s+", "", rest)))
                 continue
             if kind in {"namespace", "section", "mutual"}:
                 name = re.match(hooks._IDENT, rest)

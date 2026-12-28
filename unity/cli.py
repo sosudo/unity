@@ -3,20 +3,28 @@
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
+from importlib import metadata
 from pathlib import Path
 
 import asyncclick as click
+import yaml
 
 from . import __version__, artifacts, autoformalize, bump, formalize, lake, optimize, prove, solve
-from .config import UNITY_DIRNAME, Paths, find_unity_dir, load_paths, load_roster, require_unity_dir
+from .config import (
+    UNITY_DIRNAME, Paths, copy_new_file, find_unity_dir, load_paths, load_roster, project_entry,
+    require_unity_dir, save_source, source_name,
+)
 from .core import command as _command_core
 from .core.spawn import budgeted_command
 from .forum import web
 from .interactive import run_interactive
-from .library import ensure_library, library_context, library_dir, library_subagents
+from .library import (
+    ensure_library, library_context, library_dir, library_subagents, removal_plan, restore_library, save_library,
+)
 from .orchestrator import (
     _preamble, build_mcp, critic_result, dispatch, load_prompt, mark_done, mark_phase, read_finalized,
     resume_point, review_identity, run_worktree_phase, stop_requested, toposort,
@@ -55,8 +63,10 @@ def _seed_default_metrics(metrics_dir: Path) -> None:
     metrics_dir.mkdir(parents=True, exist_ok=True)
     for src in _DEFAULT_METRICS.glob("*.md"):
         dest = metrics_dir / src.name
-        if not dest.exists():
-            shutil.copy2(src, dest)
+        try:
+            copy_new_file(src, dest)
+        except FileExistsError:
+            pass
 
 
 _AGENTS_TEMPLATE = """\
@@ -82,6 +92,20 @@ def _write_agents_yaml(path: Path) -> None:
     path.write_text(_AGENTS_TEMPLATE)
 
 
+def _check_init(unity: Path) -> None:
+    """Keep the configuration for saved runs. Reject redirected files before any write."""
+    for name in (".env", "agents.yaml", "UNITY.md", "forum", "logs", "artifacts", "metrics"):
+        path = project_entry(unity, "", name)
+        if path.exists() and path.is_dir() != (name in ("forum", "logs", "artifacts", "metrics")):
+            raise ValueError(f"Unexpected file type: {path}")
+    records = ("state.json", "dag.json", "critic.json", "finalized.json", "verify-input.json",
+               "bump", "bump-origin.json", "stop-requested")
+    if (any(os.path.lexists(unity / name) for name in records) or any(unity.glob("*-worktree.json"))
+            or any(p.is_symlink() or not p.is_dir() for p in (unity / "forum").rglob("*"))):
+        raise ValueError(f"Saved work exists in {unity}. Keep the configuration. "
+                         "Use unity <command> --continue or initialize a separate project.")
+
+
 async def run_init(root: Path) -> None:
     """Prepare .unity/ for the Lean project at `root`, then warm the build."""
     if not _is_lean_project(root):
@@ -90,8 +114,14 @@ async def run_init(root: Path) -> None:
         )
 
     unity = root / UNITY_DIRNAME
-    if unity.exists() and not click.confirm(f"{unity} exists — overwrite its config?", default=False):
-        raise click.Abort()
+    try:
+        _check_init(unity)
+        if unity.exists():
+            if not click.confirm(f"{unity} exists — overwrite .env, agents.yaml and UNITY.md?", default=False):
+                raise click.Abort()
+            _check_init(unity)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
     unity.mkdir(exist_ok=True)
     paths = Paths.from_unity_dir(unity)
@@ -131,11 +161,8 @@ async def init():
 @click.option("--math", is_flag=True, default=False, help="Include Mathlib.")
 async def new(project_name, version, math):
     """Create a new Lean project and initialize it as a Unity project."""
-    lake.new_project(project_name, math=math)
+    lake.new_project(project_name, math=math, version=version)
     project = Path.cwd() / project_name
-
-    if version != "latest":
-        (project / "lean-toolchain").write_text(f"leanprover/lean4:{version}\n")
 
     lake.ensure_initial_commit(project)
     await run_init(project)
@@ -172,22 +199,29 @@ def source():
 
 @source.command(name="add")
 @click.argument("path", type=click.Path(exists=True))
-async def source_add(path):
+@click.option("--replace", is_flag=True, help="Save the previous entry before replacement.")
+async def source_add(path, replace=False):
     """Copy a file or folder into .unity/source/."""
     src = Path(path)
-    dest = _source_dir() / src.name
-    if src.is_dir():
-        shutil.copytree(src, dest, dirs_exist_ok=True)
-    else:
-        shutil.copy2(src, dest)
-    click.echo(f"Added {dest}")
+    unity = require_unity_dir()
+    try:
+        name = source_name(unity, src)
+        restore = save_source(unity, name, src, replace=replace)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Added {unity / 'source' / name}")
+    if restore:
+        click.echo(f"To restore the previous entry, run {restore}")
 
 
 @source.command(name="remove")
 @click.argument("name")
 async def source_remove(name):
     """Remove a file or folder from .unity/source/."""
-    target = _source_dir() / Path(name).name
+    try:
+        target = project_entry(require_unity_dir(), "source", name)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     if not target.exists():
         raise click.ClickException(f"{target} not found in .unity/source/")
     if target.is_dir():
@@ -477,9 +511,130 @@ async def agent():
     await _run_session(_AGENT_SYSTEM)
 
 
+def _verification_versions():
+    """List the formats and inspection policies that this installation uses."""
+    def policy(contract):
+        try:
+            return contract.policy_hash()
+        except OSError:
+            return None
+
+    return {
+        "evidence": 1, "source_contracts": [2, 3], "fingerprints": [1, 2],
+        "prove_state": prove.prove_state.SCHEMA_VERSION, "solve_state": solve.solve_state.SCHEMA_VERSION,
+        "formalize_state": formalize.formalize_state.SCHEMA_VERSION,
+        "autoformalize_state": autoformalize.autoformalize_state.SCHEMA_VERSION,
+        "bump": bump.bump_tasks.SCHEMA, "optimize": optimize.optimize_tasks.SCHEMA,
+        "policies": {name: policy(contract) for name, contract in (
+            ("autoformalize", autoformalize.autoformalize_contract), ("formalize", formalize.formalize_contract),
+            ("solve", solve.solve_contract), ("bump", bump.bump_contract))},
+    }
+
+
+def _version_record():
+    """Report the code identity even if the installation has no Git directory."""
+    from .measure import _implementation
+
+    identity = _implementation()
+    release = __version__
+    try:
+        dist = metadata.distribution("unity")
+        if Path(dist.locate_file("unity")).resolve() == Path(__file__).parent.resolve():
+            release = dist.version or release
+            if not identity["revision"]:
+                direct = json.loads(dist.read_text("direct_url.json") or "{}")
+                revision = direct.get("vcs_info", {}).get("commit_id")
+                if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+                    identity["revision"] = revision
+    except (metadata.PackageNotFoundError, OSError, ValueError, AttributeError, TypeError):
+        pass
+    return dict(version=release, **identity, verification=_verification_versions())
+
+
+def _toolchain_status(root):
+    """Check local Lean and Lake versions without asking Elan to install a toolchain."""
+    result = {"requested": None, "status": "unknown"}
+    try:
+        requested = bump.bump_dependencies.normalize_version((root / "lean-toolchain").read_text().strip())
+        result["requested"] = requested
+        selected = os.getenv("ELAN_TOOLCHAIN") or requested
+        selected = bump.bump_dependencies.normalize_version(selected)
+        result["selected"] = selected
+        if selected != requested:
+            result["status"] = "override differs from project"
+        for tool in ("lean", "lake"):
+            path = bump.bump_setup._actual_executable(tool, selected)
+            if path.is_relative_to(root.resolve()):
+                return result
+            check = subprocess.run([str(path), "--version"], cwd=path.parent, capture_output=True,
+                                   text=True, timeout=5, check=True)
+            result[tool] = check.stdout.strip()[:300]
+        release = requested.split(":")[-1]
+        if selected == requested and release.startswith("v"):
+            exact = rf"(?<![\w.]){re.escape(release[1:])}(?![\w.-])"
+            result["status"] = ("match" if all(re.search(exact, result[t]) for t in ("lean", "lake"))
+                                else "version mismatch")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return result
+
+
+def _diagnostics(paths):
+    """Check local tools and project records. Do not send requests to providers."""
+    from .core import validation
+
+    root = paths.project_root
+    issues = []
+    agents = []
+    try:
+        for agent in load_roster(paths.agents_yaml, use_learned_strength=False).agents:
+            if not isinstance(agent.model, str) or not agent.model.strip():
+                raise ValueError("Use a model name in agents.yaml.")
+            agents.append(dict(name=agent.name, model=agent.model, backend=agent.backend,
+                               primary=agent.is_primary, custom_endpoint=bool(agent.base_url),
+                               interactive=agent.backend in {"claude_code", "codex"}))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, yaml.YAMLError):
+        agents.clear()
+        issues.append("Check agents.yaml and its environment variables.")
+    if not _is_lean_project(root):
+        issues.append("The Lake project file is missing.")
+    for name in ("state.json", "dag.json", "critic.json", "finalized.json"):
+        file = paths.unity / name
+        if file.exists() or file.is_symlink():
+            try:
+                validation._record(file)
+            except (ValueError, OSError):
+                issues.append(f"Check {name}. Unity could not read a JSON object.")
+    try:
+        listing = subprocess.run(["git", "worktree", "list", "--porcelain", "-z"], cwd=root,
+                                 text=True, capture_output=True, check=True, timeout=5).stdout
+        registered = {Path(field[9:]) for field in listing.split("\0") if field.startswith("worktree ")}
+        workers = root / ".worktrees"
+        if root not in registered:
+            issues.append("The project root has no matching Git worktree.")
+        if workers.is_symlink():
+            issues.append("The worktree directory is a symbolic link.")
+        else:
+            actual = set(workers.iterdir()) if workers.exists() else set()
+            for path in sorted(actual ^ {p for p in registered if p.parent == workers}):
+                issues.append(f"Check the Git registration and files for {path.name}.")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        issues.append("Unity could not check the Git worktrees.")
+    tools = {name: bool(shutil.which(name)) for name in ("git", "elan", "lean", "lake", "uv", "uvx",
+                                                          "lean-lsp-mcp", "claude", "codex", "agy")}
+    inspectors = {p.name: p.is_file() for p in (Path(__file__).parent / name for name in
+                  ("prove_contract.lean", "source_contract.lean", "project_contract.lean", "blueprint_extract.lean"))}
+    return dict(unity=_version_record(), agents=agents, providers_contacted=False, tools=tools,
+                inspectors=inspectors, toolchain=_toolchain_status(root), workspace_issues=issues)
+
+
 @click.command(name="doctor")
-async def doctor():
-    """Run an interactive resolver session via the primary agent."""
+@click.option("--check-only", is_flag=True, help="Show local checks without starting an agent.")
+async def doctor(check_only):
+    """Check the local configuration and start the primary agent for diagnosis."""
+    click.echo(json.dumps(_diagnostics(load_paths()), indent=2))
+    if check_only:
+        return
     await _run_session(_DOCTOR_SYSTEM)
 
 
@@ -493,40 +648,16 @@ async def capture(command):
     if not command:
         raise click.UsageError("missing command after 'unity capture --'")
     paths = load_paths()
-    source = shlex.join(command)
-    try:
-        completed = subprocess.run(
-            list(command),
-            cwd=paths.project_root,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-        )
-        sections = []
-        if completed.stdout:
-            sections.append(completed.stdout.rstrip("\n"))
-        if completed.stderr:
-            sections.append(completed.stderr.rstrip("\n"))
-        output = "\n".join(sections)
-        code = completed.returncode
-    except OSError as exc:
-        output = f"could not execute {command[0]}: {exc}"
-        code = 127
-
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        try:
+            code = subprocess.run(list(command), cwd=paths.project_root, stdout=stdout, stderr=stderr,
+                                  check=False).returncode
+        except OSError as exc:
+            stderr.write(f"could not execute command: {exc.strerror or type(exc).__name__}".encode())
+            code = 127
+        output = artifacts.compact_capture(paths.artifacts, stdout, stderr, code)
     if output:
-        compacted = artifacts.compact_text(
-            paths.artifacts,
-            output,
-            kind="command_output",
-            producer=os.getenv("UNITY_AGENT_NAME", ""),
-            source=source,
-            metadata={"exit_code": code, "argv": list(command)},
-        )
-        if isinstance(compacted, dict):
-            click.echo(artifacts.format_compacted(compacted, exit_code=code))
-        else:
-            click.echo(compacted)
+        click.echo(artifacts.format_compacted(output, exit_code=code))
     elif code:
         click.echo(f"Command exited {code} with no output.")
     if code:
@@ -556,7 +687,12 @@ def _metrics_dir() -> Path:
 
 
 def _metric_path(name: str) -> Path:
-    return _metrics_dir() / f"{Path(name).name.lower()}.md"
+    try:
+        path = project_entry(require_unity_dir(), "metrics", f"{name.lower()}.md")
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    path.parent.mkdir(exist_ok=True)
+    return path
 
 
 @click.group(name="metric")
@@ -575,13 +711,18 @@ async def metric_add(name):
     examples = await click.prompt("Examples (optional)", default="")
     score = await click.prompt("Score function — a file in .unity/metrics/ (optional)", default="")
     metric_fn = await click.prompt("Metric function — a file in .unity/metrics/ (optional)", default="")
-    path.write_text(_TEMPLATE.format(
+    content = _TEMPLATE.format(
         name=name,
         prompt=prompt,
         examples=examples or "(none)",
         score=score or "(none)",
         metric=metric_fn or "(none)",
-    ))
+    )
+    try:
+        with _metric_path(name).open("x") as dest:
+            dest.write(content)
+    except OSError as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"Created {path}")
 
 
@@ -596,7 +737,7 @@ async def modify(name):
     if edited is None:
         click.echo("No changes.")
     else:
-        path.write_text(edited)
+        _metric_path(name).write_text(edited)
         click.echo(f"Updated {path}")
 
 
@@ -616,8 +757,18 @@ async def metric_remove(name):
 async def move(file):
     """Move a file into .unity/metrics/ (e.g. a score or metric function to reference by name)."""
     src = Path(file)
-    dest = _metrics_dir() / src.name
-    shutil.move(str(src), str(dest))
+    if src.name.casefold() == ".active":
+        raise click.ClickException("Unity reserves .active for the metric selection.")
+    try:
+        unity = require_unity_dir()
+        if any(src.resolve().is_relative_to(unity / area) for area in ("source", "source-backups")):
+            raise ValueError("Keep the project source and recovery copies in place.")
+        dest = project_entry(unity, "metrics", src.name)
+        dest.parent.mkdir(exist_ok=True)
+        copy_new_file(src, dest)
+        src.unlink()
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
     click.echo(f"Moved {dest}")
 
 
@@ -640,9 +791,6 @@ async def metric_help(ctx):
     click.echo(ctx.parent.get_help())
 
 
-_FRONTMATTER = re.compile(r"^---\n.*?name:", re.DOTALL)
-
-
 @click.command(name="help")
 @click.pass_context
 async def help(ctx):
@@ -656,67 +804,132 @@ async def help(ctx):
         text = (group.commands[name].help or "").strip()
         desc = text.splitlines()[0] if text else ""
         click.echo(f"  {name:<{width}}  {desc}")
+    click.echo("""
+Acceptance and limits
+  prove          Lean checks the selected targets and protected definitions. Check the target list.
+  bump           Target builds and migration review must pass. Check downstream projects separately.
+  autoformalize  Unity checks source coverage, reviewed statements and proofs. Check unlabeled claims.
+  formalize      Unity also checks the project baseline. Review the scope of protected declarations.
+  solve          Unity checks the accepted paper and Lean result. Informal review can miss errors.
+  optimize       Unity checks the selected metric and the final result. Other metrics can get worse.
+  create         The build and primary review must pass. Test downstream uses separately.
+  verify         Check the evidence level for each property. A build alone cannot verify an executable.
+
+Recovery
+  Use the same command with --continue in the original project. Keep the saved inputs.
+  For prove, inspect refs/unity/recovery/ and .unity/prove-workspaces/.
+  For bump and optimize, inspect the saved task and build reports before a retry.
+  For solve, formalize and autoformalize, check the source and review records.
+  For create and verify, check the primary agent's merge and the saved review.
+  If recovery stops, keep the files. Run unity doctor --check-only before cleanup.
+  Use unity reset --restore ID to recover saved library entries.""")
 
 
 @click.command(name="version")
-async def version():
-    """Show the Unity version."""
-    click.echo(__version__)
+@click.option("--json", "as_json", is_flag=True, help="Print the version and verification data as JSON.")
+async def version(as_json):
+    """Show the Unity version, revision and verification formats."""
+    record = _version_record()
+    if as_json:
+        click.echo(json.dumps(record, sort_keys=True))
+        return
+    click.echo(record["version"])
+    click.echo(f"Git revision  {record['revision'] or 'unknown'}")
+    click.echo(f"Implementation SHA-256  {record['files_sha256'] or 'unknown'}")
+    click.echo("Verification formats and policy hashes")
+    click.echo(json.dumps(record["verification"], indent=2))
 
 
 @click.command(name="update")
 async def update():
     """Fetch the latest version of Unity and update."""
-    if subprocess.run(["uv", "tool", "upgrade", "unity"]).returncode != 0:
-        raise click.ClickException("update failed")
+    before = _version_record()
+    try:
+        if subprocess.run(["uv", "tool", "upgrade", "unity"]).returncode != 0:
+            raise click.ClickException("update failed")
+    except OSError as exc:
+        raise click.ClickException("Cannot start uv. Check the uv installation and PATH.") from exc
+    # Read the installed package in a new interpreter. The current modules are still in memory.
+    try:
+        result = subprocess.run([sys.executable, "-I", "-c",
+                                 "import json; from unity.cli import _version_record; print(json.dumps(_version_record()))"],
+                                text=True, capture_output=True, check=True, timeout=30)
+        after = json.loads(result.stdout)
+        for record in (before, after):
+            policies = record["verification"]["policies"]
+            if (not record["files_sha256"] or not isinstance(policies, dict) or not policies
+                    or not all(policies.values())):
+                raise ValueError("Missing verification data")
+        changed = [key for key in ("files_sha256", "verification")
+                   if after[key] != before[key]]
+        click.echo(f"Unity {before['version']} -> {after['version']}")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        click.echo("Update finished. Compatibility is unknown. Run unity version and check saved results again.")
+        return
+    if changed:
+        click.echo(f"Changed verification inputs ({', '.join(changed)}). Check saved verification records again.")
+    else:
+        click.echo("The implementation and verification formats are unchanged.")
 
 
 @click.command(name="uninstall")
 async def uninstall():
     """Uninstall Unity."""
+    click.echo("The uninstall keeps project files, .unity directories, .worktrees, "
+               "the learned library and its backups under ~/.unity/.")
     if not click.confirm("Uninstall unity (uv tool uninstall unity)?", default=False):
         raise click.Abort()
-    if subprocess.run(["uv", "tool", "uninstall", "unity"]).returncode != 0:
-        raise click.ClickException("uninstall failed")
+    try:
+        if subprocess.run(["uv", "tool", "uninstall", "unity"]).returncode != 0:
+            raise click.ClickException("uninstall failed")
+    except OSError as exc:
+        raise click.ClickException("Cannot start uv. Check the uv installation and PATH.") from exc
+
+
+def _clean_library(*, full=False, restore=None):
+    """Show the complete removal list. Check a recovery copy before removal."""
+    lib = library_dir()
+    try:
+        if restore is not None:
+            restore_library(lib, restore)
+            click.echo(f"Restored {lib} from {restore}. The backup remains available.")
+            return
+        plan = removal_plan(lib, full)
+        if plan:
+            click.echo(f"Entries to remove from {lib}")
+            for name in plan:
+                click.echo(f"  {name}")
+            if not click.confirm("Save a recovery copy and remove these entries?", default=False):
+                raise click.Abort()
+            if removal_plan(lib, full) != plan:
+                raise ValueError("The removal list changed. Check the list again.")
+            backup = save_library(lib, plan)
+            click.echo(f"Saved {backup}. To restore the entries, run unity reset --restore {backup.name}")
+            if removal_plan(lib, full) != plan:
+                raise ValueError("The library changed. Check the list again.")
+            for name, digest in reversed(plan.items()):
+                path = lib / name
+                if digest:
+                    path.unlink()
+                else:
+                    path.rmdir()
+        ensure_library()
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Library reset: {lib}" if full else f"Cleaned {len(plan)} entr{'y' if len(plan) == 1 else 'ies'} from {lib}")
 
 
 @click.command(name="reset")
-async def reset():
-    """Remove all Unity subagents and skills (restore the global library to a clean slate)."""
-    lib = library_dir()
-    if lib.exists() and not click.confirm(f"Wipe {lib} (all learned tactics/lemmas/subagents/skills)?",
-                                          default=False):
-        raise click.Abort()
-    if lib.exists():
-        shutil.rmtree(lib)
-    ensure_library()
-    click.echo(f"Library reset: {lib}")
+@click.option("--restore", metavar="ID", help="Restore the backup from clean or reset. Keep other entries.")
+async def reset(restore=None):
+    """Reset the learned library or restore entries from a recovery copy."""
+    _clean_library(full=True, restore=restore)
 
 
 @click.command(name="clean")
 async def clean():
     """Remove unused Unity subagents and skills (empty or malformed library entries)."""
-    lib = ensure_library()
-    removed = []
-
-    for md in lib.rglob("*.md"):
-        if md.stat().st_size == 0:
-            md.unlink()
-            removed.append(md)
-    # subagents need valid frontmatter with a name to be loadable
-    for md in (lib / "subagents").glob("*.md"):
-        if not _FRONTMATTER.match(md.read_text(errors="replace")):
-            md.unlink()
-            removed.append(md)
-    # skill dirs without a SKILL.md are dead weight
-    for d in (lib / "skills").iterdir():
-        if d.is_dir() and not (d / "SKILL.md").is_file():
-            shutil.rmtree(d)
-            removed.append(d)
-
-    for p in removed:
-        click.echo(f"removed {p.relative_to(lib)}")
-    click.echo(f"Cleaned {len(removed)} entr{'y' if len(removed) == 1 else 'ies'} from {lib}")
+    _clean_library()
 
 
 def _solve_shared_paths(paths) -> tuple[Path, Path]:

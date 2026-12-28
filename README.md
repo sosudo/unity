@@ -403,16 +403,55 @@ again before it marks the run complete.
 | `unity verify` | `--targets <scope>`, `--continue` | program verification: model code from `.unity/source/`, prove properties |
 | `unity bump [version]` | `--dependency NAME=REV`, `--project-scope build\|all`, `--module NAME`, `--lake-option=-Kkey=value`, `--continue` | compiler-driven migration to an exact Lean version; version is required for a fresh run |
 | `unity optimize <metric>` | `--targets <scope>`, `--continue` | improve Lean code w.r.t. a metric (`length`, `modularity`, ...) |
-| `unity agent` / `unity doctor` | — | interactive session / interactive resolver with the primary agent |
+| `unity new <project>` / `unity init` | `new` accepts `--version` and `--math` | Select Lean before project creation or initialize an existing project. |
+| `unity agent` / `unity doctor` | `doctor` accepts `--check-only` | Start the primary agent or check the local installation. |
+| `unity capture -- <command>` | — | Save large output in `.unity/artifacts/`. |
+| `unity version` / `unity help` | `version` accepts `--json` | Show the revision and verification formats or show command limits and recovery steps. |
 | `unity serve` | `--port <n>` (default 8080) | **the control center** (see Quick start) |
 | `unity mcp <server> <tool> [json]` | — | call any agent MCP tool from the shell (e.g. `unity mcp unity-forum forum_stats '{}'`) |
-| `unity source add <path>` / `remove <name>` / `list` | — | manage source material in `.unity/source/` |
+| `unity source add <path>` / `remove <name>` / `list` | `add` accepts `--replace` | manage source material in `.unity/source/` |
 | `unity metric add\|modify\|remove <name>` / `move <file>` / `list` | — | manage optimization metrics in `.unity/metrics/` |
-| `unity reset` / `unity clean` | — | wipe / prune the global library (`~/.unity/library/`) |
+| `unity reset` / `unity clean` | `reset` accepts `--restore ID` | List and back up the global library or its malformed entries before removal. |
 | `unity complete` | — | remove Unity artifacts from a finished project |
 | `unity update` / `unity uninstall` | — | manage the installation |
 
-`--targets` narrows a run's scope (default: everything in scope). For `prove`, pass exact unresolved declaration names or Lean file paths, separated by commas or newlines; its target DAG is extracted mechanically rather than interpreted by a model. `--continue` re-orients from the previous run's state before continuing — the web UI sets it automatically when prior state exists. Except for `formalize`, fresh (non-`--continue`) runs start with a bootstrap step that adds LeanArchitect when a toolchain-matching release exists. Formalize keeps the existing project's dependencies and configuration unchanged.
+`--targets` narrows a run's scope (default: everything in scope). For `prove`, pass exact unresolved declaration names or Lean file paths, separated by commas or newlines; its target DAG is extracted mechanically rather than interpreted by a model. `--continue` re-orients from the previous run's state before continuing. The dashboard selects the saved run for this command. Open the run dialog again if the checkpoint changes. Except for `formalize`, fresh (non-`--continue`) runs start with a bootstrap step that adds LeanArchitect when a toolchain-matching release exists. Formalize keeps the existing project's dependencies and configuration unchanged.
+
+### Local checks and recovery
+
+Use `unity doctor --check-only` to inspect the roster, toolchain, Git worktrees,
+project records and verification tools without a provider call. Interactive
+sessions require a Claude Code or Codex primary agent. Automated Codex
+sessions deny requests for additional permissions. A confirmed quota limit
+stops the run. Check the account before you continue. A provider failure
+does not count as a failed mathematical attempt. The run log distinguishes
+empty success from an invalid response.
+
+Keep a project with saved work intact. Use `unity <command> --continue`
+to resume it. Unity stops incompatible initialization. The source names
+`SPEC.md`, `PROOF.tex` and `drafts/` are for generated files. Use
+`unity source add <path> --replace` to replace a supplied entry. Unity saves
+the old entry under `.unity/source-backups/` and prints a recovery command.
+Replacement of a folder removes obsolete entries from the active copy.
+Metric moves require a new destination. Optimize records the metric version
+in `metric_sha256`.
+
+Check the removal list before you confirm `unity clean` or `unity reset`.
+Use `unity reset --restore ID` with the printed ID. Unity checks the copy
+under `~/.unity/library-backups/` and stops if a destination has different
+content. The copy remains available. Uninstall keeps project and library data.
+After an update, check saved results again if the verification inputs changed
+or compatibility is unknown.
+
+Use the original JSON types for Unity tool arguments. For example, send an
+integer offset as `1`. Unity rejects `true` and `"1"` for that argument.
+Capture records omit command arguments. Captured output can still contain
+sensitive text if the command prints it.
+
+The dashboard uses compiled declarations for the main tree when the local
+build files are current. It marks a text scan as provisional. Bump and
+Optimize use source ranges to assign work. Their existing build and review
+checks still apply.
 
 ## Run measurements
 

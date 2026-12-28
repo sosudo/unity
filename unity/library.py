@@ -1,8 +1,11 @@
 """Read the shared Unity library for agent instructions and subagent definitions."""
 
+import json
 import re
+import tempfile
 from pathlib import Path
 
+from .config import copy_new_file, file_inventory
 from .core import trial
 
 _DEFAULT_TOOLS = "Read,Write,Edit,Bash,Glob,Grep,WebSearch,WebFetch,Agent,Skill"
@@ -22,6 +25,77 @@ def ensure_library() -> Path:
     for sub in SUBDIRS:
         (lib / sub).mkdir(parents=True, exist_ok=True)
     return lib
+
+
+def _backup_dir(lib: Path) -> Path:
+    store = lib.parent / "library-backups"
+    for path in (lib.parent, store, lib):
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError(f"Expected a separate folder: {path}")
+    return store
+
+
+def removal_plan(lib: Path, reset: bool) -> dict[str, str]:
+    """Include each file in a removed skill. Keep all valid entries during clean."""
+    _backup_dir(lib)
+    entries = file_inventory(lib)
+    if reset:
+        return entries
+    removed = set()
+    for name, digest in entries.items():
+        path = lib / name
+        if digest and path.suffix == ".md" and (
+            path.stat().st_size == 0 or (path.parent == lib / "subagents" and
+            not re.match(r"^---\n.*?name:", path.read_text(errors="replace"), re.DOTALL))
+        ):
+            removed.add(name)
+        if not digest and path.parent == lib / "skills":
+            skill = path / "SKILL.md"
+            if not skill.is_file() or not skill.stat().st_size:
+                removed.add(name)
+    return {n: d for n, d in entries.items() if n in removed or any(p.as_posix() in removed for p in Path(n).parents)}
+
+
+def _copy_entries(entries: dict[str, str], src: Path, dest: Path) -> None:
+    """Create new files only. Keep the originals if a copy fails."""
+    for name, digest in entries.items():
+        target = dest / name
+        if digest:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            copy_new_file(src / name, target)
+        else:
+            target.mkdir(parents=True, exist_ok=True)
+
+
+def save_library(lib: Path, entries: dict[str, str]) -> Path:
+    """Make a separate copy of the removal list and check its contents."""
+    store = _backup_dir(lib)
+    store.mkdir(exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix="unity-", dir=store))
+    _copy_entries(entries, lib, backup / "library")
+    inventory = file_inventory(backup / "library")
+    if any(inventory.get(name) != digest for name, digest in entries.items()):
+        raise ValueError("The library changed. The original files remain in place.")
+    (backup / "inventory.json").write_text(json.dumps(inventory))
+    return backup
+
+
+def restore_library(lib: Path, identifier: str) -> None:
+    """Verify the full backup and all destinations before the first write."""
+    if not re.fullmatch(r"unity-[A-Za-z0-9_-]+", identifier):
+        raise ValueError("Specify the backup ID from clean or reset.")
+    backup = _backup_dir(lib) / identifier
+    manifest = backup / "inventory.json"
+    if backup.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        raise ValueError(f"Unknown library backup: {identifier}")
+    saved = file_inventory(backup / "library")
+    if not saved or saved != json.loads(manifest.read_text()):
+        raise ValueError(f"The library backup changed: {identifier}")
+    current = file_inventory(lib)
+    for name, digest in saved.items():
+        if name in current and current[name] != digest:
+            raise ValueError(f"Restore would replace {lib / name}. Move it first.")
+    _copy_entries({name: d for name, d in saved.items() if name not in current}, backup / "library", lib)
 
 
 # ── Autostrength ────────────────────────────────────────────────────────────────

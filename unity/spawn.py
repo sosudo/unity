@@ -162,7 +162,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                         own_process_group: bool = False,
                         mcp_profile: str = "prove",
                         execution_policy: ExecutionPolicy | None = None) -> str | None:
-    from openai_codex import AsyncCodex, CodexConfig, Sandbox
+    from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 
     prove_effort = None
     if execution_policy is None and mcp_profile == "prove" and env_overrides is not None:
@@ -231,7 +231,8 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
             # authenticate via the provider's env_key (CODEX_API_KEY in runtime._agent_env).
             if agent.api_key and not agent.base_url:
                 await codex.login_api_key(agent.api_key)
-            thread_options = prepared["thread_options"] if execution_policy else {}
+            thread_options = dict(prepared["thread_options"]) if execution_policy else {}
+            thread_options["approval_mode"] = ApprovalMode.deny_all
             thread = await codex.thread_start(
                 model=agent.model,
                 model_provider=provider,
@@ -295,11 +296,8 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                 # handle.run() and handle.stream() are competing consumers of one notification
                 # queue — using both (in any order) starves one and hangs. Consume ONLY the
                 # stream and assemble the final response from agentMessage items ourselves.
-                usage = None
-                successful = False
-                failed = False
+                result = _spawn_core.CodexTurn()
                 stopped = False
-                failure_detail = ""
                 notifications = (runtime._codex_notifications(handle, codex, idle_timeout, stream_started, pid_file)
                                  if execution_policy else _codex_notifications(handle, codex, idle_timeout, stream_started))
                 async for note in notifications:
@@ -308,51 +306,32 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                         stopped = True
                         _console.print(f"[yellow]{_ts()} \\[{agent.name}] safe stop — ending turn[/yellow]")
                         break
-                    method = getattr(note, "method", "") or ""
-                    payload = getattr(note, "payload", None)
-                    if method == "turn/completed":
-                        turn_finished.set()
-                    if method in {"error", "turn/failed", "turn/completed"}:
-                        successful, failed, failure_detail = codex_outcome(method, payload, failure_detail)
-                    if method == "item/completed":
-                        root = getattr(getattr(payload, "item", None), "root", None)
-                        if getattr(root, "type", "") == "agentMessage":
-                            final = getattr(root, "text", None) or final
-                    elif method == "thread/tokenUsage/updated":
-                        total = getattr(getattr(payload, "token_usage", None), "total", None)
-                        if total is not None:
-                            usage = {k: getattr(total, k) for k in
-                                     ("input_tokens", "cached_input_tokens", "output_tokens",
-                                      "reasoning_output_tokens", "total_tokens") if hasattr(total, k)}
-                            meter.sample(usage=usage, turns=turns)
-                thread_usage = usage if usage is not None else thread_usage
+                    result.update(note, turn_finished, meter, turns)
+                final = result.final
+                if result.usage is not None:
+                    thread_usage = result.usage
                 runtime._last_run_stats[agent.name] = {"cost_usd": None, "usage": thread_usage}
                 if execution_policy is None:
-                    if failed and not runtime._stop_requested(cwd) and not (interrupt_event and interrupt_event.is_set()):
-                        raise FailedTurn("Codex turn failed: " + failure_detail)
-                    _spawn_core.require_review_success("Codex", successful)
-                    meter.finish(codex_status(interrupt_event, stopped=stopped or failed, successful=successful))
+                    if stopped or runtime._stop_requested(cwd) or (interrupt_event and interrupt_event.is_set()):
+                        meter.finish(codex_status(interrupt_event, stopped=True))
+                    else:
+                        result.require_success()
+                        meter.finish("success", output=final)
                     return final
                 if interrupt_task is not None:
                     interrupt_task.cancel()
                     await asyncio.gather(interrupt_task, return_exceptions=True)
                     interrupt_task = None
-                if (runtime._stop_requested(cwd)
-                        or (interrupt_event is not None and interrupt_event.is_set())):
+                if stopped or runtime._stop_requested(cwd) or (interrupt_event and interrupt_event.is_set()):
                     meter.finish(codex_status(interrupt_event, stopped=True))
                     return final
-                if not successful:
-                    # Codex can report provider errors as a terminal notification
-                    # rather than raising from the stream. Route those through
-                    # the same inherited transport retry cap and backoff.
-                    raise RuntimeError("Codex turn did not complete successfully"
-                                       + (": " + failure_detail if failure_detail else ""))
+                result.require_success(RuntimeError)
                 if on_normal_completion is None:
-                    meter.finish("success")
+                    meter.finish("success", output=final)
                     return final
                 next_prompt = await runtime._completion_feedback(on_normal_completion, final, cwd)
                 if not next_prompt:
-                    meter.finish("success")
+                    meter.finish("success", output=final)
                     return final
         except (asyncio.CancelledError, ProviderLimit, FailedTurn):
             raise
@@ -369,7 +348,7 @@ async def codex_spawner(agent: Agent, system_prompt: str, prompt: str, cwd: Path
                 return final
             if runtime._give_up(e, attempt):
                 raise
-            meter.finish(measure.status(e))
+            meter.failure(e)
             wait = runtime._retry_sleep(e)
             runtime._log(agent.name, f"API Error ({e}), retrying in {int(wait)}s...")
             await asyncio.sleep(wait)
@@ -483,7 +462,8 @@ async def spawn(agent: Agent, system_prompt: str, prompt: str, cwd: Path,
             kwargs["mcp_profile"] = mcp_profile
         elif agent.backend == "antigravity":
             kwargs["mcp_profile"] = mcp_profile
-        with measure.call(agent, log_context):
+        runtime = execution_policy.hooks if execution_policy else _hooks
+        with measure.call(agent, log_context, stats=runtime._last_run_stats):
             return await backend(agent, trial.prompt(system_prompt), trial.prompt(prompt), cwd, mcp_servers, **kwargs)
     except BaseException as exc:
         cleanup_failed = bool(execution_policy is not None and

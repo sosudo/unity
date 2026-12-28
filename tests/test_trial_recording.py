@@ -334,6 +334,7 @@ class TrialTests(unittest.IsolatedAsyncioTestCase):
                 await spawn.spawn(*args)
                 self.assertEqual(launch.await_args.args[1:3], (expected, expected))
                 hooks = AsyncMock()
+                hooks._last_run_stats = {}
                 hooks._stop_requested = lambda cwd: False
                 hooks._write_run_log = lambda *args: None
                 await core_spawn.spawn(hooks, None, None, "bump", *args)

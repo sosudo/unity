@@ -103,8 +103,8 @@ class _Handle:
                 item=SimpleNamespace(root=SimpleNamespace(type='agentMessage', text='repaired'))))
         yield SimpleNamespace(method='turn/completed', payload=SimpleNamespace(
             turn=SimpleNamespace(status=self.client.outcome,
-                                 error=SimpleNamespace(message=(None if self.client.outcome == 'completed'
-                                                               else '429 fixture failure')))))
+                                 error=None if self.client.outcome == 'completed' else SimpleNamespace(
+                                     message='429 fixture failure'))))
 
 
 class _Client:
@@ -188,7 +188,7 @@ class OptimizeSpawnCleanupTests(unittest.IsolatedAsyncioTestCase):
         sdk = SimpleNamespace(AsyncCodex=self.client_factory,
             CodexConfig=lambda **kwargs: SimpleNamespace(**kwargs),
             Sandbox=SimpleNamespace(workspace_write='workspace', full_access='full'))
-        self.stack.enter_context(patch.dict(sys.modules, {'openai_codex': sdk}))
+        self.stack.enter_context(patch.multiple("openai_codex", **vars(sdk)))
         self.stack.enter_context(patch.dict(os.environ, {'MAX_ATTEMPTS': '2'}))
         for name, value in (('_worktree_write_roots', ()), ('_write_codex_config', None),
                             ('_write_codex_agents', None), ('_agent_env', {}),

@@ -103,9 +103,9 @@ class _Handle:
                 item=SimpleNamespace(root=SimpleNamespace(type='agentMessage', text='repaired'))))
         yield SimpleNamespace(method='turn/completed', payload=SimpleNamespace(
             turn=SimpleNamespace(status=self.client.outcome,
-                                 error=SimpleNamespace(message=(None if self.client.outcome == 'completed'
-                                      else 'Selected model is at capacity. Please try a different model.'
-                                      if self.client.outcome == 'capacity' else '429 fixture failure')))))
+                                 error=None if self.client.outcome == 'completed' else SimpleNamespace(
+                                      message='Selected model is at capacity. Please try a different model.'
+                                      if self.client.outcome == 'capacity' else '429 fixture failure'))))
 
 
 class _Client:
@@ -166,7 +166,7 @@ class _Client:
 @unittest.skipUnless(os.name == 'posix', 'owned process groups are POSIX-only')
 class BumpSpawnCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        # Load the legacy runtime fixture before patch.dict(sys.modules).
+        # Load the legacy runtime fixture before we replace the SDK calls.
         # Otherwise restoring that mapping unloads beartype modules but leaves
         # its global import hook installed, contaminating the following test.
         import test_bump_manifest_runtime
@@ -193,7 +193,7 @@ class BumpSpawnCleanupTests(unittest.IsolatedAsyncioTestCase):
         sdk = SimpleNamespace(AsyncCodex=self.client_factory,
             CodexConfig=lambda **kwargs: SimpleNamespace(**kwargs),
             Sandbox=SimpleNamespace(workspace_write='workspace', full_access='full'))
-        self.stack.enter_context(patch.dict(sys.modules, {'openai_codex': sdk}))
+        self.stack.enter_context(patch.multiple("openai_codex", **vars(sdk)))
         self.stack.enter_context(patch.dict(os.environ, {'MAX_ATTEMPTS': '2'}))
         for name, value in (('_worktree_write_roots', ()), ('_write_codex_config', None),
                             ('_write_codex_agents', None), ('_agent_env', {}),

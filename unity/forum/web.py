@@ -20,6 +20,7 @@ from ..blueprint import (
     scan_blueprint as _scan_blueprint_shared,
     source_stamp as _source_stamp_shared,
 )
+from ..config import project_entry, save_source
 from ..prove import prove_state
 from ..solve import solve_state
 
@@ -2140,6 +2141,7 @@ def _safe_unity_path(rel: str) -> Path:
 
 
 def _forum_nonempty() -> bool:
+    """Report discussion history. Do not use posts to select a run."""
     if _bump_command() and _bump_history_exists():
         return True
     if _formalize_command() and _formalize_history_exists():
@@ -2153,6 +2155,69 @@ def _forum_nonempty() -> bool:
         except Exception:
             continue
     return False
+
+
+def _saved_run(command: str) -> dict | None:
+    """Identify the saved command and project. Keep unreadable history separate from a new run."""
+    from ..core import integration, validation
+
+    unity = ROOT_DIR.resolve()
+    forum = unity / "forum"
+    marker = {}
+    owner = {}
+    try:
+        if command in {"create", "verify", "prove"}:
+            path = unity / "state.json"
+            if path.exists() or path.is_symlink():
+                marker = validation._record(path)
+                if marker.get("command") != command:
+                    marker = {}
+                elif not isinstance(marker.get("phase"), str) or not marker["phase"]:
+                    raise ValueError
+            if command in {"create", "verify"}:
+                if not marker:
+                    return None
+                path = unity / ("verify-input.json" if command == "verify" else "create-approval.json")
+            else:
+                path = forum / "prove-state.json"
+        elif command == "bump":
+            pointer = unity / "bump/active.json"
+            if pointer.exists() or pointer.is_symlink():
+                owner = validation._record(pointer)
+                unity = _bump_unity().resolve()
+            path = unity / "forum/bump/bump-workflow.json"
+            if not path.exists() and not path.is_symlink():
+                path = path.with_name("bump-state.json")
+        elif command == "solve":
+            path = forum / "solve-state.json"
+        elif command == "optimize":
+            path = forum / "optimize/optimize-workflow.json"
+        else:
+            path = forum / command / f"{command}-state.json"
+
+        if path.exists() or path.is_symlink():
+            state = validation._record(path)
+            if (not state or state.get("pipeline", command) != command
+                    or state.get("command", command) != command
+                    or state.get("root", str(unity.parent)) != str(unity.parent)):
+                raise ValueError
+            if command == "prove" and not isinstance(state.get("declarations"), dict):
+                raise ValueError
+            if command not in {"create", "verify", "prove"}:
+                run_id = state.get("run_id")
+                if (not isinstance(run_id, str) or not run_id.strip()
+                        or owner and run_id != owner["run_id"]):
+                    raise ValueError
+        elif marker or owner:
+            state = {}
+        else:
+            return None
+        saved = {"id": integration.digest([str(unity), command, owner, marker, state])}
+        if command == "optimize":
+            saved.update(metric=state.get("metric", {}).get("name"), targets=state.get("scope", {}).get("targets"))
+        return saved
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        return {"id": None}
 
 
 def _active_metric() -> str:
@@ -2207,6 +2272,7 @@ def api_project():
             "continue": _forum_nonempty(),
             "formalize_continue": _formalize_history_exists(),
             "bump_continue": _bump_history_exists(),
+            "continuations": {cmd: _saved_run(cmd) for cmd in _COMMANDS},
             "has_dag": compiler is not None or dag.exists(), "chunks": chunk_ids,
             "active_metric": _active_metric(),
             "commands": _COMMANDS,
@@ -2306,19 +2372,19 @@ def api_agents_convert(payload: dict = Body(...)):
 
 @app.get("/api/sources")
 def api_sources():
-    d = ROOT_DIR / "source"
+    d = project_entry(ROOT_DIR, "", "source")
     d.mkdir(exist_ok=True)
     out = []
     for p in sorted(d.rglob("*")):
-        if p.is_file():
+        if not p.is_symlink() and p.is_file():
             out.append({"name": str(p.relative_to(d)), "size": p.stat().st_size})
     return {"files": out}
 
 
 @app.get("/api/sources/file")
 def api_source_get(name: str):
-    q = _safe_unity_path(f"source/{name}")
-    if not q.exists():
+    q = project_entry(ROOT_DIR, "source", name, nested=True, read=True)
+    if not q.is_file():
         return JSONResponse({"error": "not found"}, status_code=404)
     data = q.read_bytes()
     try:
@@ -2329,68 +2395,63 @@ def api_source_get(name: str):
 
 @app.post("/api/sources/file")
 def api_source_add(payload: dict = Body(...)):
-    name = Path(payload.get("name", "")).name
-    if not name:
-        return JSONResponse({"error": "name required"}, status_code=400)
-    q = _safe_unity_path(f"source/{name}")
-    q.parent.mkdir(parents=True, exist_ok=True)
-    if "content_b64" in payload:
-        q.write_bytes(base64.b64decode(payload["content_b64"]))
-    else:
-        q.write_text(payload.get("content", ""))
-    return {"ok": True, "name": name}
+    name = payload.get("name")
+    data = (base64.b64decode(payload["content_b64"], validate=True)
+            if "content_b64" in payload else payload.get("content", "").encode())
+    try:
+        restore = save_source(ROOT_DIR, name, data, replace=payload.get("replace") is True)
+    except FileExistsError as exc:
+        return JSONResponse({"error": str(exc), "exists": True}, status_code=409)
+    return {"ok": True, "name": name, "restore": restore}
 
 
 @app.put("/api/sources/file")
 def api_source_put(payload: dict = Body(...)):
     name = payload.get("name", "")
-    if not name:
-        return JSONResponse({"error": "name required"}, status_code=400)
-    q = _safe_unity_path(f"source/{name}")
-    if not q.exists():
+    q = project_entry(ROOT_DIR, "source", name, nested=True)
+    if not q.is_file():
         return JSONResponse({"error": "not found"}, status_code=404)
-    q.write_text(payload.get("content", ""))
-    return {"ok": True}
+    restore = save_source(ROOT_DIR, name, payload.get("content", "").encode(), replace=True, edit=True)
+    return {"ok": True, "restore": restore}
 
 
 @app.delete("/api/sources/file")
 def api_source_del(name: str):
-    q = _safe_unity_path(f"source/{name}")
-    if q.exists():
+    q = project_entry(ROOT_DIR, "source", name, nested=True)
+    if q.is_file():
         q.unlink()
     return {"ok": True}
 
 
 @app.get("/api/metrics")
 def api_metrics():
-    d = ROOT_DIR / "metrics"
+    d = project_entry(ROOT_DIR, "", "metrics")
     d.mkdir(exist_ok=True)
-    return {"files": sorted(p.name for p in d.iterdir() if p.is_file() and not p.name.startswith(".")),
+    return {"files": sorted(p.name for p in d.iterdir() if not p.is_symlink() and p.is_file() and not p.name.startswith(".")),
             "active": _active_metric()}
 
 
 @app.get("/api/metrics/file")
 def api_metric_get(name: str):
-    q = _safe_unity_path(f"metrics/{Path(name).name}")
-    if not q.exists():
+    q = project_entry(ROOT_DIR, "metrics", name, read=True)
+    if not q.is_file():
         return JSONResponse({"error": "not found"}, status_code=404)
     return {"name": Path(name).name, "content": q.read_text(errors="replace")}
 
 
 @app.put("/api/metrics/file")
 def api_metric_put(payload: dict = Body(...)):
-    name = Path(payload.get("name", "")).name
-    if not name:
-        return JSONResponse({"error": "name required"}, status_code=400)
-    q = _safe_unity_path(f"metrics/{name}")
-    q.parent.mkdir(parents=True, exist_ok=True)
+    name = payload.get("name", "")
+    q = project_entry(ROOT_DIR, "metrics", name)
+    if not q.is_file() or name.casefold() == ".active":
+        return JSONResponse({"error": "metric not found"}, status_code=404)
     q.write_text(payload.get("content", ""))
     return {"ok": True}
 
 
 @app.delete("/api/metrics/file")
 def api_metric_del(name: str):
-    q = _safe_unity_path(f"metrics/{Path(name).name}")
+    q = project_entry(ROOT_DIR, "metrics", name)
     if q.exists():
         q.unlink()
     if _active_metric() == Path(name).stem:
@@ -2400,13 +2461,13 @@ def api_metric_del(name: str):
 
 @app.post("/api/metrics/active")
 def api_metric_active(payload: dict = Body(...)):
-    d = ROOT_DIR / "metrics"
-    d.mkdir(exist_ok=True)
+    active = project_entry(ROOT_DIR, "metrics", ".active")
+    active.parent.mkdir(exist_ok=True)
     name = Path(payload.get("name") or "").stem
     if not name or payload.get("clear"):
-        (d / ".active").unlink(missing_ok=True)
+        active.unlink(missing_ok=True)
         return {"ok": True, "active": ""}
-    (d / ".active").write_text(name)
+    active.write_text(name)
     return {"ok": True, "active": name}
 
 
@@ -2428,14 +2489,14 @@ _METRIC_TEMPLATE = """# {name}
 
 @app.post("/api/metrics/new")
 def api_metric_new(payload: dict = Body(...)):
-    name = Path(payload.get("name", "")).stem.lower()
-    if not name:
-        return JSONResponse({"error": "name required"}, status_code=400)
-    q = _safe_unity_path(f"metrics/{name}.md")
-    if q.exists():
-        return JSONResponse({"error": "metric exists"}, status_code=400)
+    name = project_entry(ROOT_DIR, "metrics", payload.get("name", "")).stem.lower()
+    q = project_entry(ROOT_DIR, "metrics", f"{name}.md")
     q.parent.mkdir(parents=True, exist_ok=True)
-    q.write_text(_METRIC_TEMPLATE.format(name=name))
+    try:
+        with q.open("x") as metric:
+            metric.write(_METRIC_TEMPLATE.format(name=name))
+    except FileExistsError:
+        return JSONResponse({"error": "metric exists"}, status_code=400)
     return {"ok": True, "name": f"{name}.md"}
 
 
@@ -2465,7 +2526,7 @@ def _scan_blueprint(base: Path) -> list[tuple[str, list[dict], dict]]:
 # unity/blueprint_extract.lean loads the project's compiled modules and dumps every
 # project decl with kernel-derived kind / sorry usage / used-constant deps. Slow-ish
 # and needs a built project, so it runs in a background thread, is cached against the
-# newest .lean mtime, and the regex scan serves whenever it's stale or unavailable.
+# source files and compiled modules, and the regex scan serves whenever it's stale or unavailable.
 
 import threading
 
@@ -2477,7 +2538,7 @@ def _kernel_cache_path() -> Path:
     return ROOT_DIR / "blueprint-kernel.json"
 
 
-def _src_stamp(base: Path) -> float:
+def _src_stamp(base: Path) -> str | None:
     return _source_stamp_shared(base)
 
 
@@ -2487,8 +2548,11 @@ def _kernel_extract(base: Path) -> dict | None:
     return _kernel_extract_shared(base)
 
 
-def _kernel_refresh(stamp: float) -> None:
+def _kernel_refresh(stamp: str) -> None:
+    """Discard an extraction if the source or build changed during the check."""
     data = _kernel_extract(_project_root())
+    if _src_stamp(_project_root()) != stamp:
+        data = None
     with _KERNEL_LOCK:
         _KERNEL.update(running=False, stamp=stamp, data=data, attempt_ts=time.time())
     try:
@@ -2503,13 +2567,15 @@ def _kernel_data() -> tuple[dict | None, bool]:
     kicks off a background re-extract; a recorded failed attempt is not retried until
     the sources change again."""
     stamp = _src_stamp(_project_root())
+    if stamp is None:
+        return None, False
     with _KERNEL_LOCK:
         if "stamp" not in _KERNEL:  # first call after serve start: load persisted cache
             try:
                 saved = json.loads(_kernel_cache_path().read_text())
                 _KERNEL.update(stamp=saved.get("stamp", 0.0), data=saved.get("decls"),
                                attempt_ts=saved.get("attempt_ts", 0.0))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, json.JSONDecodeError, AttributeError):
                 _KERNEL.update(stamp=0.0, data=None, attempt_ts=0.0)
         if _KERNEL["stamp"] == stamp:
             # a failed extraction (e.g. project mid-build) retries after a cooldown
@@ -2538,8 +2604,10 @@ def _blueprint_files(tree: str):
     source, refreshing = "regex", False
     if tree in ("", "main"):
         kernel, refreshing = _kernel_data()
-        if kernel:
+        if kernel is not None:
             _apply_kernel(files, kernel)
+            bodies = {(f["path"], d["name"]): bodies.get((f["path"], d["source_name"]), "")
+                      for f in files for d in f["decls"]}
             source = "kernel"
     return files, bodies, source, refreshing
 
@@ -2556,7 +2624,7 @@ def api_blueprint(tree: str = "main"):
               for s in ("sorry", "axiom", "tainted")}
     return {"files": files, "total": total, "sorries": counts["sorry"],
             "axioms": counts["axiom"], "tainted": counts["tainted"],
-            "source": source, "refreshing": refreshing,
+            "source": source, "provisional": source != "kernel", "refreshing": refreshing,
             "tree": tree or "main", "trees": _blueprint_trees()}
 
 
@@ -2612,7 +2680,7 @@ def api_blueprint_decl(name: str, file: str, tree: str = "main"):
             body = bodies[(file, name)]
             # signature: decl head up to the proof/definition body
             sig_end = re.search(r":=|\bby\b|\bwhere\b", body)
-            signature = body[:sig_end.start()].rstrip() if sig_end else body.splitlines()[0]
+            signature = body[:sig_end.start()].rstrip() if sig_end else body.partition("\n")[0]
             used_by = sorted({x["name"] for f2 in files for x in f2["decls"]
                               if name in x["deps"]})
             return {**{k: d[k] for k in ("name", "kind", "status", "line", "deps")},
@@ -2697,29 +2765,46 @@ def api_run_status():
 @app.post("/api/run")
 def api_run_start(payload: dict = Body(...)):
     command = payload.get("command", "")
-    if command not in _COMMANDS:
+    if not isinstance(command, str) or command not in _COMMANDS:
         return JSONResponse({"error": f"unknown command '{command}'"}, status_code=400)
     if _current_run()["running"]:
         return JSONResponse({"error": "a run is already active"}, status_code=409)
 
+    saved = _saved_run(command)
+    checkpoint = saved and saved["id"]
+    cont = payload.get("continue", saved is not None)
+    if type(cont) is not bool or type(payload.get("dry", False)) is not bool:
+        raise ValueError("Use true or false for continue and dry.")
+    if not payload.get("dry"):
+        if "checkpoint" in payload and payload["checkpoint"] != checkpoint:
+            return JSONResponse({"error": "The saved run changed. Open the run dialog again."}, status_code=409)
+        if cont and (not checkpoint or "checkpoint" not in payload):
+            return JSONResponse({"error": f"Select a valid saved {command} run before continuation."}, status_code=409)
+
     argv = [command]
     if command == "optimize":
-        metric = payload.get("metric") or _active_metric()
+        metric = payload.get("metric") or (cont and saved and saved.get("metric")) or _active_metric()
         if not metric:
             return JSONResponse({"error": "optimize needs a metric (set one active or pass it)"},
                                 status_code=400)
-        argv.append(Path(metric).stem)
+        name = Path(metric).stem
+        if name.startswith("-"):
+            raise ValueError("Use a metric name without a leading dash.")
+        argv.append(name)
     if _COMMANDS[command].get("version"):
         ver = (payload.get("version") or "").strip()
+        if ver.startswith("-"):
+            raise ValueError("Use a version without a leading dash.")
         if ver:
             argv.append(ver)
     targets = (payload.get("targets") or "").strip()
+    if command == "optimize" and cont and saved:
+        targets = targets or saved.get("targets") or ""
+        if not payload.get("dry") and (saved.get("metric", name) != name
+                                       or saved.get("targets", targets) != targets):
+            return JSONResponse({"error": "Use the metric and targets of the saved Optimize run."}, status_code=409)
     if targets and _COMMANDS[command]["targets"]:
         argv += ["--targets", ", ".join(t.strip() for t in targets.splitlines() if t.strip())]
-    cont = payload.get("continue")
-    if cont is None:
-        cont = (_bump_history_exists() if command == "bump" else
-                _formalize_history_exists() if command == "formalize" else _forum_nonempty())
     if cont:
         argv.append("--continue")
 
@@ -2733,14 +2818,15 @@ def api_run_start(payload: dict = Body(...)):
             "from unity.cli import main; main()")
     env = {**os.environ, "UNITY_WEB_ARGS": json.dumps(argv)}
     (ROOT_DIR / "stop-requested").unlink(missing_ok=True)  # clear any stale safe-stop flag
-    lf = open(log_path, "ab")
     # own process group so stop can kill the whole agent tree, not just the wrapper
-    proc = subprocess.Popen([sys.executable, "-c", code], cwd=str(_project_root()),
-                            stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                            env=env, start_new_session=True)
+    with open(log_path, "ab") as lf:
+        proc = subprocess.Popen([sys.executable, "-c", code], cwd=str(_project_root()),
+                                stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                env=env, start_new_session=True)
     _run_state["proc"] = proc
     _run_state_path().write_text(json.dumps(
-        {"pid": proc.pid, "command": command, "started": time.time(), "log": str(log_path)}))
+        {"pid": proc.pid, "command": command, "started": time.time(), "log": str(log_path),
+         "checkpoint": checkpoint if cont else None}))
     return {"ok": True, "argv": argv, "log": str(log_path)}
 
 
@@ -3297,8 +3383,8 @@ function bpMatch(x) {
 async function loadBlueprint() {
   const d = await J('/api/blueprint');
   if (d.error) return;
-  const src = d.source === 'kernel' ? '<span class="srcchip" title="statuses and dependencies read from the compiled Lean environment" style="border-color:#bfe3c6;color:#2e7d32;background:#f0f9f1">kernel-verified</span>'
-    : '<span class="srcchip" title="textual approximation — kernel data appears once the project builds">regex approx.</span>';
+  const src = d.source === 'kernel' ? '<span class="srcchip" title="statuses and dependencies read from the compiled Lean environment" style="border-color:#bfe3c6;color:#2e7d32;background:#f0f9f1">compiled inventory</span>'
+    : '<span class="srcchip" title="textual approximation — kernel data appears once the project builds">provisional scan</span>';
   const refr = d.refreshing ? ' <span class="who">kernel extraction running…</span>' : '';
   if (d.refreshing) setTimeout(() => { if ($('tab-blueprint').style.display !== 'none') loadBlueprint(); }, 8000);
   let h = pagehead('Blueprint', '');
@@ -3374,7 +3460,7 @@ async function showDecl(file, name) {
   $('dm-title').textContent = d.kind + ' ' + d.name;
   const chunk = d.chunk ? 'chunk: <b>' + esc(d.chunk.id) + '</b>' + (d.chunk.status ? ' (' + esc(d.chunk.status) + ')' : '') : 'no matching chunk';
   $('dm-meta').innerHTML = [
-    'status: <b>' + esc(d.status) + '</b>', esc(d.file) + ':' + d.line, chunk,
+    'status: <b>' + esc(d.status) + '</b>', esc(d.file) + (d.line ? ':' + d.line : ''), chunk,
     d.deps.length ? 'uses: ' + esc(d.deps.join(', ')) : 'uses: nothing in-project',
     d.used_by.length ? 'used by: ' + esc(d.used_by.join(', ')) : 'used by: nothing in-project',
   ].join('<br>');
@@ -3517,23 +3603,32 @@ async function loadSources() {
   $('src-upload').onchange = async (e) => {
     for (const file of e.target.files) {
       const b64 = await new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result.split(',')[1]); r.readAsDataURL(file); });
-      await post('/api/sources/file', {name: file.name, content_b64: b64});
+      const body = {name: file.name, content_b64: b64};
+      let result = await post('/api/sources/file', body);
+      if (result.exists && confirm('Save a recovery copy and replace ' + file.name + '?'))
+        result = await post('/api/sources/file', {...body, replace: true});
+      if (result.error) { toast(result.error); loadSources(); return; }
+      if (result.restore) alert('To restore the previous source, run ' + result.restore);
     }
     toast(e.target.files.length + ' file(s) uploaded');
     loadSources();
   };
   $('src-save').onclick = async () => {
-    await put('/api/sources/file', {name: $('src-edit-name').textContent, content: $('src-text').value});
+    const result = await put('/api/sources/file', {name: $('src-edit-name').textContent, content: $('src-text').value});
+    if (result.error) { toast(result.error); return; }
+    if (result.restore) alert('To restore the previous source, run ' + result.restore);
     toast('source saved');
   };
 }
 async function editSource(name) {
   const d = await J('/api/sources/file?name=' + encodeURIComponent(name));
+  if (d.error) { toast(d.error); return; }
   if (d.binary) { $('view-name').textContent = name; $('view-body').textContent = d.text; $('viewmodal').classList.add('open'); return; }
   $('src-editor').style.display = 'block'; $('src-edit-name').textContent = name; $('src-text').value = d.text;
 }
 async function delSource(name) {
-  await fetch('/api/sources/file?name=' + encodeURIComponent(name), {method: 'DELETE'});
+  const d = await J('/api/sources/file?name=' + encodeURIComponent(name), {method: 'DELETE'});
+  if (d.error) { toast(d.error); return; }
   toast('source removed'); loadSources();
 }
 
@@ -3552,10 +3647,10 @@ async function loadMetrics() {
        '<textarea id="mt-text"></textarea><div class="row"><button class="act primary" id="mt-save">save</button></div></div></section>';
   $('tab-metrics').innerHTML = h;
   $('mt-new').onclick = async () => { const n = $('mt-new-name').value.trim(); if (!n) return;
-    await post('/api/metrics/new', {name: n}); toast('metric created'); loadMetrics(); };
+    const r = await post('/api/metrics/new', {name: n}); toast(r.error || 'metric created'); loadMetrics(); };
   $('mt-save').onclick = async () => {
-    await put('/api/metrics/file', {name: $('mt-edit-name').textContent, content: $('mt-text').value});
-    toast('metric saved');
+    const r = await put('/api/metrics/file', {name: $('mt-edit-name').textContent, content: $('mt-text').value});
+    toast(r.error || 'metric saved');
   };
 }
 async function editMetric(name) {
@@ -3598,22 +3693,28 @@ function buildRunMenu() {
   $('runmenu').innerHTML = Object.keys(PROJECT.commands).map(c => '<div data-c="' + c + '">' + c + '</div>').join('');
   document.querySelectorAll('#runmenu div').forEach(el => el.onclick = () => openRunModal(el.dataset.c));
 }
-let RUN_CMD = null;
-function openRunModal(cmd) {
+let RUN_CMD = null, RUN_CHECKPOINT = null;
+async function openRunModal(cmd) {
+  PROJECT = await J('/api/project');
+  if (PROJECT.error) { toast(PROJECT.error); return; }
   RUN_CMD = cmd;
+  const saved = PROJECT.continuations[cmd];
+  RUN_CHECKPOINT = saved?.id ?? null;
   $('rm-title').textContent = 'run: unity ' + cmd;
-  const hasHistory = cmd === 'bump' ? PROJECT.bump_continue : cmd === 'formalize' ? PROJECT.formalize_continue : PROJECT['continue'];
+  const hasHistory = cmd === 'bump' ? PROJECT.bump_continue : cmd === 'formalize' ? PROJECT.formalize_continue : !!saved;
   $('rm-continue').checked = hasHistory;
-  $('rm-continue-note').textContent = hasHistory ? '(auto-detected: saved run history)' : '(fresh run: no saved history)';
+  $('rm-continue-note').textContent = RUN_CHECKPOINT ? '(saved ' + cmd + ' checkpoint ' + RUN_CHECKPOINT.slice(0, 12) + ')' :
+    hasHistory ? '(cannot identify the saved run)' : '(fresh run: no saved history)';
   const spec = PROJECT.commands[cmd];
   $('rm-metric-row').style.display = spec.metric ? 'flex' : 'none';
   if (spec.metric) {
-    $('rm-metric').innerHTML = PROJECT.metrics.map(m => '<option' + (m.replace(/[.]md$/, '') === PROJECT.active_metric ? ' selected' : '') + '>' + esc(m) + '</option>').join('');
+    const metric = saved?.metric || PROJECT.active_metric;
+    $('rm-metric').innerHTML = PROJECT.metrics.map(m => '<option' + (m.replace(/[.]md$/, '') === metric ? ' selected' : '') + '>' + esc(m) + '</option>').join('');
   }
   $('rm-version-row').style.display = spec.version ? 'flex' : 'none';
   $('rm-version').value = '';
   $('rm-targets-row').style.display = spec.targets ? 'block' : 'none';
-  $('rm-targets').value = '';
+  $('rm-targets').value = saved?.targets || '';
   // Formalize takes declaration names or a source description, not informal task IDs.
   $('rm-chips').innerHTML = (cmd === 'formalize' ? [] : PROJECT.chunks || []).map(c => '<span class="chip" data-c="' + esc(c) + '">' + esc(c) + '</span>').join('');
   document.querySelectorAll('#rm-chips .chip').forEach(ch => ch.onclick = () => {
@@ -3626,7 +3727,7 @@ function openRunModal(cmd) {
   $('runmodal').classList.add('open');
 }
 $('rm-start').onclick = async () => {
-  const body = {command: RUN_CMD, 'continue': $('rm-continue').checked, targets: $('rm-targets').value};
+  const body = {command: RUN_CMD, checkpoint: RUN_CHECKPOINT, 'continue': $('rm-continue').checked, targets: $('rm-targets').value};
   if (PROJECT.commands[RUN_CMD].metric) body.metric = $('rm-metric').value;
   if (PROJECT.commands[RUN_CMD].version) body.version = $('rm-version').value;
   const r = await post('/api/run', body);

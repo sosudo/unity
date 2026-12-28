@@ -2030,7 +2030,7 @@ the actual changes."""
     _CONFIG = {"lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"}
     _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
     _LOCATION = re.compile(r"^(?:(error|warning|info):\s*)?(.+?\.lean):(\d+):(\d+):\s*(?:(error|warning|info):\s*)?(.*)$")
-    _DECL = re.compile(r"(?m)^[ \t]*(?:@\[[^\n]*\][ \t]*)?(?:(?:private|protected|noncomputable|unsafe|partial|local|scoped)\s+)*(theorem|lemma|def|abbrev|opaque|axiom|constant|instance|structure|class|inductive|example)\b(?:[ \t]+((?:«[^»]*»|[\w'.])+))?")
+    _DECL = re.compile(r"(?m)^[ \t]*(?:@\[[^\n]*\][ \t]*)?" + _workflow_core.MODIFIERS + r"(theorem|lemma|def|abbrev|opaque|axiom|constant|instance|structure|class|inductive|example)\b(?:[ \t]+((?:«[^»]*»|[\w'.])+))?")
     _HOLE = re.compile(r"\b(sorry|admit|axiom|constant|unsafe)\b|(?m:^\s*(#exit)\b)|\b(implemented_by|extern)\b")
 
     def _seal(self, value):

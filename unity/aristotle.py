@@ -8,7 +8,7 @@ import time
 from fastmcp import FastMCP
 from aristotlelib import Project, ProjectStatus, TaskStatus
 
-mcp = FastMCP("aristotle")
+mcp = FastMCP("aristotle", strict_input_validation=True)
 
 _TASK_TERMINAL = {
     TaskStatus.COMPLETE, TaskStatus.COMPLETE_WITH_ERRORS,

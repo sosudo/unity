@@ -5,7 +5,6 @@ from contextlib import ExitStack
 from copy import deepcopy
 import os
 from pathlib import Path
-import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -85,7 +84,7 @@ class CodexTerminalRetryTests(unittest.IsolatedAsyncioTestCase):
                     yield SimpleNamespace(method="item/completed", payload=SimpleNamespace(
                         item=SimpleNamespace(root=SimpleNamespace(type="agentMessage", text="repaired"))))
                 yield SimpleNamespace(method="turn/completed", payload=SimpleNamespace(
-                    turn=SimpleNamespace(status=status, error=SimpleNamespace(message=message))))
+                    turn=SimpleNamespace(status=status, error=SimpleNamespace(message=message) if message else None)))
             handle = SimpleNamespace(stream=stream)
             thread = SimpleNamespace(turn=AsyncMock(return_value=handle))
             client = SimpleNamespace(thread_start=AsyncMock(return_value=thread), close=AsyncMock())
@@ -95,7 +94,7 @@ class CodexTerminalRetryTests(unittest.IsolatedAsyncioTestCase):
                               Sandbox=SimpleNamespace(workspace_write="workspace", full_access="full"))
         agent = SimpleNamespace(name="Ada", model="deepseek-v4-flash", api_key="", base_url="")
         with tempfile.TemporaryDirectory() as directory, ExitStack() as mocks:
-            mocks.enter_context(patch.dict(sys.modules, {"openai_codex": sdk}))
+            mocks.enter_context(patch.multiple("openai_codex", **vars(sdk)))
             mocks.enter_context(patch.dict(os.environ, {"MAX_ATTEMPTS": "2"}))
             for name, value in (("_worktree_write_roots", ()), ("_write_codex_config", "openai"),
                                 ("_write_codex_agents", None), ("_agent_env", {}),

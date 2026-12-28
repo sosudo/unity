@@ -64,8 +64,8 @@ class ProveEffortTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_codex_config_only_uses_explicit_prove_override(self):
         async def notifications(*args):
-            if False:
-                yield None
+            yield SimpleNamespace(method="turn/completed", payload=SimpleNamespace(
+                turn=SimpleNamespace(status="completed")))
         for profile, explicit, ambient, expected in [
             ('prove', None, 'high', None), ('prove', {'UNITY_PROVE_CODEX_REASONING_EFFORT': 'high'}, 'low', 'high'),
             ('solve', {'UNITY_PROVE_CODEX_REASONING_EFFORT': 'high'}, 'high', None),
@@ -78,6 +78,7 @@ class ProveEffortTests(unittest.IsolatedAsyncioTestCase):
                 client = SimpleNamespace(thread_start=AsyncMock(return_value=thread), close=AsyncMock())
                 config_ctor = Mock(side_effect=lambda **kw: SimpleNamespace(**kw))
                 sdk = SimpleNamespace(AsyncCodex=Mock(return_value=client), CodexConfig=config_ctor,
+                                      ApprovalMode=SimpleNamespace(deny_all="never"),
                                       Sandbox=SimpleNamespace(full_access='full', workspace_write='write'))
                 with patch.dict(os.environ, {'UNITY_PROVE_CODEX_REASONING_EFFORT': ambient}), \
                      patch.dict(sys.modules, {'openai_codex': sdk}), \

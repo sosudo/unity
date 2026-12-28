@@ -15,8 +15,17 @@ def run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> int:
     return rc
 
 
-def new_project(name: str, math: bool = False, cwd: Path | None = None) -> None:
-    run(["lake", "new", name, *(["math"] if math else [])], cwd=cwd)
+def new_project(name: str, math: bool = False, cwd: Path | None = None, *, version: str = "latest") -> None:
+    """Select the Lean toolchain before Lake creates the project and dependency pins."""
+    selector = []
+    if version != "latest":
+        tag = version.removeprefix("leanprover/lean4:")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag):
+            raise click.ClickException("Invalid Lean version.")
+        if tag[0].isdigit():
+            tag = "v" + tag
+        selector.append("+leanprover/lean4:" + tag)
+    run(["lake", *selector, "new", name, *(["math"] if math else [])], cwd=cwd)
 
 
 def has_mathlib(project: Path) -> bool:

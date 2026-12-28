@@ -779,7 +779,7 @@ PROFILE_TOOLS = {
 
 def build_server(profile: str) -> FastMCP:
     if profile not in PROFILES: raise ValueError("unknown Optimize forum profile")
-    server = FastMCP("unity-optimize-forum-" + profile)
+    server = FastMCP("unity-optimize-forum-" + profile, strict_input_validation=True)
     tools = SCORE_TOOLS if profile == "optimizing" and os.getenv("UNITY_OPTIMIZE_SCORE_REQUEST_ID", "").strip() else PROFILE_TOOLS[profile]
     for function in tools: server.tool(function)
     return server

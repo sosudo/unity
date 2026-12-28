@@ -1,20 +1,23 @@
 """Read Lean declarations and build the dependency graph for Prove."""
 
+import hashlib
 import json
+from collections import Counter, defaultdict
 import os
 import re
 import subprocess
 from pathlib import Path
 
+from .core.workflow import MODIFIERS, _IDENT, mask_source
+
 
 _IGNORED_DIRS = {".lake", ".unity", ".worktrees", "lake-packages", "build"}
 _DECL_RE = re.compile(
-    r"^(?:@\[[^\]]*\]\s*)?(?:private\s+|protected\s+|noncomputable\s+|partial\s+|unsafe\s+|scoped\s+)*"
-    r"(theorem|lemma|def|abbrev|structure|inductive|class|instance|opaque|axiom)\s+"
-    r"([A-Za-z0-9_.'₀-₉]+)",
-    re.MULTILINE,
+    r"^[ \t]*(?:@\[[^\]]*\]\s*)*" + MODIFIERS +
+    r"(theorem|lemma|def|abbrev|structure|inductive|class|instance|opaque|axiom|constant)\s+"
+    rf"({_IDENT})", re.MULTILINE,
 )
-_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.'₀-₉]*")
+_IDENT_RE = re.compile(_IDENT)
 
 
 def _project_lean_files(base: Path) -> list[Path]:
@@ -33,15 +36,16 @@ def scan_blueprint(base: Path) -> list[tuple[str, list[dict], dict]]:
             text = path.read_text(errors="replace")
         except OSError:
             continue
-        matches = list(_DECL_RE.finditer(text))
+        masked = mask_source(text)
+        matches = list(_DECL_RE.finditer(masked))
         declarations, bodies = [], {}
         for index, match in enumerate(matches):
             end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
             body = text[match.start():end]
             kind, name = match.group(1), match.group(2)
             status = (
-                "axiom" if kind == "axiom"
-                else "sorry" if re.search(r"\bsorry\b|\badmit\b", body)
+                "axiom" if kind in ("axiom", "constant")
+                else "sorry" if re.search(r"\bsorry\b|\badmit\b", masked[match.start():end])
                 else "complete"
             )
             line = text.count("\n", 0, match.start()) + 1
@@ -49,6 +53,7 @@ def scan_blueprint(base: Path) -> list[tuple[str, list[dict], dict]]:
                 "name": name,
                 "kind": kind,
                 "status": status,
+                "provisional": True,
                 "line": line,
                 "end_line": line + body.rstrip().count("\n"),
             })
@@ -61,7 +66,7 @@ def scan_blueprint(base: Path) -> list[tuple[str, list[dict], dict]]:
     for _, declarations, bodies in parsed:
         for declaration in declarations:
             dependencies = sorted(
-                (set(_IDENT_RE.findall(bodies[declaration["name"]])) & all_names)
+                (set(_IDENT_RE.findall(mask_source(bodies[declaration["name"]]))) & all_names)
                 - {declaration["name"]}
             )
             declaration["deps"] = dependencies[:12]
@@ -73,18 +78,31 @@ def scan_blueprint(base: Path) -> list[tuple[str, list[dict], dict]]:
     return parsed
 
 
-def source_stamp(base: Path) -> float:
-    """Newest relevant source/configuration modification time."""
-    stamp = 0.0
-    extra = [base / name for name in (
-        "lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json"
-    )]
-    for path in _project_lean_files(base) + extra:
-        try:
-            stamp = max(stamp, path.stat().st_mtime)
-        except OSError:
-            pass
-    return stamp
+def source_stamp(base: Path) -> str | None:
+    """Identify the project and its build. Reject missing or older module files."""
+    digest = hashlib.sha256(str(base.resolve()).encode())
+
+    def stamp(path):
+        stat = path.stat()
+        digest.update(repr((str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)).encode())
+        return stat.st_mtime_ns
+
+    try:
+        stamp(Path(__file__).with_name("blueprint_extract.lean"))
+        config = max((stamp(base / name) for name in (
+            "lakefile.toml", "lakefile.lean", "lean-toolchain", "lake-manifest.json"
+        ) if (base / name).is_file()), default=0)
+        for path in _project_lean_files(base):
+            output = base / ".lake/build/lib/lean" / path.relative_to(base).with_suffix(".olean")
+            if stamp(output) < max(config, stamp(path)):
+                return None
+            for part in ("private", "server"):
+                extra = output.with_suffix(".olean." + part)
+                if extra.is_file():
+                    stamp(extra)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def kernel_extract(base: Path) -> dict | None:
@@ -115,16 +133,24 @@ def kernel_extract(base: Path) -> dict | None:
 
 def apply_kernel(files: list, kernel: dict) -> None:
     """Overlay exact kernel status and dependencies onto textually scanned files."""
-    regex_names = {declaration["name"] for file in files for declaration in file["decls"]}
-    to_regex: dict[str, str] = {}
-    for kernel_name in kernel:
-        if kernel_name in regex_names:
-            to_regex[kernel_name] = kernel_name
-        else:
-            tails = [name for name in regex_names if kernel_name.endswith("." + name)]
-            if len(tails) == 1:
-                to_regex[kernel_name] = tails[0]
-    to_kernel = {regex_name: kernel_name for kernel_name, regex_name in to_regex.items()}
+    # The compiler supplies the inventory. Use the text only for unique source locations.
+    by_path = {file["path"]: file["decls"] for file in files}
+    matches = defaultdict(list)
+    for name, row in kernel.items():
+        path = row["module"].replace(".", "/") + ".lean"
+        parts = name.split(".")
+        for i in range(len(parts)):
+            matches[path, ".".join(parts[i:])].append(name)
+    locations = defaultdict(list)
+    for path, rows in by_path.items():
+        for row in rows:
+            names = matches[path, row["name"]]
+            if len(names) == 1:
+                locations[names[0]].append(row)
+    aliases = {name: rows[0] for name, rows in locations.items() if len(rows) == 1}
+    counts = Counter(row["name"] for row in aliases.values())
+    to_regex = {name: row["name"] if counts[row["name"]] == 1 and row["name"] not in kernel else name
+                for name, row in aliases.items()}
 
     def directly_unresolved(kernel_name: str) -> bool:
         return kernel[kernel_name]["sorried"] or kernel[kernel_name]["kind"] == "axiom"
@@ -143,32 +169,26 @@ def apply_kernel(files: list, kernel: dict) -> None:
         memo[kernel_name] = bad
         return bad
 
-    for file in files:
-        for declaration in file["decls"]:
-            kernel_name = to_kernel.get(declaration["name"])
-            if not kernel_name:
-                continue
-            row = kernel[kernel_name]
-            declaration["full_name"] = kernel_name
-            declaration["deps"] = sorted({
-                to_regex[dependency] for dependency in row["deps"] if dependency in to_regex
-            })
-            if row["sorried"]:
-                declaration["status"] = "sorry"
-            elif row["kind"] == "axiom":
-                declaration["status"] = "axiom"
-            elif tainted(kernel_name):
-                declaration["status"] = "tainted"
-            else:
-                declaration["status"] = "complete"
-    counts: dict[str, int] = {}
-    for file in files:
-        for declaration in file["decls"]:
-            for dependency in declaration["deps"]:
-                counts[dependency] = counts.get(dependency, 0) + 1
-    for file in files:
-        for declaration in file["decls"]:
-            declaration["used_by"] = counts.get(declaration["name"], 0)
+    compiled = defaultdict(list)
+    uses = Counter()
+    for name, row in kernel.items():
+        path = row["module"].replace(".", "/") + ".lean"
+        location = aliases.get(name, {})
+        deps = sorted({to_regex.get(d, d) for d in row["deps"] if d in kernel})
+        uses.update(deps)
+        compiled[path].append({
+            "name": to_regex.get(name, name), "full_name": name, "kind": row["kind"],
+            "line": location.get("line"), "end_line": location.get("end_line"),
+            "source_name": location.get("name"), "provisional": False, "deps": deps,
+            "status": ("sorry" if row["sorried"] else "axiom" if row["kind"] == "axiom"
+                       else "tainted" if tainted(name) else "complete"),
+        })
+    files.clear()
+    for path, rows in sorted(compiled.items()):
+        for row in rows:
+            row["used_by"] = uses[row["name"]]
+        rows.sort(key=lambda r: (r["line"] is None, r["line"], r["name"]))
+        files.append({"path": path, "decls": rows})
 
 
 def _signature(body: str) -> str:
@@ -179,10 +199,10 @@ def _signature(body: str) -> str:
 
 
 def _source_metadata(base: Path) -> tuple[dict[str, str], list[dict]]:
-    module_files: dict[str, str] = {}
+    module_files = {".".join(p.relative_to(base).with_suffix("").parts): str(p.relative_to(base))
+                    for p in _project_lean_files(base)}
     declarations: list[dict] = []
     for path, rows, bodies in scan_blueprint(base):
-        module_files[".".join(Path(path).with_suffix("").parts)] = path
         for row in rows:
             declarations.append({
                 **row,
