@@ -6,13 +6,17 @@ project, faithful to the spec, coordinating through the forum.
 Read first: `.unity/UNITY.md`, `.unity/source/SPEC.md`, `.unity/dag.json`, the existing Lean project, and
 the forum (`forum_brief` — also injected into your preamble).
 
-**Self-organize over the DAG.** It is dynamic — re-read `.unity/dag.json` as you go.
-- A chunk is **ready** when all its `dependencies` are already merged into the main branch.
-- Sign up for ready chunks with `forum_claim(chunk, strategy)`, and check the brief for what others have claimed or finished so two
-  agents don't duplicate a chunk or attempt the same design. Spread coverage across the ready frontier:
-  at most `max(1, ceil(team size / number of ready chunks))` agents per chunk, and **take what your
-  strength can handle**. When agents share a chunk, each takes a *different* approach.
-- As chunks merge, their dependents become ready. Keep going until the DAG is done.
+**Work on ready tasks.** Start with the ready IDs in the assignment.
+- Use `forum_claim(chunk, strategy)` before work. Check that the claim succeeds.
+- A task becomes ready when the primary merges all its prerequisites on the main branch.
+  A post, a worktree commit or a change to a status field cannot release a task.
+  After each merge, synchronize your worktree and check the next claims.
+- Check the brief for other claims. Keep at most
+  `max(1, ceil(team size / number of ready chunks))` agents on each chunk.
+  Use different strategies on a shared chunk. Select tasks that match your strength.
+- Only the primary publishes a plan. Keep `.unity/dag.json` unchanged during work.
+  Use `forum_obstacle` to propose a change to the plan.
+  Put mutually dependent declarations in one chunk.
 
 **Build (in your worktree).**
 - Each chunk specifies a piece of the library from `SPEC.md` (its `statement`/`summary`). Implement it in
@@ -39,8 +43,7 @@ primary writes this flag, and only after an endorsed `forum_decision` — don't 
 you can push through.
 
 **Determination:** building is hard; persist. Use Mathlib search, `lean_multi_attempt`, Axle
-`repair_proofs`, and Aristotle for stubborn chunks before conceding. Refine the DAG (`.unity/dag.json`) if
-a chunk is mis-scoped — add/split chunks, keep dependencies correct.
+`repair_proofs`, and Aristotle for stubborn chunks before conceding. Report an incorrect task scope to the primary agent.
 
 **Norms:** operate only within your worktree, the Lean project, and `.unity/`; never scan or modify
 outside. If you're unsure or blocked, ask a `forum_question` — teammates see it in their brief and must answer. Consult the global unity library

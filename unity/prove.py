@@ -1615,7 +1615,8 @@ class Contract:
             deps = []
             for name in row['deps']:
                 module = row['dependency_modules'][name]
-                if not isinstance(module, str) or (module, name) not in identities:
+                if (not isinstance(module, str) or (module, name) not in identities
+                        or 'project_imports' in row and module not in row['project_imports']):
                     raise ValueError(f'unresolved dependency {module}:{name} from {identity[0]}:{identity[1]}')
                 deps.append(identities[(module, name)])
             kernel[identities[identity]] = {**row, 'deps': deps}
@@ -1675,35 +1676,54 @@ class Contract:
             if build.returncode != 0:
                 output = '\n'.join(part for part in (build.stdout, build.stderr) if part)
                 raise ValueError('Lean prove inspection module build failed: ' + output[-4000:])
+            rows, owned, checks = [], [], {}
+            project = set(modules)
             with tempfile.TemporaryDirectory(prefix='unity-prove-contract-') as temp:
-                args = ['lake', 'env', 'lean', '--run', str(script), *modules]
+                args = ['lake', 'env', 'lean', '--run', str(script), *modules, '--', '--module']
+                paths = []
                 if payloads:
                     input_path = Path(temp) / 'contract.json'
                     input_path.write_text(json.dumps(list(payloads.values()), ensure_ascii=False))
-                    args += ['--', str(input_path)]
-                result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=300, env=environment)
-            if result.returncode != 0:
-                raise ValueError('Lean prove contract inspector failed: ' + result.stderr[-2000:])
-            data = json.loads(result.stdout.strip().splitlines()[-1])
-            rows = data['declarations']
-            if not isinstance(rows, list):
-                raise ValueError('invalid declaration metadata')
+                    paths.append(str(input_path))
+                # Release the imported environment after each module. Keep the project inventory.
+                for owner in modules:
+                    result = subprocess.run([*args, owner, *paths], cwd=root, capture_output=True,
+                                            text=True, timeout=300, env=environment)
+                    if result.returncode != 0:
+                        raise ValueError('Lean prove contract inspector failed: ' + result.stderr[-2000:])
+                    data = json.loads(result.stdout.strip().splitlines()[-1])
+                    module_rows, names = data['declarations'], data['owned_names']
+                    imports = data['project_imports']
+                    if (not isinstance(module_rows, list) or not isinstance(names, list)
+                            or not isinstance(imports, dict) or set(imports) != {owner}
+                            or not isinstance(imports[owner], list) or owner not in imports[owner]
+                            or any(not isinstance(item, str) or item not in project for item in imports[owner])
+                            or len(imports[owner]) != len(set(imports[owner]))
+                            or any(not isinstance(r, dict) or r.get('module') != owner
+                                   for group in (module_rows, names) for r in group)):
+                        raise ValueError(f'invalid inspection inventory for module {owner}')
+                    for row in module_rows:
+                        row['project_imports'] = imports[owner]
+                    rows.extend(module_rows)
+                    owned.extend(names)
+                    local = data.get('signature_checks', {})
+                    if not isinstance(local, dict) or local.keys() != payloads.keys():
+                        raise ValueError('invalid kernel signature check result')
+                    for decl, check in local.items():
+                        if not isinstance(check, dict) or type(check.get('passed')) is not bool:
+                            raise ValueError('invalid kernel signature check result')
+                        if check.get('module') is None and not check['passed']:
+                            continue  # This module did not own the target.
+                        if check.get('module') != owner or decl in checks:
+                            raise ValueError('kernel signature check does not identify the exact owning module')
+                        checks[decl] = check
             kernel, _ = self._merge_rows(rows, modules)
-            imports = data.get("project_imports")
-            if isinstance(imports, dict):
-                for row in kernel.values():
-                    row["project_imports"] = imports.get(row["module"])
-            duplicates = self._validate_owned_names(data['owned_names'], modules, kernel)
+            duplicates = self._validate_owned_names(owned, modules, kernel)
             if duplicates and any('module' not in payload for payload in payloads.values()):
                 detail = '; '.join(f'{name} ({", ".join(owners)})' for name, owners in sorted(duplicates.items()))
                 raise ValueError('legacy prove contract requires a collision-free project: ' + detail)
-            checks = data.get('signature_checks', {})
-            if not isinstance(checks, dict) or checks.keys() != payloads.keys():
-                raise ValueError('invalid kernel signature check result')
             for decl, payload in payloads.items():
-                check = checks[decl]
-                if not isinstance(check, dict) or not isinstance(check.get('passed'), bool):
-                    raise ValueError('invalid kernel signature check result')
+                check = checks.setdefault(decl, {'passed': False, 'error': 'candidate declaration missing from its owning module'})
                 if not check['passed']:
                     continue
                 matches = [row for row in kernel.values() if row['name'] == decl

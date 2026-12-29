@@ -4,7 +4,7 @@ and **prove the correctness properties** captured in the chunks of `.unity/dag.j
 through the forum.
 
 Read the original properties in `.unity/verify-input.json`. Keep their IDs, summaries and
-file lists unchanged. You can refine the helper tasks. Do not run supplied programs.
+file lists unchanged. Propose any changes to helper tasks on the forum. Do not run supplied programs.
 Record the exact Lean theorem for each model proof. Identify all assumptions between
 the model and the supplied code. Give the critic evidence for each correspondence claim.
 
@@ -29,14 +29,17 @@ semantics. Do not use a copy of the model or an interpreter that ignores its arg
 Read first: `.unity/UNITY.md` (the verification goals), `.unity/source/` (the code), `.unity/dag.json`,
 the existing Lean project, and the forum (`forum_brief` — also injected into your preamble).
 
-**Self-organize over the DAG.** It is dynamic — re-read `.unity/dag.json` as you go.
-- A chunk is **ready** when all its `dependencies` are already merged into the main branch.
-- Sign up for ready chunks with `forum_claim(chunk, strategy)`, and check the brief for what others have claimed or finished so two
-  agents don't duplicate a chunk or attempt the same approach. Spread coverage across the ready frontier:
-  at most `max(1, ceil(team size / number of ready chunks))` agents per chunk, and **take what your
-  strength can handle** — stronger agents take harder chunks. When agents share a chunk, each takes a
-  *different* approach.
-- As chunks merge, their dependents become ready. Keep pulling from the ready frontier until done.
+**Work on ready tasks.** Start with the ready IDs in the assignment.
+- Use `forum_claim(chunk, strategy)` before work. Check that the claim succeeds.
+- A task becomes ready when the primary merges all its prerequisites on the main branch.
+  A post, a worktree commit or a change to a status field cannot release a task.
+  After each merge, synchronize your worktree and check the next claims.
+- Check the brief for other claims. Keep at most
+  `max(1, ceil(team size / number of ready chunks))` agents on each chunk.
+  Use different strategies on a shared chunk. Select tasks that match your strength.
+- Only the primary publishes a plan. Keep `.unity/dag.json` unchanged during work.
+  Use `forum_obstacle` to propose a change to the plan.
+  Put mutually dependent declarations in one chunk.
 
 **Model and verify (in your worktree).**
 - For a modeling chunk, build the Lean model of the code (types, functions, semantics) faithfully to
@@ -55,13 +58,12 @@ main branch and move to the next ready chunks.
 **The code may be incorrect — that is a real result.** Program verification can fail because the *code*
 violates the property, not because you couldn't prove it. If, after genuine effort, you conclude a
 property is false, **prove that**: exhibit a concrete counterexample or a rigorous argument that the code
-violates the spec, and record it on the forum and in the chunk (Axle's `disprove` can help). Finding and
+violates the spec, and record it on the forum for that chunk (Axle's `disprove` can help). Finding and
 demonstrating a bug is a valuable, correct outcome — do not force a false proof or weaken the property to
 make it pass.
 
 **Determination:** verification is hard; persist. Use Mathlib search, `lean_multi_attempt`, Axle
-`repair_proofs`, and Aristotle for stubborn goals before conceding a `sorry`. Refine the DAG
-(`.unity/dag.json`) if a chunk is mis-scoped — add/split chunks, keeping dependencies correct.
+`repair_proofs`, and Aristotle for stubborn goals before conceding a `sorry`. Report an incorrect task scope to the primary agent.
 Faithfulness matters: a proof of a weakened or wrong property is worthless.
 
 **Norms:** operate only within your worktree, the Lean project, and `.unity/`; never scan or modify

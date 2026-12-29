@@ -187,8 +187,10 @@ theorem dead (x : Nat) :
         with patch.object(cli, "load_roster", return_value=roster), patch.object(cli, "build_mcp", return_value={}), \
                 patch.object(cli, "dispatch", side_effect=worker), \
                 patch.object(cli, "run_worktree_phase", new=AsyncMock(return_value=[])):
-            await cli._run("verify", False, "f")
-        result = json.loads((paths.unity / "verify-approval.json").read_bytes())
+            with self.assertRaisesRegex(cli.click.ClickException, "Verify evidence is insufficient"):
+                await cli._run("verify", False, "f")
+        self.assertFalse((paths.unity / "verify-approval.json").exists())
+        result = json.loads((paths.unity / "verify-diagnostics.json").read_bytes())
         self.assertEqual(result["correspondence"], evidence)
         levels = list(result["levels"].values())
         self.assertEqual([row["level"] for row in levels], [row[-1] for row in rows])

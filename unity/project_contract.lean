@@ -193,7 +193,8 @@ private partial def collectMeanings (env : Environment) (projects : NameSet)
   for dep in meaningDeps env ci do collectMeanings env projects dep
 
 private def extract (modules targets externals witnesses owned : List String)
-    (inventoryOnly : Bool := false) (optionalEvidence : Bool := false) : IO (Json × UInt32) := do
+    (inventoryOnly : Bool := false) (optionalEvidence : Bool := false)
+    (sourceRanges : Bool := false) : IO (Json × UInt32) := do
   let started ← IO.monoMsNow
   initSearchPath (← findSysroot)
   let mods := modules.toArray.map fun a => ({ module := a.toName, importAll := true } : Import)
@@ -209,6 +210,7 @@ private def extract (modules targets externals witnesses owned : List String)
   let mut projectRoots : Array Name := #[]
   let mut inventory : Array Json := #[]
   let mut projectRecords : List (String × Json) := []
+  let mut locations : List (String × Json) := []
   for (n, ci) in env.constants.toList do
     unless (moduleOf env n).any inventoryModules.contains do continue
     projectRoots := projectRoots.push n
@@ -218,6 +220,11 @@ private def extract (modules targets externals witnesses owned : List String)
     let direct := usedConstants ci.type ++
       ((ci.value? (allowOpaque := true)).map usedConstants).getD #[]
     if inventoryOnly then
+      if sourceRanges then
+        if let some r := declRangeExt.find? env n then
+          locations := (n.toString, Json.mkObj [
+            ("line", toJson r.selectionRange.pos.line), ("column", toJson r.selectionRange.pos.column),
+            ("end_line", toJson r.range.endPos.line), ("end_column", toJson r.range.endPos.column)]) :: locations
       -- Existing-project preservation is stricter than target statement
       -- identity: unrelated theorem proof bodies must not be rewritten either.
       -- These records stay outside the ordinary target semantic fingerprint.
@@ -336,7 +343,8 @@ private def extract (modules targets externals witnesses owned : List String)
   let audited ← IO.monoMsNow
   let compiledModules ← env.header.moduleNames.toList.mapM fun n => do
     return (← findOLean n).toString
-  return (Json.mkObj [("targets", Json.mkObj records),
+  let extra := if sourceRanges then [("source_ranges", Json.mkObj locations)] else []
+  return (Json.mkObj (extra ++ [("targets", Json.mkObj records),
     ("project_declarations", Json.arr inventory),
     ("project_records", Json.mkObj projectRecords),
     ("compiled_modules", toJson compiledModules),
@@ -353,14 +361,15 @@ private def extract (modules targets externals witnesses owned : List String)
       ("enumeration", toJson (enumerated - imported)),
       ("targets", toJson (targetsChecked - enumerated)),
       ("project_audit", toJson (audited - targetsChecked))]),
-    ("issues", Json.arr (issues.map Json.str))], if issues.isEmpty then 0 else 1)
+    ("issues", Json.arr (issues.map Json.str))]), if issues.isEmpty then 0 else 1)
 
 end UnityProjectContract
 
 def main (args : List String) : IO UInt32 := do
   let inventoryOnly := args.contains "--inventory-only"
   let optionalEvidence := args.contains "--optional-evidence"
-  let filtered := args.filter fun a => a != "--inventory-only" && a != "--optional-evidence"
+  let sourceRanges := args.contains "--source-ranges"
+  let filtered := args.filter fun a => a != "--inventory-only" && a != "--optional-evidence" && a != "--source-ranges"
   let modules := filtered.takeWhile (· != "--")
   let rest := filtered.dropWhile (· != "--")
   let requested := rest.drop 1
@@ -374,7 +383,7 @@ def main (args : List String) : IO UInt32 := do
       "usage: lake env <contract-executable> Module... -- Target... [--external Declaration...] [--prerequisite Declaration...] [--inventory-only]"])]).compress
     return 1
   try
-    let (result, code) ← UnityProjectContract.extract modules targets externals witnesses owned inventoryOnly optionalEvidence
+    let (result, code) ← UnityProjectContract.extract modules targets externals witnesses owned inventoryOnly optionalEvidence sourceRanges
     IO.println result.compress
     return code
   catch e =>

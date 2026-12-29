@@ -284,6 +284,12 @@ def main (args : List String) : IO UInt32 := do
   let (modules, rest) := args.span (· != "--")
   if modules.isEmpty then throw (IO.userError "no modules")
   let targets : NameSet := modules.foldl (fun s a => s.insert a.toName) {}
+  -- Keep all project names for dependency resolution. Import only the selected owner.
+  let (owners, rest) ← match rest with
+    | "--" :: "--module" :: owner :: remaining => do
+      unless modules.contains owner do throw (IO.userError "unknown module")
+      pure ([owner], if remaining.isEmpty then [] else "--" :: remaining)
+    | _ => pure (modules, rest)
   let contract? ← match rest with
     | ["--", path] =>
       match Json.parse (← IO.FS.readFile path) with
@@ -298,7 +304,7 @@ def main (args : List String) : IO UInt32 := do
     | some c => c.getArr?.toOption.getD #[c]
     | none => #[]
   let mut checks : Array (String × Json) := #[]
-  for module in modules do
+  for module in owners do
     -- Independent Lean modules may legitimately define the same name. Importing
     -- their union changes the project and can fail before inspection starts.
     let env ← importModules #[{ module := module.toName, importAll := true }] {} 0

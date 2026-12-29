@@ -4,12 +4,15 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import subprocess
 import time
-from contextlib import contextmanager
+import uuid
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -187,7 +190,8 @@ def attempted_reviewers(hooks, record: 'dict') -> 'set[str]':
             and item.get("feedback_sha256") == record.get("feedback_sha256")}
 
 
-def claim_representation_review(hooks, forum_dir: 'Path', task_id: 'str', author: 'str') -> 'dict':
+def claim_representation_review(hooks, forum_dir: 'Path', task_id: 'str', author: 'str', *,
+                                separate_copy=False) -> 'dict':
     """Claim a pending representation review for an author."""
     module = hooks._state()
     with module.transaction(forum_dir) as state:
@@ -202,7 +206,65 @@ def claim_representation_review(hooks, forum_dir: 'Path', task_id: 'str', author
         row.update(status="reviewing", owner=module._text(author, "author", 100))
         row["attempts"].append({"author": author, "status": "active", "started_at": time.time(),
                                 "feedback_sha256": row.get("feedback_sha256")})
+        if separate_copy:
+            row["attempts"][-1]["review_copy"] = {
+                "name": f"{hooks.PIPELINE}-view-review-{uuid.uuid4().hex}", "revision": row["main_sha"]}
         return {"status": "claimed", "review": deepcopy(row)}
+
+
+def _check_review_copy(root, record):
+    """Check the saved commit, index and working files before a review or a decision."""
+    from .. import worktree
+    from .runtime import _tracked_tree_matches
+
+    copy = record["attempts"][-1]["review_copy"]
+    tree = worktree.agent_worktree(root, copy["name"])
+    revision = record["main_sha"]
+    git = SimpleNamespace(_git=lambda cwd, *args: worktree._git(cwd, "--no-replace-objects", *args))
+    try:
+        worktree._owned_tree(copy["name"], tree, root)
+        if (revision == copy["revision"] and worktree.main_commit(tree) == revision
+                and not integration._git(tree, "status", "--porcelain", "--untracked-files=no")
+                and not integration._git(tree, "ls-files", "--others", "-z", "--", ".", ":!.unity", ":!.lake")
+                and _tracked_tree_matches(git, tree, revision)):
+            return
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("Cannot verify the representation review copy") from exc
+    raise ValueError("The representation review copy differs from the accepted revision")
+
+
+@contextmanager
+def _review_copy(root, record):
+    """Start at the saved revision. Keep a changed or uncertain worktree for inspection."""
+    from .. import worktree
+
+    root = root.resolve()
+    name = record["attempts"][-1]["review_copy"]["name"]
+    tree = worktree.agent_worktree(root, name)
+    branch = worktree.agent_branch(name)
+    revision = record["main_sha"]
+    if tree.parent.is_symlink() or tree.is_symlink() or tree.exists():
+        raise ValueError("Check the location of the representation review copy")
+    worktree.ensure_git_excludes(root, (".worktrees", ".unity/"))
+    integration._git(root, "worktree", "add", "-b", branch, str(tree), revision)
+    try:
+        worktree.link_runtime_state(tree, root)
+        worktree.record_worktree(root, tree)
+        if not (tree / ".lake").is_symlink():
+            worktree.symlink_lake_cache(tree, root)
+        _check_review_copy(root, record)
+        yield tree
+    finally:
+        ref = "refs/heads/" + branch
+        expected = [f"worktree {tree}", f"HEAD {revision}", f"branch {ref}"]
+        try:
+            if worktree._clean_worker(root, tree, expected):
+                integration._git(root, "worktree", "remove", str(tree))
+                integration._git(root, "update-ref", "--no-deref", "-d", ref, revision)
+            else:
+                logging.warning("Inspect the representation review copy at %s", tree)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.warning("Check the representation review copy at %s. %s", tree, exc)
 
 
 def _source_issue(hooks, state: 'dict', author: 'str', task_id: 'str', anchors: 'list[str]', description: 'str',
@@ -248,6 +310,8 @@ def submit_representation_review(hooks, forum_dir: 'Path', author: 'str', task_i
         anchors = {row["id"] for row in payload["anchors"]}
         if set(evidence["checked_anchor_ids"]) != anchors or len(evidence["checked_anchor_ids"]) != len(anchors):
             raise ValueError("representation review must cover the exact source anchors")
+        if "review_copy" in record["attempts"][-1]:
+            _check_review_copy(integration._project(forum_dir), record)
         record.update(status=evidence["verdict"], owner=None, review=evidence, reviewer=author,
                       finished_at=time.time())
         record["attempts"][-1].update(status="submitted", finished_at=time.time())
@@ -722,27 +786,34 @@ class Representation:
 
         if review_stop_requested(paths.project_root):
             return {"status": "stopped"}
-        claim = self.claim_representation_review(paths.forum, task_id, agent.name)
+        separate = pipeline in {"autoformalize", "formalize"}
+        claim = self.claim_representation_review(paths.forum, task_id, agent.name, separate_copy=separate)
         if claim["status"] != "claimed":
             return claim
         record = claim["review"]
         error = ""
         interrupted = False
+        copies = ExitStack()
         try:
             state = self._state().load_state(paths.forum)
             current = self.representation_review_input(state, task_id)
             if not current or current["input_sha256"] != record["input_sha256"]:
                 return {"status": "stale"}
-            tree = _formal_worktree(paths.project_root, agent.name)
-            worktree.link_runtime_state(tree, paths.project_root)
-            worktree.symlink_lake_cache(tree, paths.project_root)
             contract = state["formalization"]["contract"]
             material = {"input": record["input"], "main_sha": record["main_sha"],
                         "declarations": {name: contract["targets"][name] for name in record["input"]["targets"]},
                         "repairs": {key: state["source_repairs"][key] for key in record["input"]["repairs"]},
                         "source_diagnosis": record.get("source_diagnosis")}
-            if pipeline in {"autoformalize", "formalize"}:
+            if separate:
                 material["lean_files"] = await asyncio.to_thread(self._review_files, paths.project_root, record)
+                tree = copies.enter_context(_review_copy(paths.project_root, record))
+                instructions = "Use this separate copy of the accepted revision. Keep the files unchanged. "
+            else:
+                tree = _formal_worktree(paths.project_root, agent.name)
+                worktree.link_runtime_state(tree, paths.project_root)
+                worktree.symlink_lake_cache(tree, paths.project_root)
+                instructions = ("Your own worktree can contain unrelated private work; preserve it. "
+                                "Inspect the bound accepted revision, not your worktree's current files. ")
             artifact = review_artifacts.store_text(paths.project_root / ".unity" / "artifacts",
                 json.dumps(material, sort_keys=True), kind=f"{pipeline}_representation_review",
                 producer="Unity", source=record["input_sha256"])
@@ -752,10 +823,11 @@ class Representation:
                       + "\n" + (prompt_dir / f"{pipeline.upper()}_REPRESENTATION_REVIEW_TOOLS.md").read_text())
             env = _agent_runtime_env(paths, state, agent.name, task_id=task_id)
             env[f"UNITY_{pipeline.upper()}_PROFILE"] = "representation_review"
+            if separate:
+                env["GIT_NO_REPLACE_OBJECTS"] = "1"
             result = await review_spawn(agent, system,
                 f"Review task {task_id}, input {record['input_sha256']}. Exact review artifact: {artifact['artifact_id']}. "
-                "Read it with artifact_read. Your own worktree can contain unrelated private work; preserve it. "
-                "Inspect the bound accepted revision, not your worktree's current files. Submit the structured review.",
+                f"Read it with artifact_read. {instructions}Submit the structured review.",
                 tree, build_mcp(paths, "representation_review"),
                 interrupt_event=interrupt_event, env_overrides=env, own_process_group=True,
                 mcp_profile=pipeline, log_context={"command": pipeline, "run_id": state.get("run_id"),
@@ -775,6 +847,7 @@ class Representation:
             if isinstance(exc, ProviderLimit):
                 raise
         finally:
+            copies.close()
             record = self.finish_representation_attempt(paths.forum, record["input_sha256"], agent.name,
                 [row.name for row in roster.agents], error,
                 interrupted=interrupted or bool(interrupt_event and interrupt_event.is_set()))

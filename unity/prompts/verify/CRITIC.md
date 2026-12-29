@@ -21,6 +21,11 @@ in `.unity/verify-input.json`. Reject omissions, vacuous conditions and weakened
 Check the integer bounds, exceptions, state changes and other applicable program behavior.
 Do not run the supplied software. Only the primary writes `.unity/critic.json`.
 
+Check the operation definition, file, line and assumptions against each requested
+target. Check the meaning of each request in prose. For `All`, check the complete
+property list. A counterexample requires the same operation and assumptions.
+It has no positive proof level.
+
 For approval, give one entry in `correspondence` for every property ID in the graph.
 Include nonempty `rationale` and `assumptions` in each entry. State the limits of the result.
 Use one of these values for `kind`.
@@ -31,6 +36,13 @@ Use one of these values for `kind`.
 - `proved` requires the model theorem and a separate Lean `bridge` theorem.
   Check that this theorem connects the property to the specified program semantics.
 - `counterexample` requires a concrete `witness` that shows the requested property is false.
+
+For a positive result, require a theorem that proves
+`(∀ x, pre x → post x (model x)) ∧ pre sample ∧ ¬ post sample bad`.
+Check that the sample represents a valid input and that the wrong output fails
+on this input. Require V2 for a model proof, V3 for tested agreement and V4 or V5
+for proved correspondence. A successful build alone gives no approval.
+Keep a weak result available for correction. Do not label it verified.
 
 Compare the planned operation with the original source line and the actual Lean definitions.
 Use the exact planned assumptions if they are correct. Check the valid input and the
@@ -48,9 +60,9 @@ For example, a decision for one property can have this form.
 
 ```json
 {"approved":true,"verdict":"verified","correspondence":{
-  "chunk-2":{"kind":"model_proof","theorem":"Example.invariant",
-  "rationale":"The invariant holds for the Lean transition function.",
-  "assumptions":"The transfer to the program requires matching integer bounds."}
+  "chunk-2":{"kind":"model_proof","theorem":"App.inc_ok",
+  "rationale":"The model adds one modulo the word size. The property rejects a wrong output for zero.",
+  "assumptions":"32-bit unsigned input with modular addition."}
 }}
 ```
 
@@ -70,6 +82,8 @@ Consult the global unity library (`~/.unity/library/`).
   `"approved": true`, and never accompanies false);
 - `"advanced"` — not complete, but this round made real verified progress (new chunks merged,
   sorries closed, statements corrected);
+- `"rejected"` with `"approved": false` ends this run with a negative decision.
+  Use this verdict only for a final rejection. Use the progress verdicts for a repair.
 - `"stalled"` — no real progress, or regressions, or cheating found.
 When the verdict is not `"verified"`, your `.unity/CRITIC.md` must carry directives the next
 round can act on — separate **checker-wrong** issues (the statement/spec/chunk is wrong and must

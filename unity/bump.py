@@ -5745,7 +5745,7 @@ changes."""
                 "limitations": limitations,
                 "qualification": "Source token and scope audit; not transitive axiom certification or semantic equivalence."}
 
-    def _parse_diagnostics(self, output: 'str', root: 'Path') -> 'list[dict]':
+    def _parse_diagnostics(self, output: 'str', root: 'Path', *, stream=None) -> 'list[dict]':
         lines = self._ANSI.sub("", output).splitlines()
         root = Path(root).resolve()
 
@@ -5828,6 +5828,8 @@ changes."""
                     module_file = relative.as_posix()
                 else:
                     continue
+            if stream is not None:
+                stream.missing(module_file, str(filename))
             matches = [i for i, (_, module) in imports.items()
                        if module_file == module.replace(".", "/") + ".lean"]
             if matches:
@@ -6350,6 +6352,69 @@ changes."""
 
 
 bump_verification = Verification()
+
+
+class _BuildDiagnostics:
+    """Read complete lines once. Link import errors to missing files across batches."""
+
+    def __init__(self, root):
+        self.root = root
+        self.parts = defaultdict(list)
+        self.files = defaultdict(set)
+        self.imports = defaultdict(list)
+        self.rows = []
+        self.changed = False
+
+    def missing(self, module_file, filename):
+        """Update only the earlier import errors for this file."""
+        files = self.files[module_file]
+        if filename not in files:
+            files.add(filename)
+            for index in self.imports[module_file]:
+                self._link(index, files)
+
+    def _link(self, index, files):
+        row = dict(self.rows[index], related_missing_files=sorted(files))
+        del row["id"]
+        row["id"] = "diagnostic-" + bump_verification.digest(row)[:20]
+        self.rows[index] = row
+        self.changed = True
+
+    def drain(self, queue):
+        """Publish only source errors. The final build supplies the complete diagnostic set."""
+        ready = []
+        while not queue.empty():
+            channel, text = queue.get_nowait()
+            parts = self.parts[channel]
+            head, sep, tail = text.rpartition("\n")
+            if not sep:
+                parts.append(text)
+                continue
+            parts.append(head)
+            complete = "".join(parts)
+            # A missing-file message and its path can arrive in separate reads.
+            last = complete.rsplit("\n", 1)[-1]
+            if bump_verification._ANSI.sub("", last).strip() == "error: no such file or directory (error code: 2)":
+                ready.append(complete[:-len(last)])
+                parts[:] = [last, sep, tail]
+            else:
+                ready.extend((complete, sep))
+                parts[:] = [tail]
+        if not ready:
+            return None
+        self.changed = False
+        for row in bump_verification._parse_diagnostics("".join(ready), self.root, stream=self):
+            if not row.get("path"):
+                continue
+            index = len(self.rows)
+            self.rows.append(row)
+            self.changed = True
+            if row.get("module"):
+                module_file = row["module"].replace(".", "/") + ".lean"
+                self.imports[module_file].append(index)
+                if module_file in self.files:
+                    self._link(index, self.files[module_file])
+        return self.rows.copy() if self.changed else None
 
 
 class Controller:
@@ -7852,25 +7917,14 @@ class Controller:
             await self.prepare()
             bump_workflow.phase(self.paths, "repairing")
             self.initial_build = asyncio.create_task(self.build(stream=True))
-            streamed = ""
-            last_parsed = None
+            stream = _BuildDiagnostics(self.paths.project_root)
             while not self.initial_build.done():
                 if bump_workflow.stopped(self.paths):
                     return False
-                while not self.diagnostics_queue.empty():
-                    _, text = self.diagnostics_queue.get_nowait()
-                    streamed += text
-                # Do not publish an unfinished diagnostic line.
-                complete_text = streamed.rpartition("\n")[0]
-                # Pathless streaming errors can precede the source diagnostic
-                # that explains them. Only the completed build may schedule an
-                # environment/configuration task from those provisional lines.
-                parsed = [row for row in bump_verification._parse_diagnostics(complete_text, self.paths.project_root)
-                          if row.get("path")]
-                if parsed and parsed != last_parsed:
+                parsed = stream.drain(self.diagnostics_queue)
+                if parsed:
                     bump_tasks.refresh(self.paths.forum, self.inventory(), parsed,
                         main_sha=self.state()["main_sha"], config_revision=self.state()["config"]["revision"], complete=False)
-                    last_parsed = parsed
                     if not self.resume_checkpoint:
                         self.launch_ready()
                 await self.reap_workers()

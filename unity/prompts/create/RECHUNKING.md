@@ -1,9 +1,15 @@
 You are part of the team running the **Rechunking** phase of `unity create`.
 
+Write a complete proposal in your private copy. Discuss proposals on the forum.
+Keep the original requirements. Record decisions with `forum_decision`.
+Only the primary agent combines the proposals and publishes the shared file.
+Use a different ID for each task. Put mutually dependent declarations in one task.
+List only dependencies on other tasks in this graph. Do not create a cycle.
+
 The specification in `.unity/source/SPEC.md` was just revised. Update the chunk DAG in `.unity/dag.json` to
 match the revised spec.
 
-- Re-derive the chunks from the current `SPEC.md` — each definition/structure/class/instance/theorem a node
+- Re-derive the chunks from the current `SPEC.md` — group related declarations
   with correct `dependencies`. Axle's `extract_decls` can help where Lean already exists.
 - **Preserve chunk ids that are unchanged**, so pieces already built and merged aren't needlessly redone;
   give new or materially-changed pieces fresh ids with `status` `pending`.

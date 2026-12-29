@@ -1,5 +1,6 @@
 """Register and run the Unity commands."""
 
+import asyncio
 import json
 import os
 import re
@@ -15,11 +16,12 @@ import yaml
 
 from . import __version__, artifacts, autoformalize, bump, formalize, lake, optimize, prove, solve
 from .config import (
-    UNITY_DIRNAME, Paths, copy_new_file, find_unity_dir, load_paths, load_roster, project_entry,
+    UNITY_DIRNAME, Paths, copy_new_file, file_inventory, find_unity_dir, load_paths, load_roster, project_entry,
     require_unity_dir, save_source, source_name,
 )
-from .core import command as _command_core
-from .core.spawn import budgeted_command
+from .core import command as _command_core, spec, validation
+from . import orchestrator as reviewed
+from .core.spawn import ProviderLimit, budgeted_command
 from .forum import web
 from .interactive import run_interactive
 from .library import (
@@ -99,7 +101,7 @@ def _check_init(unity: Path) -> None:
         if path.exists() and path.is_dir() != (name in ("forum", "logs", "artifacts", "metrics")):
             raise ValueError(f"Unexpected file type: {path}")
     records = ("state.json", "dag.json", "critic.json", "finalized.json", "verify-input.json",
-               "bump", "bump-origin.json", "stop-requested")
+               "create-input.json", "bump", "bump-origin.json", "stop-requested")
     if (any(os.path.lexists(unity / name) for name in records) or any(unity.glob("*-worktree.json"))
             or any(p.is_symlink() or not p.is_dir() for p in (unity / "forum").rglob("*"))):
         raise ValueError(f"Saved work exists in {unity}. Keep the configuration. "
@@ -268,12 +270,86 @@ async def verify(targets, continue_):
     await _run("verify", continue_, targets)
 
 
+class _ReviewExit(click.ClickException):
+    """Keep the terminal result separate from the phase for continuation."""
+
+    def __init__(self, outcome, message):
+        super().__init__(message)
+        self.outcome = outcome
+
+
 async def _run(pipeline, continue_, targets=None):
-    """Keep a failed review available for correction on continuation."""
+    """Save the result of Create or Verify. Keep the phase for incomplete work."""
+    record = require_unity_dir() / f"{pipeline}-result.json"
+    record.unlink(missing_ok=True)
+    outcome = "failed"
     try:
         await _run_reviewed(pipeline, continue_, targets)
+        outcome = "accepted"
+    except _ReviewExit as exc:
+        outcome = exc.outcome
+        raise click.ClickException(exc.message) from exc
+    except ProviderLimit:
+        outcome = "blocked"
+        raise
+    except (asyncio.CancelledError, KeyboardInterrupt, click.Abort):
+        outcome = "stopped"
+        raise
     except (OSError, ValueError) as exc:
+        if isinstance(exc, FileNotFoundError) and exc.filename in ("lake", "git"):
+            outcome = "blocked"
         raise click.ClickException(str(exc)) from exc
+    finally:
+        artifacts._atomic_write(record, json.dumps({"command": pipeline, "outcome": outcome}).encode())
+
+
+def _requirements(paths, creating, targets):
+    """Keep a copy of the original instructions and identify each supplied file."""
+    goal = spec.scope_bytes(paths)
+    if creating:
+        files = file_inventory(paths.unity / "source")
+        files.pop("SPEC.md", None)
+        inputs = {"files": files, "goal": spec.digest(goal.decode())}
+    else:
+        inputs = verify_inputs(paths, targets)
+    return {"inputs": inputs, "requirements": goal.decode()}
+
+
+def _planning_files(paths):
+    """Identify the two shared planning files before an agent starts."""
+    return {name: validation._read(paths.unity / name) if os.path.lexists(paths.unity / name) else None
+            for name in ("source/SPEC.md", "dag.json")}
+
+
+async def _proposals(paths, roster, mcp, prompt, task, output, run_phase):
+    """Give each contributor a separate copy. Give the primary agent all proposals."""
+    others = [agent for agent in roster.agents if agent.name != roster.primary.name]
+    if not others:
+        return []
+    with tempfile.TemporaryDirectory(dir=paths.unity, prefix="proposals-") as folder:
+        roots = {}
+        for index, agent in enumerate(others):
+            root = roots[agent.name] = Path(folder) / str(index)
+            local = root / ".unity"
+            local.mkdir(parents=True)
+            for name in ("UNITY.md", "CRITIC.md", "dag.json", "verify-input.json", "create-input.json"):
+                source = paths.unity / name
+                if source.is_file():
+                    (local / name).write_bytes(validation._read(source))
+            source = paths.unity / "source"
+            if source.is_dir():
+                shutil.copytree(source, local / "source", symlinks=True)
+            else:
+                (local / "source").mkdir()
+        await run_phase(dispatch, others, roster, prompt + "\nUse only the private copy in this directory. "
+                        "Write your proposal there. Only the primary publishes the shared file.",
+                        task, roots, mcp)
+        proposals = []
+        for agent in others:
+            path = roots[agent.name] / ".unity" / output
+            if os.path.lexists(path):
+                proposals.append({"agent": agent.name, "proposal": validation._read(path).decode()})
+        return proposals
 
 
 async def _run_reviewed(pipeline, continue_, targets):
@@ -298,45 +374,89 @@ async def _run_reviewed(pipeline, continue_, targets):
     root = paths.project_root
     max_attempts = float(os.getenv("MAX_ATTEMPTS") or "inf")  # blank/unset = indefinite
     receipt = paths.unity / f"{pipeline}-approval.json"
-    scope = paths.unity / "verify-input.json"
-    if not creating:
-        if continue_ and (scope.exists() or resume):
-            saved = json.loads(scope.read_bytes())
-            if not isinstance(saved, dict) or not isinstance(saved.get("inputs"), dict):
-                raise ValueError("Verify requires the original input record")
-            targets = targets if targets is not None else saved["inputs"].get("targets")
-            if verify_inputs(paths, targets) != saved["inputs"]:
-                raise ValueError("Verify sources, goals or targets changed. Start a fresh run.")
-        else:
-            targets = targets or "All"
-            saved = {"inputs": verify_inputs(paths, targets)}
-            artifacts._atomic_write(scope, json.dumps(saved).encode())
-        if not _do("semiformalization") and not saved.get("properties"):
-            raise ValueError("Verify requires the original property list. Start a fresh run.")
-    if resume != "retrospective":
-        receipt.unlink(missing_ok=True)
+    scope = paths.unity / f"{pipeline}-input.json"
+    diagnostics = paths.unity / "verify-diagnostics.json"
+    if continue_ and (scope.exists() or resume):
+        saved = validation._record(scope)
+        if not isinstance(saved.get("inputs"), dict) or "requirements" not in saved:
+            raise ValueError(f"{pipeline} requires the original requirements. Start a fresh run.")
+        if not creating and targets is None:
+            targets = saved["inputs"].get("targets")
+    else:
+        targets = targets or "All"
+        saved = _requirements(paths, creating, targets)
+        artifacts._atomic_write(scope, json.dumps(saved).encode())
+
+    if not creating and not _do("semiformalization") and not saved.get("properties"):
+        raise ValueError("Verify requires the original property list. Start a fresh run.")
 
     def _approved(record):
         return record.get("approved") is True and record.get("verdict") == ("created" if creating else "verified")
 
+    # A stop can leave the primary's revision incomplete. It must be published again.
+    revising = creating and resume in ("creation", "recreation")
+
     def _check_inputs():
-        if not creating and (json.loads(scope.read_bytes()) != saved
-                             or verify_inputs(paths, targets) != saved["inputs"]):
-            raise ValueError("Verify sources, goals or targets changed during the run")
+        if (validation._record(scope) != saved or any(saved.get(k) != v
+                for k, v in _requirements(paths, creating, targets).items())):
+            raise ValueError(f"{pipeline.title()} sources, goals or targets changed during the run")
+        if creating and "specification" in saved and not revising:
+            if _planning_files(paths)["source/SPEC.md"] != saved["specification"].encode():
+                raise ValueError("The published Create specification changed")
+
+    _check_inputs()
+    if resume != "retrospective":
+        receipt.unlink(missing_ok=True)
+        if not creating:
+            diagnostics.unlink(missing_ok=True)
 
     def _check_stop():
         if stop_requested(root):
-            raise click.ClickException(f"{pipeline} stopped before completion")
+            raise _ReviewExit("stopped", f"{pipeline} stopped before completion")
 
-    async def _run_phase(operation, *args):
-        """Keep the current phase if an agent fails or the user stops the run."""
+    async def _run_phase(operation, *args, publish=None):
+        """Keep the phase if an agent fails or the user stops the run."""
+        nonlocal revising
         _check_stop()
+        before = _planning_files(paths)
         results = await operation(*args)
         _check_stop()
         for result in results or ():
+            if isinstance(result, (ProviderLimit, asyncio.CancelledError, KeyboardInterrupt, click.Abort)):
+                raise result
             if isinstance(result, BaseException):
                 raise click.ClickException(f"{pipeline} worker failed: {result}") from result
+        after = _planning_files(paths)
+        if any(before[k] != after[k] for k in before if k != publish):
+            if not creating and saved.get("properties"):
+                verify_properties(paths, saved["inputs"]["files"], saved["properties"], targets=targets)
+            raise ValueError("Only the primary agent can publish changes to the plan")
+        if publish == "source/SPEC.md":
+            text = validation._read(paths.unity / publish).decode()
+            if not text.strip():
+                raise ValueError("Create requires a specification")
+            revising = False
+            saved["specification"] = text
+            artifacts._atomic_write(scope, json.dumps(saved).encode())
         _check_inputs()
+
+    async def _plan(phase, task, *, specification=False):
+        """Collect independent proposals and let the primary publish one plan."""
+        prompt = load_prompt(f"{pipeline}/{phase.upper()}")
+        output = "source/SPEC.md" if specification else "dag.json"
+        proposals = await _proposals(paths, roster, mcp, prompt, task, output, _run_phase)
+        if proposals:
+            task += "\nReview the independent proposals. Publish the result in the shared file.\n" + json.dumps(
+                proposals, ensure_ascii=False)
+        await _run_phase(dispatch, [roster.primary], roster, prompt, task, root, mcp, publish=output)
+        if specification:
+            return
+        toposort(paths)
+        if not creating:
+            saved["properties"] = verify_properties(paths, saved["inputs"]["files"], saved.get("properties"),
+                                                    targets=targets)
+            artifacts._atomic_write(scope, json.dumps(saved).encode())
+        reviewed.start_graph(paths, pipeline, fresh=phase != "rechunking")
 
     if resume is None:
         if continue_:
@@ -361,27 +481,13 @@ async def _run_reviewed(pipeline, continue_, targets):
                            root, mcp)
 
         if _do("creation"):
-            await _run_phase(dispatch, roster.agents, roster, load_prompt("create/CREATION"),
-                           "Collaboratively design the library described in .unity/UNITY.md and write its full "
-                           "specification to .unity/source/SPEC.md.",
-                           root, mcp)
-
+            await _plan("creation", "Write the full specification in .unity/source/SPEC.md.", specification=True)
         if _do("chunking"):
-            await _run_phase(dispatch, roster.agents, roster, load_prompt("create/CHUNKING"),
-                           "Separate .unity/source/SPEC.md into chunks — each definition/structure/theorem/etc. a "
-                           "node with its dependencies; write .unity/dag.json.",
-                           root, mcp)
-            toposort(paths)
+            await _plan("chunking", "Write the tasks for .unity/source/SPEC.md in .unity/dag.json.")
     else:
         if _do("semiformalization"):
-            await _run_phase(dispatch, roster.agents, roster, load_prompt("verify/SEMIFORMALIZATION"),
-                           f"Model the source code in .unity/source/ and the verification goals in .unity/UNITY.md "
-                           f"(scope: {targets}) as a dependency DAG of chunks — data structures, function behaviors, "
-                           f"specifications, and the correctness properties to verify; write .unity/dag.json.",
-                           root, mcp)
-            saved["properties"] = verify_properties(paths, saved["inputs"]["files"], saved.get("properties"))
-            artifacts._atomic_write(scope, json.dumps(saved).encode())
-            toposort(paths)
+            await _plan("semiformalization", f"Model the sources and verification goals for {targets}. "
+                        "Write the operations, properties and prerequisites in .unity/dag.json.")
 
         if _do("exploration"):
             await _run_phase(dispatch, roster.agents, roster, load_prompt("verify/EXPLORATION"),
@@ -398,17 +504,14 @@ async def _run_reviewed(pipeline, continue_, targets):
         while (not approved) and (i < max_attempts) and not stop_requested(root):
             if creating:
                 if not finalized:
-                    await _run_phase(dispatch, roster.agents, roster, load_prompt("create/RECREATION"),
-                                   "Revise the specification in .unity/source/SPEC.md to address the issues raised during formalization.",
-                                   root, mcp)
-                    await _run_phase(dispatch, roster.agents, roster, load_prompt("create/RECHUNKING"),
-                                   "Re-chunk the revised .unity/source/SPEC.md into .unity/dag.json, keeping dependencies correct.",
-                                   root, mcp)
-                    toposort(paths)
+                    await _plan("recreation", "Revise .unity/source/SPEC.md to address the reported issues.",
+                                specification=True)
+                    await _plan("rechunking", "Update .unity/dag.json for the revised specification.")
                 (paths.unity / "finalized.json").write_text(json.dumps({"finalized": True}))
                 await _run_phase(run_worktree_phase, roster, paths, mcp, load_prompt("create/FORMALIZING"), "Formalize")
             else:
                 await _run_phase(run_worktree_phase, roster, paths, mcp, load_prompt("verify/VERIFYING"), "Verify")
+            reviewed.graph_progress(paths, pipeline)
             (paths.unity / "critic.json").write_text(json.dumps({"approved": False, "verdict": "stalled"}))
             await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/CRITIC"),
                            "Review the project. Write remaining issues to .unity/CRITIC.md. "
@@ -420,6 +523,8 @@ async def _run_reviewed(pipeline, continue_, targets):
             approved = _approved(decision)
             if decision.get("approved") is True and not approved:
                 raise ValueError(f"{pipeline} approval conflicts with the critic verdict")
+            if decision.get("approved") is False and verdict == "rejected":
+                raise _ReviewExit("rejected", f"{pipeline} rejected by the critic")
             if creating:
                 finalized = read_finalized(paths)
                 approved = approved and finalized
@@ -431,8 +536,9 @@ async def _run_reviewed(pipeline, continue_, targets):
         decision = critic_result(paths)
         approved = _approved(decision) and (not creating or read_finalized(paths))
     if not approved:
-        raise click.ClickException(f"{pipeline} ended without critic approval")
+        raise _ReviewExit("exhausted", f"{pipeline} ended without critic approval")
 
+    reviewed.graph_progress(paths, pipeline, require_dependencies=True)
     identity = review_identity(paths, pipeline, decision)
     if resume == "retrospective":
         previous = json.loads(receipt.read_bytes())
@@ -441,9 +547,11 @@ async def _run_reviewed(pipeline, continue_, targets):
     lake.build(root)
     report = {"identity": identity}
     if not creating:
-        properties = verify_properties(paths, saved["inputs"]["files"], saved["properties"])
+        properties = verify_properties(paths, saved["inputs"]["files"], saved["properties"], targets=targets)
         evidence = verify_evidence(root, properties, decision, levels=report.setdefault("levels", {}))
         report.update(inputs=saved["inputs"], properties=properties, correspondence=evidence)
+        artifacts._atomic_write(diagnostics, json.dumps(report, indent=2).encode())
+        reviewed.require_verify_levels(evidence, report["levels"])
     _check_inputs()
     _check_stop()
     if review_identity(paths, pipeline, critic_result(paths)) != identity:
@@ -453,6 +561,7 @@ async def _run_reviewed(pipeline, continue_, targets):
     await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/RETROSPECTIVE"),
                    "Distill lessons from this run into the library.",
                    root, mcp)
+    reviewed.graph_progress(paths, pipeline, require_dependencies=True)
     if receipt.read_bytes() != report_bytes or review_identity(paths, pipeline, critic_result(paths)) != identity:
         raise ValueError("The project changed during the retrospective")
     if not creating:

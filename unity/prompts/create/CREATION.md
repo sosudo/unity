@@ -16,10 +16,9 @@ Prefer designs that build cleanly on Mathlib: reuse existing structures and resu
 `lean_local_search` / Axle) rather than reinventing them, and keep dependencies between declarations clear
 — this becomes the chunk DAG next.
 
-**Work as a team on one shared document.** `.unity/source/SPEC.md` is shared. Coordinate on the forum:
-agree on the overall architecture, then claim sections (`forum_claim` with the section as the chunk) so two agents don't edit the
-same part at once and
-clobber each other. Build on the exploration findings. Discuss competing designs and converge — record an endorsed `forum_decision` when the team disagrees.
+Write a complete proposal in your private copy. Discuss proposals on the forum.
+Keep the original requirements. Record decisions with `forum_decision`.
+Only the primary agent combines the proposals and publishes the shared file.
 
 **Determination — design a real, complete library.** If the description is under-specified, make
 reasonable, well-justified design decisions and record them in the spec rather than leaving gaps. Be

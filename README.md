@@ -143,6 +143,18 @@ targets, and instructions remain frozen. Only the exact `## State` section in
 `.unity/UNITY.md` (outside a code fence, ending before the next level-one or
 level-two heading) is mutable progress text and excluded from the instruction identity.
 
+Formalize identifies an existing declaration by its full name, module and
+source location. If the verifier changes, `--continue` checks a separate
+copy of the original Git revision. Unity compares the protected files,
+dependencies and declarations. If these checks fail, Unity stops.
+After a successful check, Unity keeps the earlier record in
+`formalize-before-refresh-*.json` in the Formalize forum. It repeats
+the applicable checks and requests new reviews.
+
+Formalize and Autoformalize give each statement reviewer a clean Git
+worktree at the recorded candidate revision. The reviewer must keep the
+files unchanged. Unity preserves changed copies for inspection.
+
 Formalize preserves the existing project's declarations and interfaces while
 filling the selected gaps or adding the requested missing source material. It
 does not run the Architect/bootstrap phase or automatically change dependencies,
@@ -181,6 +193,10 @@ Current validation covers offline regressions and native Lean fixtures; a full
 provider-backed Formalize run has not yet been validated.
 
 ### Prove
+
+For contract inspection, Unity builds the project modules together.
+It runs Lean separately for each module and combines the results.
+This keeps each check in the import environment of the owning module.
 
 Unity checks the original statements and the project definitions that give them meaning.
 It checks the final proofs again, including dependencies that the task list hides.
@@ -242,6 +258,25 @@ continuation. This interface does not isolate the underlying file system.
 
 ### Create
 
+Create and Verify save the original instructions and source file hashes in
+`.unity/create-input.json` or `.unity/verify-input.json`. Use the `## State`
+section of `.unity/UNITY.md` for progress. Keep the original requirements
+and supplied files unchanged for `--continue`.
+
+Each contributor prepares a separate proposal. Only the primary agent
+publishes the Create specification and the task graph for either command.
+Use unique task IDs. Put mutually dependent declarations in one task.
+Unity rejects missing dependencies and cycles. The primary agent checks
+consensus and makes a squash commit with the subject
+`UNITY: merge chunk <id>`. A claim for a dependent task requires all its
+prerequisite commits on the project branch.
+
+Read `.unity/create-result.json` or `.unity/verify-result.json` after the run.
+Only `accepted` sets the phase to `done`. A final negative critic decision
+gives `rejected`. The attempt limit gives `exhausted`. A stop gives
+`stopped`. A provider limit gives `blocked`. Other errors give `failed`.
+The saved phase identifies the point of continuation.
+
 Create requires a final specification, a task graph, Lean sources, critic approval and
 a successful build. A stop, a worker error or an exhausted attempt limit leaves the run
 incomplete. The controller checks that the retrospective preserves the reviewed files.
@@ -259,7 +294,15 @@ When you're ready, hover over the `run` button, press `create`, and press the `s
 
 Verify saves the selected targets, input file hashes and property list in
 `.unity/verify-input.json`. Keep these inputs unchanged when you use `--continue`.
-Read `.unity/verify-approval.json` for the evidence and assumptions for each property.
+Each property must identify the source operation and the planned assumptions.
+For a specific target, use a name, file or `file:name`. For a description,
+include its exact text in the property’s `targets` list. If the saved plan
+lacks this information, start Verify again without `--continue`.
+
+Read `.unity/verify-diagnostics.json` for the evidence levels. A weak result
+stays visible there. Approval requires V2 for `model_proof`, V3 for `tested`
+and V4 or V5 for `proved`. Read `.unity/verify-approval.json` for the
+approved report. A counterexample is a separate negative finding.
 
 | Result | Evidence |
 |---|---|
@@ -286,7 +329,7 @@ positive level. V0 means that a model exists. A final report requires a build.
 
 For V2 and above, the plan identifies the source file, line, operation name,
 Lean definitions and assumptions in `operation`. Unity compares the checked
-Lean type with `∀ x, pre x → post x (model x)`. For V3 through V5, the theorem
+Lean type with `∀ x, pre x → post x (model x)`. For V2 through V5, the theorem
 must also prove `pre sample ∧ ¬ post sample bad` for one input. This establishes
 that a valid input exists and the postcondition rejects one incorrect result.
 V4 and V5 use a bridge proof. They do not require test records.
@@ -311,6 +354,10 @@ Finally, press the settings icon in the top right, and set your max attempts (ho
 Once you're ready, hover over the `run` button, press `verify`, and press the `start` button! In the `targets` box, you can put in specific functions/files from your source code you want verified (you can also leave it blank and the agents will treat everything as a target).
 
 ### Bump
+
+During the first build, Bump reads new compiler messages as complete lines
+become available. It can start repairs from these preliminary diagnostics.
+The full build result determines the final list of errors.
 
 If initial preparation stops, use `unity bump --continue`. Unity checks the saved target,
 Git revision and active jobs before it repeats incomplete setup in the same workspace.

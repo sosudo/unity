@@ -35,6 +35,8 @@ deciding. Consult the global unity library (`~/.unity/library/`).
   `"approved": true`, and never accompanies false);
 - `"advanced"` — not complete, but this round made real verified progress (new chunks merged,
   sorries closed, statements corrected);
+- `"rejected"` with `"approved": false` ends this run with a negative decision.
+  Use this verdict only for a final rejection. Use the progress verdicts for a repair.
 - `"stalled"` — no real progress, or regressions, or cheating found.
 When the verdict is not `"created"`, your `.unity/CRITIC.md` must carry directives the next
 round can act on — separate **checker-wrong** issues (the statement/spec/chunk is wrong and must

@@ -249,7 +249,7 @@ class Contract(_contract_core.ProjectContract):
         policy = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in (
             "formalize.py", "project_contract.lean", "formalize_workspace.lean", "core/contract.py",
             "core/spec.py", "core/runtime.py", "core/integration.py", "core/state.py", "core/workspace.py", "core/project.py",
-            "core/delta.py",
+            "core/delta.py", "core/command.py", "core/representation.py",
         )}
         return self.digest(policy)
 
@@ -276,6 +276,12 @@ class Project(_project_core.Project):
     _RUNTIME = {".git", ".lake", ".unity", ".worktrees", "lake-packages", "__pycache__"}
     _KINDS = {"theorem", "def", "opaque", "inductive", "constructor", "recursor", "quot", "axiom"}
 
+    def capture_baseline(self, root, target_scope="All", inspection=None, *, project_scope="all"):
+        """Record the verifier that checked the original project."""
+        policy = self.contract.policy_hash()
+        baseline = super().capture_baseline(root, target_scope, inspection, project_scope=project_scope)
+        return self._seal({**baseline, "inspector_policy_sha256": policy})
+
 
 formalize_project = Project()
 Spec.scope = formalize_project
@@ -294,6 +300,8 @@ import environment."""
     tempfile = tempfile
     _core = _delta_core
     cache_name = "formalize-original-contexts"
+    source_ranges = True
+    _DECL = _delta_core.RANGED_DECL
 
 
 formalize_delta = Delta()
@@ -543,7 +551,8 @@ class Representation(_representation_core.Representation):
 
     @lru_cache(maxsize=1)
     def _policy_hash(self) -> 'str':
-        return self._review_hash(Path(__file__))
+        """Bind each statement review to the verifier and the review rules."""
+        return self.contract.digest([self._review_hash(Path(__file__)), self.contract.policy_hash()])
 
     def current_representation_review(self, state: 'dict', task_id: 'str') -> 'dict | None':
         return _representation_core.current_representation_review(self, state, task_id)
@@ -729,6 +738,151 @@ async def formalize(continue_, targets=None, project_scope=None):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _saved_verifier(state):
+    """Identify the verifier that made the saved baseline and its module records."""
+    baseline = state.get("project_baseline") or {}
+    formal = state["formalization"]
+    bound = (formal.get("contract") or {}).get("project_baseline") or {}
+    if not isinstance(baseline, dict) or not isinstance(bound, dict):
+        return None
+    policy = baseline.get("inspector_policy_sha256")
+    if policy is None:
+        # Earlier baselines only stored the verifier in native checks.
+        contexts = bound.get("original_contexts") or {}
+        if isinstance(contexts, dict) and contexts:
+            receipt = next(iter(contexts.values()))
+            if isinstance(receipt, dict):
+                policy = receipt.get("inspector_policy_sha256")
+        if not policy:
+            policy = (formal.get("review_snapshot") or {}).get("policy_sha256")
+        if not policy:
+            for task in state.get("formal_tasks", {}).values():
+                key = task.get("accepted_candidate") or task.get("representation", {}).get("candidate_id")
+                candidate = state.get("formal_candidates", {}).get(key, {})
+                policy = (candidate.get("verification") or {}).get("policy_sha256")
+                if policy:
+                    break
+    return policy
+
+
+def _saved_checks(state):
+    """Check the seals with the recorded policy. Never use it to accept a result."""
+    saved = _saved_verifier(state)
+    if not saved or saved == formalize_contract.policy_hash():
+        return formalize_contract
+
+    class SavedDelta(Delta):
+        def _receipt_identity(self, baseline, module):
+            return {**super()._receipt_identity(baseline, module), "inspector_policy_sha256": saved}
+
+    checks = copy.copy(formalize_contract)
+    checks.project = copy.copy(formalize_project)
+    checks.delta = checks.project.delta = SavedDelta()
+    return checks
+
+
+def _regenerate_baseline(root, state, saved):
+    """Check the immutable Git revision again. Keep the exact input files and target scope."""
+    old = state["project_baseline"]
+    contract = state["formalization"].get("contract") or {}
+    bound = contract.get("project_baseline") or old
+    if (not saved.project.baseline_is_valid(old)
+            or contract and (not saved._baseline_matches(state, contract)
+                             or contract.get("sha256") != saved._seal_contract(contract)["sha256"])):
+        raise ValueError("Cannot refresh damaged Formalize evidence")
+    allowed = {row["lean_file"] for row in saved._binding_tasks(contract)}
+    # Check noneditable inputs before any Lake command. Check body edits with
+    # fresh source locations before building the current project.
+    _project_core.require_pinned_inputs(saved.project, root, bound, allowed_new_paths=allowed,
+                                        contract=saved, scope_module=saved.project)
+    _project_core.require_no_new_inputs(saved, root, bound, allowed)
+    project = formalize_project
+    with tempfile.TemporaryDirectory(prefix="formalize-original-") as directory:
+        tree = Path(directory).resolve()
+        project._git(root, "clone", "--quiet", "--no-checkout", "--shared", "--", str(root), str(tree))
+        project._git(tree, "-c", "core.hooksPath=/dev/null", "checkout", "-q", "-B", old["branch"], old["head"])
+        if (project._git(tree, "rev-parse", "HEAD") != old["head"]
+                or project._tracked(tree) != old["tracked_files"]
+                or formalize_contract._file_hashes(tree, build_dir=old["layout"]["build_dir"]) != old["files"]):
+            raise ValueError("The original Git inputs differ from the saved baseline")
+        _delta_core.link_original_packages(root, tree)
+        if formalize_contract._dependencies(tree) != old["environment"]["dependencies"]:
+            raise ValueError("The original project dependencies changed")
+        current = project.capture_baseline(tree, old["target_scope"], project_scope=project.mode(old))
+        current = project._seal({**current, "project_root": old["project_root"]})
+        expected = project._seal({**old, "inspector_policy_sha256": formalize_contract.policy_hash()})
+        if current != expected:
+            raise ValueError("The new verifier found different original project inputs or declarations")
+        if not contract:
+            return current, {}
+        files = {module: path for path, module in old["layout"]["modules"].items()}
+        names = bound["scope"]["existing_targets"]
+        plan = {"existing_targets": names, "chunks": [
+            {"lean_decl": name, "lean_file": files[bound["declarations"][name]["module"]]} for name in names]}
+        refreshed = project.bind_scope(current, plan, root=tree)
+        before = bound.get("original_contexts", {})
+        after = refreshed.get("original_contexts", {})
+        if set(before) != set(after):
+            raise ValueError("The original module set changed")
+        for module, record in before.items():
+            prior = record["inspection"]
+            updated = after[module]["inspection"]
+            keys = ("project_records", "project_axioms", "project_sorries", "project_used_axioms", "source_ranges")
+            if any(key in prior and prior[key] != updated.get(key) for key in keys):
+                raise ValueError("Original declaration evidence changed in " + module)
+        expected = {**bound, "origin_sha256": current["sha256"],
+                    "inspector_policy_sha256": current["inspector_policy_sha256"]}
+        if "original_contexts" in bound:
+            expected["original_contexts"] = after
+        if refreshed != project._seal(expected):
+            raise ValueError("The selected original declarations or scope changed")
+        result = formalize_contract._seal_contract({**contract, "project_baseline": refreshed})
+        if not formalize_contract._baseline_matches({"project_baseline": current}, result):
+            raise ValueError("The regenerated Formalize baseline does not match the original project")
+        return current, result
+
+
+def _save_refresh(paths, previous, baseline, contract):
+    """Save the old evidence. Request new checks and reviews for the adopted results."""
+    formalize_project.require_original_branch(paths.project_root, baseline)
+    formalize_project._require_clean(paths.project_root)
+    if contract and not formalize_contract._baseline_matches({"project_baseline": baseline}, contract):
+        raise ValueError("The recheck changed the original Formalize baseline")
+    with formalize_state.transaction(paths.forum) as state:
+        if (state != previous or worktree.main_commit(paths.project_root) != state["formalization"]["main_sha"]
+                or formalize_contract.policy_hash() != baseline["inspector_policy_sha256"]):
+            raise ValueError("The run, project or verifier changed during baseline regeneration")
+        formal = state["formalization"]
+        archive = paths.forum / ("formalize-before-refresh-" + formalize_state.digest(state) + ".json")
+        if archive.exists():
+            if json.loads(archive.read_text()) != state:
+                raise ValueError("Conflicting Formalize history")
+        else:
+            with tempfile.NamedTemporaryFile(mode="w", dir=paths.forum) as stream:
+                json.dump(state, stream, sort_keys=True)
+                stream.flush()
+                archive.hardlink_to(stream.name)
+        state["project_baseline"] = baseline
+        if contract:
+            formal["contract"] = contract
+            formalize_state._invalidate_review(state)
+            formal["accepted_verdict_id"] = None
+            if state["phase"] in {"critic", "complete"}:
+                state["phase"], formal["status"] = "formalizing", "active"
+            formalize_representation._policy_hash.cache_clear()
+            for key, task in state["formal_tasks"].items():
+                if task.get("faithfulness", {}).get("status") == "approved":
+                    task["faithfulness"] = {"status": "unreviewed", "verdict_id": None}
+                # A return to an earlier verifier must not restore its old approval.
+                prior = formalize_representation.current_representation_review(state, key)
+                if prior and prior.get("status") == "aligned":
+                    state["representation_reviews"].pop(prior["input_sha256"])
+                formalize_representation.queue_representation_review(state, key)
+        formalize_state._event(state, "formalize_baseline_regenerated", previous=archive.name,
+                               head=baseline["head"], baseline_sha256=baseline["sha256"],
+                               policy_sha256=baseline["inspector_policy_sha256"])
+
+
 async def _run_formalize(paths, continue_, targets, project_scope=None):
     root = paths.project_root
     max_attempts = _attempt_limit()
@@ -745,7 +899,8 @@ async def _run_formalize(paths, continue_, targets, project_scope=None):
     fresh = not previous.get("run_id")
     if fresh:
         _runtime_core.require_finished_merge(_hooks, paths)
-    if not fresh and not formalize_project.baseline_is_valid(previous.get("project_baseline")):
+    saved = formalize_contract if fresh else _saved_checks(previous)
+    if not fresh and not saved.project.baseline_is_valid(previous.get("project_baseline")):
         raise click.ClickException(
             "This Formalize run has no valid existing-project baseline; legacy state cannot be continued. "
             "Original sources and historical artifacts are preserved; use a separate project copy for migration."
@@ -757,7 +912,7 @@ async def _run_formalize(paths, continue_, targets, project_scope=None):
         raise click.ClickException("--continue cannot change the original --project-scope mode")
     selected_project_scope = project_scope or saved_project_scope
     saved_contract = previous.get("formalization", {}).get("contract") or {}
-    if not fresh and saved_contract and not formalize_contract._baseline_matches(previous, saved_contract):
+    if not fresh and saved_contract and not saved._baseline_matches(previous, saved_contract):
         raise click.ClickException(
             "saved Formalize contract does not match the original project baseline; "
             "refusing continuation before project execution"
@@ -767,6 +922,8 @@ async def _run_formalize(paths, continue_, targets, project_scope=None):
     if not fresh:
         _command_core.recover_sources(_hooks, formalize_jobs, formalize_state, paths, root)
         previous = formalize_state.load_state(paths.forum)
+        saved = _saved_checks(previous)
+    refresh = saved is not formalize_contract
     try:
         if fresh:
             # Clear only the prior invocation's stop before owned checks begin.
@@ -787,20 +944,33 @@ async def _run_formalize(paths, continue_, targets, project_scope=None):
             if worktree.main_commit(root) != previous["formalization"]["main_sha"]:
                 raise ValueError("project HEAD changed outside this Formalize run; refusing continuation")
             contract = previous["formalization"].get("contract") or {}
+            if refresh:
+                (paths.unity / "stop-requested").unlink(missing_ok=True)
+                click.echo("Checking the original Git revision with the current verifier...")
+                baseline, contract = _regenerate_baseline(root, previous, saved)
             formalize_project.require_pinned_inputs(
                 root, contract.get("project_baseline") or baseline,
                 allowed_new_paths={row["lean_file"] for row in formalize_contract._binding_tasks(contract)})
-            (paths.unity / "stop-requested").unlink(missing_ok=True)
+            if not refresh:
+                (paths.unity / "stop-requested").unlink(missing_ok=True)
             verification_baseline = contract.get("project_baseline") or baseline
             if formalize_scope.mode(verification_baseline) in {"changes", "libraries"}:
                 _prepare_formalize_environment(root, baseline=verification_baseline)
             else:
                 _prepare_formalize_environment(root)
             if contract:
-                issues = formalize_contract._project_context_issues(
-                    root, contract, formalize_contract._binding_tasks(contract),
-                    completed={key for key, row in previous["formal_tasks"].items() if row["status"] == "complete"},
-                    final=False)
+                completed = {key for key, row in previous["formal_tasks"].items() if row["status"] == "complete"}
+                if refresh and contract.get("bindings"):
+                    check = formalize_contract.check_formal_contract(
+                        root, contract, list(previous["formal_tasks"].values()), completed=completed)
+                    if not check["passed"]:
+                        raise ValueError("Formalize recheck failed: " + "; ".join(check["issues"]))
+                    contract = check["proposed_contract"]
+                    issues = []
+                else:
+                    issues = formalize_contract._project_context_issues(
+                        root, contract, formalize_contract._binding_tasks(contract),
+                        completed=completed, final=False)
             else:
                 issues = formalize_project.validate_baseline(root, baseline)
             if issues:
@@ -808,8 +978,10 @@ async def _run_formalize(paths, continue_, targets, project_scope=None):
         scope = scope_bytes(paths)
         formalize_state.initialize_source(
             paths.forum, hashlib.sha256(scope).hexdigest(), worktree.main_commit(root),
-            source, reset=fresh, project_baseline=baseline,
+            source, reset=fresh, project_baseline=previous["project_baseline"] if refresh else baseline,
         )
+        if refresh:
+            _save_refresh(paths, previous, baseline, contract)
         await _command_core.run_source_phases(
             _hooks, formalize_state, build_formalize_mcp, roster, paths, root, max_attempts,
         )

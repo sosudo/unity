@@ -309,9 +309,49 @@ def verify_inputs(paths, targets):
     return {"targets": targets, "goal": hashlib.sha256(spec.scope_bytes(paths)).hexdigest(), "files": files}
 
 
-def verify_properties(paths, files, original=None):
+def _verify_targets(properties, targets, files):
+    """Connect each requested target to its planned operation. Keep free text explicit."""
+    targets = spec._text(targets, "Verify targets")
+    requested = {part.strip() for part in re.split(r"[,\n]", targets) if part.strip()}
+    if not requested:
+        raise ValueError("Verify requires a target or All")
+    all_targets = targets.strip().casefold() == "all"
+    missing = set(requested)
+    for key, prop in properties.items():
+        op = prop.get("operation")
+        if not isinstance(op, dict):
+            raise ValueError(f"{key} needs a planned operation. Plan Verify again in a fresh run.")
+        file = spec._text(op.get("file"), f"{key} operation file")
+        name = spec._text(op.get("name"), f"{key} operation name")
+        spec._text(op.get("assumptions"), f"{key} operation assumptions")
+        if file not in prop["source_files"] or type(op.get("line")) is not int or op["line"] < 1:
+            raise ValueError(f"{key} needs the file and line of the supplied operation")
+        selected = set(prop.get("targets", []))
+        if all_targets and not selected:
+            continue
+        if not selected <= requested:
+            raise ValueError(f"{key} cites an unrequested Verify target")
+        matches = set()
+        for target in selected or requested:
+            selector = target.removeprefix("./")
+            if selector in files:
+                match = selector == file
+            elif ":" in selector or target.startswith("./"):
+                match = selector == f"{file}:{name}"
+            else:
+                match = selector == name or target in selected and re.search(r"\s", target)
+            if all_targets or match:
+                matches.add(target)
+        if not matches or selected - matches:
+            raise ValueError(f"{key} does not match the requested Verify target")
+        missing -= matches
+    if not all_targets and missing:
+        raise ValueError("Missing Verify targets: " + ", ".join(sorted(missing)))
+
+
+def verify_properties(paths, files, original=None, *, targets=None):
     """Identify the requested properties and their source files in the graph."""
-    graph = json.loads((paths.unity / "dag.json").read_text())
+    graph = validation._record(paths.unity / "dag.json")
     properties = {}
     seen = set()
     for row in spec._rows(graph.get("chunks") if isinstance(graph, dict) else None, "chunks"):
@@ -330,17 +370,19 @@ def verify_properties(paths, files, original=None):
                                   "source_files": sorted(sources)}
         if "statement" in row:
             properties[identifier]["statement"] = row["statement"]
+        if "targets" in row:
+            properties[identifier]["targets"] = sorted(spec._text(t, "Verify target")
+                                                        for t in spec._rows(row["targets"], "targets"))
         # Earlier versions did not save this field. Do not infer a binding on continuation.
         saved = original.get(identifier) if isinstance(original, dict) else None
         if "operation" in row and (saved is None or isinstance(saved, dict) and "operation" in saved):
             properties[identifier]["operation"] = row["operation"]
     if not properties:
         raise ValueError("Verify requires at least one property in dag.json")
-    if original is not None and (not isinstance(original, dict) or any(
-            key not in properties or properties[key] != value
-            or spec.digest(properties[key].get("operation")) != spec.digest(value.get("operation"))
-            for key, value in original.items())):
+    if original is not None and validation._encode(properties) != validation._encode(original):
         raise ValueError("The original Verify properties changed during verification")
+    if targets is not None:
+        _verify_targets(properties, targets, files)
     return properties
 
 
@@ -381,12 +423,17 @@ def _trace(files, operation, entry):
                     "source_sha256": hashlib.sha256(files[operation["file"]].read_bytes()).hexdigest()}
         if any(record.get(key) != value for key, value in expected.items()):
             return None
+        if any(k in record and validation._encode(record[k]) != validation._encode(operation.get(k))
+               for k in ("file", "line")):
+            return None
         cases = record.get("cases")
-        if validation._encode(cases) != validation._encode(entry["cases"]):
+        if not isinstance(cases, list) or not cases or validation._encode(cases) != validation._encode(entry["cases"]):
             return None
         seen = {}
         kinds = set()
         for case in cases:
+            if not isinstance(case, dict) or validation._encode(case["program"]) != validation._encode(case["model"]):
+                return None
             key = spec.digest(case["input"])
             result = spec.digest(case["program"])
             if seen.setdefault(key, result) != result:
@@ -394,27 +441,105 @@ def _trace(files, operation, entry):
             if case.get("category") in ("typical", "boundary", "exception", "random"):
                 kinds.add(case["category"])
         return {"file": trace, "inputs": len(seen), "categories": sorted(kinds)}
-    except (ValueError, OverflowError, RecursionError):
+    except (ValueError, KeyError, OverflowError, RecursionError):
         return None
+
+
+def _source_operation(source, filename, number, name):
+    """Match a declaration at the cited line. Never import or execute the source."""
+    suffix = Path(filename).suffix.lower()
+    if suffix in (".py", ".pyi"):
+        import ast
+
+        def declarations(node, prefix=""):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.AsyncFunctionDef, ast.FunctionDef, ast.ClassDef)):
+                    full = prefix + child.name
+                    if not isinstance(child, ast.ClassDef) and full == name:
+                        yield child.lineno
+                    yield from declarations(child, full + ".")
+                else:
+                    yield from declarations(child, prefix)
+        try:
+            return list(declarations(ast.parse(source))) == [number]
+        except (SyntaxError, ValueError, RecursionError):
+            return False
+    if suffix == ".lean":
+        from .core import workflow
+        namespace = []
+        for line, text in enumerate(workflow.mask_source(source).splitlines(), 1):
+            command = workflow._COMMAND.match(text)
+            if not command:
+                continue
+            kind = command["kind"]
+            word = re.match(workflow._IDENT, command["rest"].strip())
+            if kind == "#exit":
+                return False
+            if kind in ("namespace", "section", "mutual"):
+                namespace.append(word[0] if word and kind == "namespace" else "")
+            elif kind == "end" and namespace:
+                namespace.pop()
+            if line == number and kind in ("def", "abbrev") and word:
+                return name == ".".join(filter(None, [*namespace, word[0]]))
+        return False
+
+    # Recognize common declarations conservatively. A bare word or a call is insufficient.
+    if suffix not in {".c", ".h", ".cpp", ".cc", ".hpp", ".cs", ".java", ".rs", ".go",
+                      ".js", ".jsx", ".ts", ".tsx", ".swift", ".kt"}:
+        return False
+    masked = re.sub(r'''//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|(["'`])(?:\\[\s\S]|(?!\1)[^\\])*(?:\1|\Z)''',
+                    lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    lines = masked.splitlines()
+    if not 1 <= number <= len(lines) or not name.isidentifier():
+        return False
+    keyword = {".go": "func", ".rs": "fn", ".kt": "fun", ".swift": "func",
+               ".js": "function", ".jsx": "function"}.get(suffix)
+    prefix = (rf"(?:\w+[ \t]+)*{keyword}[ \t]+" if keyword else
+              r"(?!(?:return|throw|new|await|yield|else|if|while|switch|for|case)\b)(?:[\w.:<>]+[ \t]+)+(?:\*[ \t]*)?")
+    declaration = prefix + re.escape(name) + r"\s*\([^;{}()]*\)[^;{}]*\{"
+    return bool(re.match(declaration, "\n".join(lines[number - 1:]).lstrip(" \t")))
 
 
 def _uses_artifact(contract, name):
     """Require references to the source and assumptions in the body of the semantics function."""
-    body = next((row["value"] for row in contract.get("bindings", [])
-                 if row["name"] == _application(name)[1]), None)
+    definitions = {spec.digest(row["name"]): row["value"] for row in contract.get("bindings", [])}
+    body = definitions.get(spec.digest(_application(name)[1]))
     for _ in range(3):
         if not body or body[0] != "lam":
             return False
         body = body[3]
+
+    used_arguments = {}
+
     def references(expr):
-        # Lean counts from the innermost binder. Follow a local value only if the body uses it.
+        # Lean counts from the innermost binder. Follow only the inputs that a local helper uses.
         match expr[0]:
             case "bvar":
                 return {expr[1]}
             case "app":
-                if expr[1][0] != "lam":
-                    return references(expr[1]) | references(expr[2])
-                inner, value = expr[1][3], expr[2]
+                args = []
+                while expr[0] == "app":
+                    args.append(expr[2])
+                    expr = expr[1]
+                key = spec.digest(expr[1]) if expr[0] == "const" else None
+                function = definitions.get(key) if key else expr
+                if key not in used_arguments and function and function[0] == "lam":
+                    if key:
+                        used_arguments[key] = set()  # Break cycles in recursive definitions.
+                    arity = 0
+                    while function[0] == "lam":
+                        function = function[3]
+                        arity += 1
+                    used = {arity - 1 - i for i in references(function)}
+                    if key:
+                        used_arguments[key] = used
+                else:
+                    used = used_arguments.get(key, range(len(args)))
+                result = references(expr)
+                for index, argument in enumerate(reversed(args)):
+                    if index in used:
+                        result |= references(argument)
+                return result
             case "proj":
                 return references(expr[3])
             case "lam" | "forallE":
@@ -433,12 +558,14 @@ def _uses_artifact(contract, name):
 def _verify_level(files, prop, entry, kernel):
     """Report the scope of the available evidence. Keep the critic's decision separate."""
     result = {"level": None, "assumptions": entry["assumptions"], "program_executed": False}
-    if entry["kind"] == "counterexample":
-        return {**result, "scope": "The critic reported a counterexample."}
-    result.update(level="V1", scope="The project builds. The link to the requested operation is unknown.")
+    counterexample = entry["kind"] == "counterexample"
+    if counterexample:
+        result.update(scope="The critic reported a counterexample.")
+    else:
+        result.update(level="V1", scope="The project builds. The link to the requested operation is unknown.")
     op = prop.get("operation")
     if not isinstance(op, dict) or not all(isinstance(op.get(k), str) and op[k].strip()
-                                          for k in ("file", "name", "model", "pre", "post", "assumptions")):
+                                          for k in ("file", "name", "assumptions")):
         return result
     filename, number = op["file"], op.get("line")
     if filename not in prop["source_files"] or filename not in files or type(number) is not int:
@@ -447,11 +574,11 @@ def _verify_level(files, prop, entry, kernel):
         source = files[filename].read_bytes().decode()
     except UnicodeDecodeError:
         return result
-    lines = source.splitlines()
-    result["source_anchor"] = bool(1 <= number <= len(lines) and re.search(
-        r"(?<!\w)" + re.escape(op["name"]) + r"(?!\w)", lines[number - 1]))
+    result["source_anchor"] = _source_operation(source, filename, number, op["name"])
     result["assumptions_match"] = op["assumptions"] == entry["assumptions"]
-    if not result["source_anchor"] or not result["assumptions_match"]:
+    if counterexample or not result["source_anchor"] or not result["assumptions_match"]:
+        return result
+    if not all(isinstance(op.get(k), str) and op[k].strip() for k in ("model", "pre", "post")):
         return result
     model, pre, post = op["model"], op["pre"], op["post"]
     if any(kernel.get(n, {}).get("kind") != "def" for n in (model, pre, post)):
@@ -502,6 +629,29 @@ def _verify_level(files, prop, entry, kernel):
             semantics, ["strVal", source], ["strVal", entry["assumptions"]], x):
         result.update(level="V5", scope="The checked equality includes the source and assumptions as arguments.")
     return result
+
+
+def require_verify_levels(evidence, levels):
+    """Require the evidence for each claimed result. Keep weak results for diagnosis."""
+    if not evidence or levels.keys() != evidence.keys():
+        raise ValueError("Verify requires an evidence level for each property")
+    allowed = {"model_proof": ("V2",), "tested": ("V3",), "proved": ("V4", "V5")}
+    errors = []
+    for key, entry in evidence.items():
+        level, kind = levels[key], entry["kind"]
+        if level.get("source_anchor") is not True or level.get("assumptions_match") is not True:
+            errors.append(f"{key} requires the exact source operation and planned assumptions")
+        elif kind == "counterexample":
+            if level["level"] is not None:
+                errors.append(f"{key} cannot report a positive proof for a counterexample")
+        elif kind not in allowed:
+            errors.append(f"{key} has an unknown Verify result")
+        elif level["level"] not in allowed[kind]:
+            errors.append(f"{key} requires {' or '.join(allowed[kind])} for {kind}")
+        elif level.get("nonvacuous") is not True or level.get("rejects_fault") is not True:
+            errors.append(f"{key} requires a valid input and rejection of a wrong result on that input")
+    if errors:
+        raise ValueError("Verify evidence is insufficient. " + ". ".join(errors))
 
 
 def verify_evidence(root, properties, decision, *, levels=None):
@@ -568,11 +718,9 @@ def review_identity(paths, command, decision):
                 or not isinstance(plan, dict) or not spec._rows(plan.get("chunks"), "chunks")):
             raise ValueError("Create requires a specification, a task graph and Lean source files")
     files.extend(root / name for name in ("lean-toolchain", "lakefile.lean", "lakefile.toml", "lake-manifest.json"))
-    files.append(paths.unity / "dag.json")
+    files.extend(paths.unity / name for name in ("dag.json", f"{command}-input.json", f"{command}-graph.json"))
     if command == "create":
         files.extend([paths.unity / "source/SPEC.md", paths.unity / "finalized.json"])
-    else:
-        files.append(paths.unity / "verify-input.json")
     return spec.digest({"command": command, "decision": decision,
                         "goal": hashlib.sha256(spec.scope_bytes(paths)).hexdigest(),
                         "files": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -582,8 +730,7 @@ def review_identity(paths, command, decision):
 def critic_result(paths) -> dict:
     """Return the critic record. Treat an invalid record as a missing decision."""
     try:
-        value = json.loads((paths.unity / "critic.json").read_text())
-        return value if isinstance(value, dict) else {}
+        return validation._record(paths.unity.resolve() / "critic.json")
     except (ValueError, OSError):
         return {}
 
@@ -596,83 +743,202 @@ def read_approved(paths) -> bool:
 def read_finalized(paths) -> bool:
     """Require the explicit decision that the specification is final."""
     try:
-        data = json.loads((paths.unity / "finalized.json").read_bytes())
-        return isinstance(data, dict) and data.get("finalized") is True
+        return validation._record(paths.unity.resolve() / "finalized.json").get("finalized") is True
     except (ValueError, OSError):
         return False
 
 
-def toposort(paths) -> None:
-    """Toposort the chunk dependency graph in .unity/dag.json into layers (Kahn's),
-    writing `layers` back. For the forum viewer + the agents' own traversal — never used
-    to gate dispatch. Re-run whenever chunks change. Ported from unity_agent._toposort_chunks."""
-    dag_path = paths.unity / "dag.json"
-    if not dag_path.exists():
-        _console.print("[red]no .unity/dag.json to toposort[/red]")
-        return
-    data = json.loads(dag_path.read_text())
-    chunks = data.get("chunks", [])
-    if not chunks:
-        return
+def _dependencies(graph, *, kernel=False):
+    """Read both dependency formats. Reject ambiguous task and Forum identifiers."""
+    if not isinstance(graph, dict) or not graph.get("chunks"):
+        raise ValueError("The task graph must have at least one chunk")
+    edges, threads = {}, set()
+    for row in spec._rows(graph["chunks"], "chunks"):
+        if not isinstance(row, dict):
+            raise ValueError("Each chunk must be an object")
+        key = spec._text(row.get("id"), "chunk ID")
+        if key != row["id"] or not kernel and (not key.isprintable() or "/" in key or "\\" in key):
+            raise ValueError("Invalid chunk ID")
+        thread = key if key.startswith("chunk-") else "chunk-" + key
+        if key in edges or not kernel and thread in threads:
+            raise ValueError(f"Duplicate chunk ID or Forum thread: {key}")
+        threads.add(thread)
+        parents = edges[key] = set()
+        for entry in spec._rows(row.get("dependencies", []), "dependencies"):
+            parent = entry.get("chunk_id") if isinstance(entry, dict) else entry
+            if not isinstance(parent, str) or not parent.strip() or parent in parents:
+                raise ValueError(f"Invalid or duplicate dependency for {key}")
+            parents.add(parent)
+    for key, parents in edges.items():
+        missing = parents - edges.keys()
+        if missing:
+            raise ValueError(f"Missing dependencies for {key}: {', '.join(sorted(missing))}")
+    return edges
 
-    chunk_ids = {c["id"] for c in chunks}
-    in_degree = {c["id"]: 0 for c in chunks}
-    dependents = {c["id"]: [] for c in chunks}
-    for c in chunks:
-        for dep in c.get("dependencies", []):
-            dep_id = dep["chunk_id"] if isinstance(dep, dict) else dep
-            if dep_id in chunk_ids:
-                in_degree[c["id"]] += 1
-                dependents[dep_id].append(c["id"])
 
+def _layers(edges, *, kernel=False):
+    """Order each set of independent chunks by ID."""
+    children = integration.consumers_of(edges)
+    degree = {key: len(parents) for key, parents in edges.items()}
     layers = []
-    ready = sorted(cid for cid in chunk_ids if in_degree[cid] == 0)
+    ready = sorted(key for key, count in degree.items() if not count)
     while ready:
         layers.append(ready)
-        nxt = []
-        for cid in ready:
-            for child in dependents[cid]:
-                in_degree[child] -= 1
-                if in_degree[child] == 0:
-                    nxt.append(child)
-        ready = sorted(nxt)
-
-    remaining = {cid for cid, deg in in_degree.items() if deg > 0}
+        following = []
+        for key in ready:
+            for child in children.get(key, ()):
+                degree[child] -= 1
+                if not degree[child]:
+                    following.append(child)
+        ready = sorted(following)
+    remaining = sorted(key for key, count in degree.items() if count)
     if remaining:
-        _console.print(f"[yellow]cycle in DAG involving {sorted(remaining)}; appending as final layer[/yellow]")
-        layers.append(sorted(remaining))
+        if not kernel:
+            raise ValueError("Dependency cycle. Put mutually dependent declarations in one chunk.")
+        # The Prove inventory keeps one ID per kernel declaration.
+        _console.print(f"[yellow]cycle in DAG involving {remaining}; appending as final layer[/yellow]")
+        layers.append(remaining)
+    return layers
 
-    data["layers"] = layers
-    dag_path.write_text(json.dumps(data, indent=2))
+
+def graph_layers(graph):
+    """Validate a proposed Create or Verify graph before publication."""
+    return _layers(_dependencies(graph))
+
+
+def toposort(paths) -> None:
+    """Write the dependency layers only after the complete graph passes its checks."""
+    from .artifacts import _atomic_write
+
+    path = paths.unity / "dag.json"
+    data = validation._record(path)
+    kernel = (data.get("source") == "kernel" and (paths.unity / "state.json").is_file()
+              and validation._record(paths.unity / "state.json").get("command") == "prove")
+    data["layers"] = _layers(_dependencies(data, kernel=kernel), kernel=kernel)
+    _atomic_write(path, json.dumps(data, indent=2).encode())
+
+
+def _graph_head(paths, edges):
+    """Require the project branch for every graph that depends on merge evidence."""
+    root = paths.project_root
+    if not (root / ".git").exists() and not any(edges.values()):
+        return None, None
+    branch = integration._branch(root)
+    if any(edges.values()) and not branch.startswith("refs/heads/"):
+        raise ValueError("Prerequisite merges require a project branch")
+    return branch, integration._git(root, "rev-parse", "--verify", "HEAD")
+
+
+def _graph_record(paths, command, branch):
+    """Read the publication record for this command, project and branch."""
+    saved = validation._record(paths.unity / f"{command}-graph.json")
+    if (saved.pop("sha256", None) != integration.digest(saved) or saved.get("command") != command
+            or saved.get("root") != str(paths.project_root) or saved.get("branch") != branch):
+        raise ValueError("The saved graph does not match this project and branch")
+    return saved
+
+
+def start_graph(paths, command, *, fresh=False):
+    """Bind a published plan to its branch. Keep merges only for unchanged tasks and inputs."""
+    from .artifacts import _atomic_write
+
+    graph = validation._record(paths.unity / "dag.json")
+    edges = _dependencies(graph)
+    layers = _layers(edges)
+    tasks = {row["id"]: row for row in graph["chunks"]}
+    branch, head = _graph_head(paths, edges)
+    previous = {} if fresh else _graph_record(paths, command, branch)
+    hashes, after = {}, {}
+    for layer in layers:
+        for key in layer:
+            row = {k: v for k, v in tasks[key].items() if k != "status"}
+            hashes[key] = integration.digest([row, sorted(hashes[parent] for parent in edges[key])])
+            same = previous.get("tasks", {}).get(key) == hashes[key]
+            after[key] = previous["after"][key] if same else head
+    saved = dict(command=command, root=str(paths.project_root), branch=branch, graph=integration.digest(graph),
+                 base=previous.get("base", head), published=head, tasks=hashes, after=after)
+    saved["sha256"] = integration.digest(saved)
+    _atomic_write(paths.unity / f"{command}-graph.json", validation._encode(saved))
+
+
+def _graph_merges(root, record, edges, head):
+    """Read exact squash commits in order. Ignore other branches and work before publication."""
+    from itertools import batched
+
+    if head is None:
+        return {}
+    base = record["base"]
+    activate = {}
+    for key, revision in record["after"].items():
+        activate.setdefault(revision, set()).add(key)
+    activate.setdefault(record["published"], set())
+    active = activate.pop(base, set())
+    merged = {}
+    parent = base
+    tree = integration._git(root, "rev-parse", f"{base}^{{tree}}")
+    # Git's %s format can join separate lines into a valid receipt. Read the raw message.
+    log = integration._git(root, "log", "--first-parent", "--reverse", "--no-show-signature",
+                           "-z", "--format=%H%x00%P%x00%T%x00%B", f"{base}..{head}", "--")
+    prefix = "UNITY: merge chunk "
+    fields = log.removesuffix("\0").split("\0") if log else ()
+    for sha, parents, current_tree, message in batched(fields, 4, strict=True):
+        subject = message.partition("\n\n")[0].removesuffix("\n")
+        if parents.split(" ")[0] != parent:
+            raise ValueError("The saved task history changed")
+        if subject.startswith(prefix) and parents == parent and current_tree != tree:
+            key = subject[len(prefix):]
+            if key in active:
+                if not edges[key] <= merged.keys():
+                    raise ValueError(f"Chunk {key} was merged before its dependencies")
+                merged[key] = sha
+        active.update(activate.pop(sha, ()))
+        parent, tree = sha, current_tree
+    if parent != head or activate:
+        raise ValueError("The project no longer contains the published task history")
+    return merged
+
+
+def graph_progress(paths, command, *, require_dependencies=False):
+    """Check the current plan and return the task IDs that the primary has released."""
+    graph = validation._record(paths.unity / "dag.json")
+    edges = _dependencies(graph)
+    branch, head = _graph_head(paths, edges)
+    record = _graph_record(paths, command, branch)
+    if record.get("graph") != integration.digest(graph):
+        raise ValueError("The published task graph changed")
+    merged = _graph_merges(paths.project_root, record, edges, head)
+    pending = sorted(edges.keys() - merged.keys())
+    blocked = sorted(key for key in pending if not edges[key] <= merged.keys())
+    if blocked and require_dependencies:
+        raise ValueError("Missing prerequisite merges for " + ", ".join(blocked))
+    return {"merged": merged, "pending": pending, "blocked": blocked, "ready": sorted(set(pending) - set(blocked))}
 
 
 async def run_worktree_phase(roster, paths, mcp, base_prompt, verb):
-    """Set up per-agent worktrees, dispatch once, tear down. Shared by the formalization /
-    proving / optimization phases — `verb` is the action word for the task ("Formalize",
-    "Prove", "Optimize"). Agents traverse the (dynamic) DAG, sign up for chunks, and reach
-    consensus + merge entirely via the forum + prompt. Python does NOT traverse dag.json."""
+    """Dispatch only ready work. The primary merges each result after consensus."""
     root = paths.project_root
     if stop_requested(root):
         _console.print("[yellow]stop requested — skipping worktree phase[/yellow]")
         return
-    worktrees = {}
-    for a in roster.agents:
-        wt = worktree.create_worktree(a.name, root)
-        worktree.symlink_lake_cache(wt, root)
-        worktrees[a.name] = wt
-
+    command = {"Formalize": "create", "Verify": "verify"}[verb]
+    progress = graph_progress(paths, command)
     main_branch = worktree.detect_main_branch(root)
     task = (
-        f"{verb} the project by working through .unity/dag.json (it is dynamic — re-read it as "
-        f"you go). Sign up for chunks with forum_claim, work in your worktree and commit, post "
-        f"each finished chunk with forum_result, and review + forum_endorse (or forum_object) "
-        f"teammates' results. The primary checks forum_consensus and squash-merges each mergeable "
-        f"chunk into '{main_branch}' as 'UNITY: merge chunk <id>'."
+        f"{verb} the ready chunks in .unity/dag.json. Current ready IDs: {json.dumps(progress['ready'])}. "
+        "Use forum_claim before work. A dependent chunk can become ready during this turn. "
+        "Report the result with forum_result. Review other results with forum_endorse or forum_object. "
+        f"The primary checks forum_consensus and squash-merges each approved chunk into '{main_branch}' "
+        "with the exact subject 'UNITY: merge chunk <id>'. Only the primary can merge. "
+        "If all chunks have merged, check the critic's instructions for repairs."
     )
     contract = load_prompt("FORUM_CONTRACT")
+    worktrees = {}
     try:
+        for a in roster.agents:
+            wt = worktrees[a.name] = worktree.create_worktree(a.name, root)
+            worktree.symlink_lake_cache(wt, root)
         return await dispatch(roster.agents, roster, base_prompt + "\n\n" + contract, task, worktrees, mcp)
     finally:
-        for a in roster.agents:
-            worktree.cleanup_worktree(a.name, worktrees[a.name], root)
+        for name, wt in worktrees.items():
+            worktree.cleanup_worktree(name, wt, root)
         library.update_strengths(roster, paths.unity / "forum")

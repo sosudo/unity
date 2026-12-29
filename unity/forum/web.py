@@ -2177,7 +2177,11 @@ def _saved_run(command: str) -> dict | None:
             if command in {"create", "verify"}:
                 if not marker:
                     return None
-                path = unity / ("verify-input.json" if command == "verify" else "create-approval.json")
+                path = unity / f"{command}-input.json"
+                for label in ("graph", "approval"):
+                    record = unity / f"{command}-{label}.json"
+                    if record.exists() or record.is_symlink():
+                        owner[label] = validation._record(record)
             else:
                 path = forum / "prove-state.json"
         elif command == "bump":

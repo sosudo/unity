@@ -1,5 +1,6 @@
 """Check worktree recovery and the completion decisions of Create and Verify."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -97,7 +98,7 @@ class WorktreeRecoveryTests(unittest.TestCase):
         self.assertEqual(self.draft.read_text(), "later edits")
 
 
-class CompletionTests(unittest.IsolatedAsyncioTestCase):
+class CompletionFixture:
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -130,9 +131,14 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         if phase in {"creation", "recreation"}:
             (self.paths.unity / "source/SPEC.md").write_text("Define the identity function.")
         if phase in {"chunking", "rechunking", "semiformalization"}:
-            (self.paths.unity / "dag.json").write_text(json.dumps({
-                "chunks": [{"id": "f", "dependencies": [], "type": "property",
-                            "summary": "f preserves its argument", "source_files": ["program.py"]}]}))
+            row = {"id": "f", "dependencies": [], "type": "property",
+                   "summary": "f preserves its argument", "source_files": ["program.py"]}
+            if phase == "semiformalization":
+                entry = (self.evidence or {}).get("f", {})
+                row["operation"] = dict(file="program.py", line=1, name="f", model="model", pre="pre",
+                                        post="post", semantics="impl",
+                                        assumptions=entry.get("assumptions", "Integer inputs."))
+            (self.paths.unity / "dag.json").write_text(json.dumps({"chunks": [row]}))
         if phase == "critic":
             data = {"approved": self.approval, "verdict": "created" if self.approval else "stalled"}
             if self.evidence is not None:
@@ -142,6 +148,8 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
                 (self.paths.unity / "stop-requested").touch()
         return [RuntimeError("worker error")] if self.failure else [None]
 
+
+class CompletionTests(CompletionFixture, unittest.IsolatedAsyncioTestCase):
     async def test_exhaustion_and_malformed_approval_cannot_finish(self):
         for command in ("create", "verify"):
             for value in (False, "false", 1, [], None):
@@ -372,8 +380,10 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         (root / "lean-toolchain").write_text("leanprover/lean4:v4.34.1\n")
         (root / "lakefile.toml").write_text('name = "Example"\n[[lean_lib]]\nname = "Example"\n')
         (root / "Example.lean").write_text("def model (x : Nat) := x\n"
-            "theorem model_ok (n : Nat) : model n = n := rfl\n"
-            "theorem bridge (n : Nat) : model n = id n := rfl\n"
+            "def pre (_ : Nat) := True\ndef post (x y : Nat) := x = y\ndef impl (n : Nat) := n\n"
+            "theorem model_ok : (∀ n, pre n → post n (model n)) ∧ pre 0 ∧ ¬ post 0 1 :=\n"
+            "  ⟨fun _ _ => rfl, trivial, by unfold post; decide⟩\n"
+            "theorem bridge (n : Nat) : model n = impl n := rfl\n"
             "theorem incomplete : True := by sorry\n")
         self.approval = True
         valid = {"theorem": "model_ok", "rationale": "Identity on Nat", "assumptions": "Natural inputs"}
@@ -392,11 +402,23 @@ class CompletionTests(unittest.IsolatedAsyncioTestCase):
         entry = {"kind": "model_proof", "theorem": "model_ok",
                  "rationale": "The property holds for all model inputs.", "assumptions": "Pure function"}
         self.approval = True
-        kernel = {"model_ok": {"contract": {"decl": "model_ok"}, "kind": "theorem"}}
+        from unity.orchestrator import _application as app
+        x = ["bvar", 1]
+        formula = ["forallE", "", "Nat", ["forallE", "", app("pre", ["bvar", 0]),
+                                            app("post", x, app("model", x))]]
+        guard = app("And", app("pre", "0"), app("Not", app("post", "0", "1")))
+        kernel = {name: {"kind": "def"} for name in ("model", "pre", "post")}
+        kernel["model_ok"] = {"contract": {"decl": "model_ok", "type": app("And", formula, guard)},
+                               "kind": "theorem"}
+        source = self.paths.unity / "source"
+        cases = [{"input": 1, "program": 1, "model": 1}]
+        (source / "trace.json").write_text(json.dumps(dict(
+            program="f", model="model", cases=cases, assumptions="Pure function",
+            source_sha256=hashlib.sha256((source / "program.py").read_bytes()).hexdigest())))
         api = cli.prove.prove_contract
         with patch.object(api, "inspect", return_value=(kernel, None)), \
                 patch.object(api, "freeze_contract", return_value={}), patch.object(api, "verify_final") as check:
-            for row in (entry, {**entry, "kind": "tested", "cases": [{"input": 1, "program": 1, "model": 1}]}):
+            for row in (entry, {**entry, "kind": "tested", "cases": cases, "trace": "trace.json"}):
                 self.evidence = {"f": row}
                 await cli._run("verify", False, "f")
                 report = json.loads((self.paths.unity / "verify-approval.json").read_bytes())

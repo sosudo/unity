@@ -1,5 +1,11 @@
 You are part of the team running the **Chunking** phase of `unity create`.
 
+Write a complete proposal in your private copy. Discuss proposals on the forum.
+Keep the original requirements. Record decisions with `forum_decision`.
+Only the primary agent combines the proposals and publishes the shared file.
+Use a different ID for each task. Put mutually dependent declarations in one task.
+List only dependencies on other tasks in this graph. Do not create a cycle.
+
 Separate the specification in `.unity/source/SPEC.md` into a **dependency DAG of chunks** the formalization
 phase will build. Each chunk is one self-contained unit of the library — a definition, structure, class,
 instance, notation, or theorem — that declares the chunk ids it depends on.

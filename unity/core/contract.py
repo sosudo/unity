@@ -387,6 +387,7 @@ def _inspect_environment(
                    *(["--external", *externals] if externals else []),
                    *(["--prerequisite", *witnesses] if witnesses else []),
                    *(["--owned", *owned] if project and module_context is not None else []),
+                   *(["--source-ranges"] if pipeline == "formalize" and module_context is not None and _inventory_only else []),
                    *(["--optional-evidence"] if _optional_evidence else []),
                    *(["--inventory-only"] if _inventory_only else [])],
             cwd=root, owner="Unity", task_id="contract", serialize_build=True,

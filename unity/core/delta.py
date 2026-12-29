@@ -13,6 +13,9 @@ from pathlib import Path
 
 # Shared regular expressions. Each pipeline module keeps its own name for each one.
 DECL = re.compile(r"(?m)^(?:@[\[][^\n]*\]\s*)?(?:(?:public|meta|private|protected|noncomputable)\s+)*(theorem|lemma|def|opaque|axiom)\s+([A-Za-z_][\w'.]*)\b")
+RANGED_DECL = re.compile(
+    r"(?m)^[ \t]*(?:@\[[^\n]*?\]\s*)*(?:(?:public|meta|private|protected|noncomputable|partial|unsafe)\s+)*"
+    r"(theorem|lemma|def|opaque|axiom)\s+((?:«[^»\n]+»|[\w'.])+)")
 COMMAND = re.compile(r"(?m)^[ \t]*(?:@[\[][^\n]*\]\s*)?(?:(?:public|meta|private|protected|noncomputable|local|scoped)\s+)*(?:theorem|lemma|def|opaque|axiom|instance|structure|class|inductive|namespace|section|end|open|variable|universe|attribute|notation|infix|prefix|postfix|syntax|macro|elab|initialize|set_option|export|import|mutual)\b")
 # Commands can be nested under `open ... in`, `set_option ... in`, etc.
 # Scan keyword tokens anywhere outside comments/strings, not merely line starts.
@@ -234,6 +237,32 @@ def receipt_valid(delta, receipt: dict, baseline: dict, module: str, *, project)
         return False
 
 
+def link_original_packages(root: Path, original: Path) -> None:
+    """Use the pinned packages in the separate copy of the original project."""
+    # Lake dependency checkouts are shared only after their exact source
+    # fingerprints matched. The root build directory is never shared.
+    manifest = json.loads((original / "lake-manifest.json").read_text()) if (original / "lake-manifest.json").exists() else {}
+    packages_dir = Path(manifest.get("packagesDir", ".lake/packages"))
+    if packages_dir.is_absolute() or ".." in packages_dir.parts:
+        raise ValueError("unsupported external package directory for original context")
+    package_link = original / packages_dir
+    if (root / packages_dir).is_dir() and not package_link.exists():
+        package_link.parent.mkdir(parents=True, exist_ok=True)
+        package_link.symlink_to((root / packages_dir).resolve(), target_is_directory=True)
+    for package in manifest.get("packages", []):
+        if package.get("type") != "path":
+            continue
+        path = Path(package["dir"])
+        if path.is_absolute():
+            continue
+        if ".." in path.parts:
+            raise ValueError("original-context inspection requires an absolute or in-project path dependency")
+        target = original / path
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to((root / path).resolve(), target_is_directory=True)
+
+
 def original_context(delta, root: Path, baseline: dict, module: str, *, contract, project, cache_name: str) -> dict:
     """Inspect one original module from the immutable Git sources.
 
@@ -276,28 +305,7 @@ def original_context(delta, root: Path, baseline: dict, module: str, *, contract
                 path = original / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(content)
-        # Lake dependency checkouts are shared only after their exact source
-        # fingerprints matched. The root build directory is never shared.
-        manifest = json.loads((original / "lake-manifest.json").read_text()) if (original / "lake-manifest.json").exists() else {}
-        packages_dir = Path(manifest.get("packagesDir", ".lake/packages"))
-        if packages_dir.is_absolute() or ".." in packages_dir.parts:
-            raise ValueError("unsupported external package directory for original context")
-        package_link = original / packages_dir
-        if (root / packages_dir).is_dir() and not package_link.exists():
-            package_link.parent.mkdir(parents=True, exist_ok=True)
-            package_link.symlink_to((root / packages_dir).resolve(), target_is_directory=True)
-        for package in manifest.get("packages", []):
-            if package.get("type") != "path":
-                continue
-            path = Path(package["dir"])
-            if path.is_absolute():
-                continue
-            if ".." in path.parts:
-                raise ValueError("original-context inspection requires an absolute or in-project path dependency")
-            target = original / path
-            if not target.exists():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.symlink_to((root / path).resolve(), target_is_directory=True)
+        link_original_packages(root, original)
         layout = copy.deepcopy(baseline["layout"])
         layout["verification_modules"] = {p: m for p, m in layout["modules"].items() if m == module}
         build = contract.build_sources(original, full=False, layout=layout, task_id="original-context")
@@ -345,7 +353,10 @@ def bind_scope(delta, root: Path | None, baseline: dict, dag: dict, *, project) 
             for row in [chunk, *chunk.get("outputs", [])]:
                 name, path = row.get("declaration", row.get("lean_decl")), row.get("lean_file")
                 if name in proposed and path in baseline["layout"]["modules"]:
-                    candidates[name] = baseline["layout"]["modules"][path]
+                    module = baseline["layout"]["modules"][path]
+                    if delta.source_ranges and name in candidates and candidates[name] != module:
+                        raise ValueError("ambiguous original module for existing target: " + name)
+                    candidates[name] = module
         # Existing declarations must have an explicit planned source file. Never
         # search every library by importing it into one speculative environment.
         missing = set(proposed) - set(candidates)
@@ -425,6 +436,47 @@ def import_insertion(delta, original: str, offset: int, addition: str) -> bool:
             and addition.endswith("\n"))
 
 
+def _original_locations(delta, baseline, path, masked):
+    """Bind each editable name to its original module and exact source position."""
+    module = baseline["layout"]["modules"].get(path)
+    evidence = baseline["original_contexts"].get(module, {}).get("inspection", {})
+    ranges = evidence.get("source_ranges")
+    if ranges is not None and not isinstance(ranges, dict):
+        raise ValueError("Invalid original declaration locations in " + path)
+    starts = [0, *(m.end() for m in re.finditer("\n", masked))]
+
+    def offset(line, column):
+        if (type(line) is not int or type(column) is not int or not 1 <= line <= len(starts)
+                or column < 0 or starts[line - 1] + column >= (starts[line] if line < len(starts) else len(masked) + 1)):
+            raise ValueError("Invalid original declaration location in " + path)
+        return starts[line - 1] + column
+
+    matches = (list(delta._DECL.finditer(masked))
+               if ranges is None and not re.search(r"(?m)^\s*namespace\b", masked) else [])
+    regions = {}
+    for name, row in baseline["declarations"].items():
+        if row["module"] != module:
+            continue
+        if ranges is not None:
+            location = ranges.get(name)
+            if not isinstance(location, dict):
+                raise ValueError("Missing original declaration location for " + name)
+            start = offset(location.get("line"), location.get("column"))
+            end = offset(location.get("end_line"), location.get("end_column"))
+            if start >= end or start in regions or any(
+                    other != name and other.rsplit(".", 1)[-1] == name.rsplit(".", 1)[-1]
+                    and isinstance(pos, dict) and pos.get("line") == location["line"]
+                    and pos.get("column") == location["column"] for other, pos in ranges.items()):
+                raise ValueError("Ambiguous original declaration location in " + path)
+            regions[start] = (name, end)
+        else:
+            # Older records only permit a unique, fully written name in its module.
+            exact = [m for m in matches if m[2] == name]
+            if len(exact) == 1:
+                regions[exact[0].start(2)] = (name, len(masked))
+    return regions
+
+
 def require_source_edits(delta, root: Path, baseline: dict, *, allowed_new_paths) -> None:
     """Check that edits keep the original commands and only make permitted changes."""
     selected = set(baseline["scope"]["existing_targets"])
@@ -443,18 +495,28 @@ def require_source_edits(delta, root: Path, baseline: dict, *, allowed_new_paths
         masked = delta._masked(original)
         regions = []
         commands = list(delta._COMMAND.finditer(masked))
+        locations = _original_locations(delta, baseline, path, masked) if delta.source_ranges else None
         for match in delta._DECL.finditer(masked):
             short = match.group(2)
-            candidates = [n for n in selected if n == short or n.endswith("." + short)]
-            if len(candidates) != 1:
-                continue
-            name = candidates[0]
+            end = next((cmd.start() for cmd in commands if cmd.start() > match.start()), len(original))
+            if locations is not None:
+                name, limit = locations.get(match.start(2), (None, 0))
+                if name not in selected:
+                    continue
+                short = short.removeprefix("_root_.")
+                if name != short and not name.endswith("." + short):
+                    continue
+                end = min(end, limit)
+            else:
+                candidates = [n for n in selected if n == short or n.endswith("." + short)]
+                if len(candidates) != 1:
+                    continue
+                name = candidates[0]
             row = baseline["declarations"].get(name, {})
             if row.get("module") != baseline["layout"]["modules"].get(path):
                 continue
             if name not in set(baseline["project_axioms"]) | set(baseline["project_sorries"]):
                 continue
-            end = next((cmd.start() for cmd in commands if cmd.start() > match.start()), len(original))
             assignment = masked.find(":=", match.end(), end)
             if match.group(1) == "axiom":
                 # Axiom-to-theorem syntax changes the command header. Its
@@ -592,6 +654,7 @@ def validate(delta, root: Path, baseline: dict, inspection: dict | None, *, fina
 class Delta:
     """Compare the proposed source with the original source."""
 
+    source_ranges = False
     _DECL = DECL
     _COMMAND = COMMAND
     _ENV_MUTATION = ENV_MUTATION

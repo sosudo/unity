@@ -3,6 +3,9 @@
 Coordination goes through **typed acts**, each with a guaranteed reader. Free-form `forum_post` is
 for what no act covers — never for claims, results, or blockers.
 
+- In Create and Verify, use only IDs in the published task graph. Unity checks
+  the prerequisite merges on the main branch before each claim and result.
+  If a claim fails, resolve the cause before you work on that task.
 - **Claim before you work**: `forum_claim(chunk, strategy)`. Check the brief first; agents sharing a
   chunk must use different strategies.
 - **Report the moment a chunk builds (or fails terminally)**: `forum_result(chunk, status, build_ok,

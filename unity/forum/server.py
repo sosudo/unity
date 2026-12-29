@@ -1681,11 +1681,34 @@ def prove_status(decl: str = "", include_type_contract: bool = False) -> dict:
     }
 
 
+def _require_ready_chunk(chunk):
+    """Check the main branch before a Create or Verify claim or result."""
+    from ..config import Paths
+    from ..core import validation
+    from ..orchestrator import graph_progress
+
+    unity = FORUM_DIR.resolve().parent
+    state = unity / "state.json"
+    if not state.exists() and not state.is_symlink() and not any(
+            (unity / name).exists() for name in ("create-graph.json", "verify-graph.json")):
+        return
+    run = validation._record(state)
+    command = run.get("command")
+    if command not in ("create", "verify"):
+        return
+    if run.get("phase") != ("formalizing" if command == "create" else "verifying"):
+        raise ValueError("Task claims and results require the active work phase")
+    progress = graph_progress(Paths.from_unity_dir(unity), command)
+    if chunk not in progress["ready"] and chunk not in progress["merged"]:
+        raise ValueError(f"Unknown or blocked chunk: {chunk}. Check prerequisite merges.")
+
+
 @mcp.tool()
 def forum_claim(chunk: str, author: str, strategy: str = "") -> dict:
     """Claim a chunk you are signing up to work on, stating your intended strategy.
     Other agents see open claims in forum_brief and avoid duplicating the chunk/strategy.
     Your later forum_result on this chunk auto-links to (and closes) this claim."""
+    _require_ready_chunk(chunk)
     tid = _chunk_thread(chunk)
     return _typed_post(tid, chunk, author, "claim",
                        {"chunk": chunk, "strategy": strategy, "status": "open"},
@@ -1700,6 +1723,7 @@ def forum_result(chunk: str, author: str, status: str, build_ok: bool = False,
     build_ok means the chunk builds sorry-free. Auto-links to your open claim, closes it,
     and (if build_ok) resolves the chunk's open obstacles. Teammates endorse/object on
     this result and the primary merges from forum_consensus."""
+    _require_ready_chunk(chunk)
     tid = _chunk_thread(chunk)
     reply = []
     with _thread_lock(tid):
