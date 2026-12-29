@@ -30,7 +30,7 @@ from . import artifacts
 from . import spawn as _shared_spawn
 from . import worktree as _shared
 from .config import Agent, Paths, load_paths, load_roster
-from .core import integration, schedule
+from .core import integration, schedule, validation
 from .core import spawn as _spawn_core
 from .core import workflow as _workflow_core
 from .core import workspace
@@ -1733,10 +1733,16 @@ section can request a helper program."""
         if not path.resolve().is_relative_to(directory.resolve()):
             raise ValueError("metric definition escapes .unity/metrics")
         definition = path.read_text()
-        sections = {}
+        sections, primary = {}, definition
         for match in re.finditer(r"(?m)^##\s+(.+)\s*$", definition):
             end = re.search(r"(?m)^##\s+", definition[match.end():])
-            sections[match.group(1).strip().lower()] = definition[match.end():match.end() + end.start() if end else len(definition)].strip()
+            stop = match.end() + end.start() if end else len(definition)
+            key = match.group(1).strip().lower()
+            if key == "secondary limits":
+                if key in sections:
+                    raise ValueError("Use only one Secondary limits section")
+                primary = (definition[:match.start()] + definition[stop:]).rstrip("\n") + "\n"
+            sections[key] = definition[match.end():stop].strip()
         helpers = {}
         for section in ("score function", "metric function"):
             value = sections.get(section, "").strip()
@@ -1756,7 +1762,7 @@ section can request a helper program."""
             payload = helper.read_bytes()
             helpers[filename] = {"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload), "section": section}
         default = Path(__file__).parent / "defaults" / "metrics" / (name + ".md")
-        builtin = name if default.is_file() and default.read_text() == definition else None
+        builtin = name if default.is_file() and default.read_text() == primary else None
         result = {"schema_version": 1, "name": name, "definition": definition,
                         "definition_sha256": hashlib.sha256(definition.encode()).hexdigest(),
                         "helpers": helpers, "builtin": builtin,
@@ -1766,6 +1772,15 @@ section can request a helper program."""
                         "qualification": "Markdown specification; helper presence alone is not execution evidence."}
         # Opt-in only. In particular, retain the exact old metric hash when this
         # section is absent; stopped runs must not acquire a new scoring method.
+        if "secondary limits" in sections:
+            try:
+                limits = json.loads(sections["secondary limits"], object_pairs_hook=validation._object)
+            except ValueError as exc:
+                raise ValueError("Secondary limits must be a JSON object with unique keys") from exc
+            if (not isinstance(limits, dict) or limits.keys() - {"source_bytes", "declarations", "imports"}
+                    or any(type(value) is not int or value < 0 for value in limits.values())):
+                raise ValueError("Secondary limits must give nonnegative integers for source_bytes, declarations or imports")
+            result["secondary_limits"] = limits
         if "evaluator" in sections:
             try:
                 evaluator = json.loads(sections["evaluator"])
@@ -2295,6 +2310,64 @@ the actual changes."""
                 "returncode": next((row["returncode"] for row in builds if row["returncode"]), 0),
                 "qualification": "Configured default targets plus selected modules resolved through actual Lake ownership; unowned/missing files are unchecked, never counted as passed. No additional executable tests are implied."}
 
+    def _bound(self, subject, row, metric, identity, method=None):
+        """Check the task name as well as the source, metric and method."""
+        return self.validate_measurement_binding(row, metric, identity, method) and row["subject"] == subject
+
+    def _secondary_source(self, root, identity):
+        """Count the bytes, declarations and imports in all project Lean files."""
+        files, size, declarations = {}, 0, 0
+        for path, sha in identity["files"].items():
+            if not path.endswith(".lean") or path == "lakefile.lean":
+                continue
+            source = self._relative(root, path)
+            if source.is_symlink():
+                raise ValueError("Cannot measure secondary limits on a source link")
+            data = source.read_bytes()
+            if hashlib.sha256(data).hexdigest() != sha:
+                raise ValueError("Source changed during secondary measurement")
+            size += len(data)
+            imports = []
+            for _, command in optimize_tasks._commands(optimize_tasks.mask_source(data.decode()).splitlines()):
+                kind = command["kind"]
+                if kind == "import":
+                    names = re.sub(r"^all\s+", "", command["rest"].strip())
+                    imports.extend(re.findall(optimize_tasks._IDENT, names))
+                elif kind in optimize_tasks._DECL:
+                    declarations += 1
+            files[path] = {"imports": imports}
+        return self._seal({"source_sha256": identity["sha256"], "files": files,
+                           "counts": {"source_bytes": size, "declarations": declarations,
+                                      "imports": sum(len(row["imports"]) for row in files.values())}})
+
+    def _secondary_report(self, before, after, limits):
+        """Compare both source inventories. Follow imports in both revisions."""
+        graph, modules, uncertain = defaultdict(set), {}, set()
+        old, new = before.get("secondary_source"), after.get("secondary_source")
+        for record, source, identity in ((before, old, before["identity"]), (after, new, after["source_identity"])):
+            if not self._valid(source) or source.get("source_sha256") != identity["sha256"]:
+                raise ValueError("Missing or stale secondary measurement")
+            mapped = record["build"]["selected_modules"]
+            modules.update(mapped)
+            edges, unknown = _workflow_core.module_inputs(source["files"], mapped)
+            uncertain.update(unknown)
+            for path, inputs in edges.items():
+                graph[path].update(inputs)
+        left, right = before["identity"]["files"], after["source_identity"]["files"]
+        changed = {path for path in graph if left.get(path) != right.get(path)}
+        direct = {path for path, inputs in graph.items() if inputs & changed}
+        downstream = integration.affected(graph, direct)
+        growth = {k: new["counts"][k] - value for k, value in old["counts"].items()}
+        issues = [{"kind": "secondary_limit_exceeded", "measure": name, "growth": growth[name], "limit": limit}
+                  for name, limit in sorted(limits.items()) if growth[name] > limit]
+        return {"passed": not issues, "issues": issues, "limits": deepcopy(limits), "growth": growth,
+                "before": dict(old["counts"]), "after": dict(new["counts"]), "changed_files": sorted(changed),
+                "before_sha256": old["source_sha256"], "after_sha256": new["source_sha256"],
+                "downstream_files": sorted(downstream), "unresolved_import_files": sorted(uncertain),
+                "downstream_modules": sorted({modules.get(path, ".".join(Path(path).with_suffix("").parts))
+                                              for path in downstream}),
+                "qualification": "Counts use Lean source text. Import paths can be incomplete. Keep all build checks."}
+
     def capture_baseline(self, root, *, metric, scope, measurements=None, lake_args=(), project_root=None):
         root = Path(root).resolve()
         if not self._valid(metric):
@@ -2308,16 +2381,17 @@ the actual changes."""
         if not build["passed"] and metric.get("builtin") != "completion":
             raise ValueError("baseline build failed; only completion accepts an initially broken project")
         measured = deepcopy(measurements or {})
-        for row in measured.values():
-            if not self.validate_measurement_binding(row, metric, identity):
+        for subject, row in measured.items():
+            if not self._bound(subject, row, metric, identity):
                 raise ValueError("baseline measurement is not source/metric bound")
         audit = {"sources": self._source_audit(root, identity["files"])}
+        extra = {"secondary_source": self._secondary_source(root, identity)} if "secondary_limits" in metric else {}
         if self.file_identity(root, scope=scope, lake_args=lake_args) != identity or self.load_metric(root, metric["name"]) != metric:
             raise ValueError("source or metric changed while recording Optimize baseline")
         return self._seal({"schema_version": 1, "created_at": time.time(), "identity": identity,
                       "source_identity": identity, "main_sha": identity["main_sha"], "scope": deepcopy(scope),
                       "metric": deepcopy(metric), "build": build, "measurements": measured,
-                      "audit": audit})
+                      "audit": audit, **extra})
 
     def _comparisons(self, baseline, measurements, metric, identity, judgments=None):
         comparisons, issues = {}, []
@@ -2328,9 +2402,9 @@ the actual changes."""
             before, after = original.get(subject), measurements.get(subject)
             if before is None or after is None:
                 issues.append({"kind": "measurement_coverage_changed", "subject": subject})
-            elif not self.validate_measurement_binding(before, metric, baseline["identity"]):
+            elif not self._bound(subject, before, metric, baseline["identity"]):
                 issues.append({"kind": "invalid_baseline_measurement", "subject": subject})
-            elif not self.validate_measurement_binding(after, metric, identity):
+            elif not self._bound(subject, after, metric, identity):
                 issues.append({"kind": "stale_current_measurement", "subject": subject})
             else:
                 try:
@@ -2386,6 +2460,12 @@ the actual changes."""
             if not optimize_verification._valid(comparison.get("identity", {})) or comparison.get("metric", metric) != metric:
                 raise ValueError("candidate comparison needs valid current identity and same metric")
         comparisons, issues = optimize_verification._comparisons(comparison, measurements, metric, identity, judgments)
+        extra = {}
+        if "secondary_limits" in metric:
+            extra["secondary_source"] = optimize_verification._secondary_source(root, identity)
+            extra["secondary"] = optimize_verification._secondary_report(
+                comparison, {"source_identity": identity, "build": build, **extra}, metric["secondary_limits"])
+            issues.extend(extra["secondary"]["issues"])
         issues.extend(audit["issues"])
         if not build["source_stable"] or build["source_identity"] != identity:
             issues.append({"kind": "snapshot_changed_during_verification"})
@@ -2413,7 +2493,7 @@ the actual changes."""
                       "scope": deepcopy(scope), "passed": not issues, "issues": issues,
                       "final": final, "task": deepcopy(task), "build": build, "builds": build["builds"],
                       "hole_audit": audit, "patch": patch, "measurements": deepcopy(measurements),
-                      "comparisons": comparisons,
+                      "comparisons": comparisons, **extra,
                       "qualification": "Controller builds are machine evidence. Metric records retain reported tool/agent provenance, not independent scorer execution; metric validity and semantic preservation remain primary review judgments."})
 
     def verify_candidate(self, root, **kwargs):
@@ -2455,7 +2535,7 @@ the actual changes."""
             and build.get("source_identity") == identity
             and set(build.get("selected_files", [])) == set(selected)
             and (build.get("passed") or metric.get("builtin") == "completion")
-            and comparable_cache and all(self.validate_measurement_binding(records.get(subject), metric, identity,
+            and comparable_cache and all(self._bound(subject, records.get(subject), metric, identity,
                 (original_methods or {}).get(subject)) for subject in subjects))
         if cache_valid:
             return {"identity": identity, "metric": deepcopy(metric),
@@ -2491,15 +2571,15 @@ the actual changes."""
         if self.file_identity(root, scope=baseline["scope"], lake_args=identity.get("lake_args", ())) != identity:
             raise ValueError("original source changed before baseline scoring")
         if baseline.get("measurements"):
+            if (set(baseline["measurements"]) != set(subjects)
+                    or any(not self._bound(subject, row, metric, identity)
+                           for subject, row in baseline["measurements"].items())):
+                raise ValueError("existing baseline measurements are incomplete or invalid; retained unchanged")
             # Preserving an already populated original method is mandatory, even if
             # the caller passes a conflicting replacement method mapping.
             recorded = {subject: row["method"] for subject, row in baseline["measurements"].items()}
             if original_methods is not None and original_methods != recorded:
                 raise ValueError("cannot replace original baseline measurement methods")
-            if (set(baseline["measurements"]) != set(subjects)
-                    or any(not self.validate_measurement_binding(row, metric, identity)
-                           for row in baseline["measurements"].values())):
-                raise ValueError("existing baseline measurements are incomplete or invalid; retained unchanged")
             # No implicit method/evidence migration of a retained baseline. This
             # also makes an interrupted baseline-completion call idempotent.
             return deepcopy(baseline)
@@ -2521,6 +2601,8 @@ the actual changes."""
         original = baseline.get("measurements", {})
         if not subjects or any(subject not in original for subject in subjects):
             raise ValueError("verification requires original measurements for every subject")
+        if any(not self._bound(subject, original[subject], metric, baseline["identity"]) for subject in subjects):
+            raise ValueError("verification requires valid original measurements for every subject")
         methods = {subject: deepcopy(original[subject]["method"]) for subject in subjects}
         selected = selected_files if selected_files is not None else (task or {}).get("files", scope.get("files", []))
         owner = Path(project_root or before_root or root).resolve()
@@ -2535,6 +2617,8 @@ the actual changes."""
                 original_methods=methods, evaluator=evaluator, run_checked=run_checked,
                 project_root=owner, selected_files=selected, lake_args=lake_args,
                 cache=before_cache if before_cache is not None else current_measurements)
+            if "secondary_limits" in metric:
+                comparison["secondary_source"] = await run_checked(self._secondary_source, before_root, comparison["identity"])
         # Old candidate snapshots contain worker-supplied measurement records, not
         # verifier-owned scoring. Retain them as history but score their source anew.
         # This restriction does not replace or invalidate the original baseline.
@@ -2614,6 +2698,10 @@ the actual changes."""
                                               {k: v.get("judgment") for k, v in snapshot.get("comparisons", {}).items()})
             if issues or comparisons != snapshot.get("comparisons") or not any(row["improved"] for row in comparisons.values()) or any(row["regressed"] for row in comparisons.values()):
                 raise ValueError("accepted Optimize requires comparable current improvement evidence")
+            if "secondary_limits" in metric:
+                secondary = self._secondary_report(baseline, snapshot, metric["secondary_limits"])
+                if not secondary["passed"] or secondary != snapshot.get("secondary"):
+                    raise ValueError("accepted Optimize requires current evidence for all secondary limits")
             if metric.get("builtin") == "completion" and (audit.get("holes_remaining") or any(row["raw_value"] != 0 for row in snapshot["measurements"].values())):
                 raise ValueError("accepted completion metric has unresolved errors/holes")
             if (verdict.get("verdict") != "approved" or not review.get("reviewer")
@@ -2630,6 +2718,7 @@ the actual changes."""
                                     "baseline_measurements": deepcopy(baseline.get("measurements", {})),
                                     "current_measurements": deepcopy(snapshot.get("measurements", state.get("measurements", {}))),
                                     "comparisons": deepcopy(snapshot.get("comparisons", {})),
+                                    **({"secondary": deepcopy(snapshot.get("secondary"))} if "secondary_limits" in metric else {}),
                                     "build": deepcopy(snapshot.get("build", {})), "hole_audit": deepcopy(snapshot.get("hole_audit", {})),
                                     "patch": deepcopy(snapshot.get("patch", {})), "review": deepcopy(verdict),
                                     "not_checked": ["semantic equivalence by an independent prover", "global metric optimality", "additional executable tests unless explicitly recorded"]},

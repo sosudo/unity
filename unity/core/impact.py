@@ -5,8 +5,35 @@ import re
 from contextlib import suppress
 
 from . import validation
-from .integration import affected, digest
-from .workflow import module_inputs
+from .integration import consumers_of, digest, downstream
+from .workflow import _COMMAND, mask_source, module_inputs
+
+
+def _lean_inputs(path, sha):
+    """Separate simple Lean headers and bodies. Keep other syntax in the elaboration context."""
+    raw = validation._read(path)
+    if validation._digest(raw) != sha:
+        raise ValueError("The Lean source changed during measurement")
+    text = raw.decode()
+    parts = dict(statement=[], proof=[], computation=[], elaboration=[])
+    body = None
+    for line, masked in zip(text.splitlines(True), mask_source(text).splitlines(True), strict=True):
+        command = _COMMAND.match(masked)
+        if command or (masked.strip() and not masked[0].isspace()):
+            body = None
+        if command and command["kind"] in {"theorem", "lemma", "def", "abbrev", "opaque"}:
+            split = masked.find(":=", command.start("rest"))
+            # A binder default can also contain ":=". Keep ambiguous boundaries together.
+            header = masked[:split]
+            if (split >= 0 and masked.count(":=") == 1 and "@[" not in header
+                    and all(header.count(a) == header.count(b) for a, b in ("()", "[]", "{}"))):
+                body = "proof" if command["kind"] in {"theorem", "lemma"} else "computation"
+                parts["elaboration"].append([command["kind"]])
+                parts["statement"].append(line[:split])
+                parts[body].append(line[split:])
+                continue
+        parts[body or "elaboration"].append(line)
+    return dict(content=sha, **{key: digest(value) for key, value in parts.items()})
 
 
 def _tasks(command, state, target):
@@ -15,7 +42,8 @@ def _tasks(command, state, target):
         for name, row in state["declarations"].items():
             files = row.get("dependency_files")
             yield name, row.get("dependencies"), files, {
-                "statement": [row.get("type_contract"), row.get("type_dependencies")],
+                "statement": [row.get("type_contract"), row.get("type_dependencies"), row.get("statement"),
+                              row.get("kernel_type_repr"), row.get("declaration_kind")],
                 "proof": row.get("accepted_candidate"),
             }
     elif command in validation._WORKFLOWS:
@@ -29,26 +57,40 @@ def _tasks(command, state, target):
         graph = validation._record(target / ".unity/dag.json")
         for row in graph["chunks"]:
             # These reviews cover the whole project. There is no per-file machine receipt.
-            yield row["id"], row.get("dependencies"), None, {"source": row}
+            yield row["id"], row.get("dependencies"), None, {
+                "source": row, "statement": row.get("statement"),
+            }
     else:
         formal = state.get("formalization", {})
         contract = formal.get("contract") or {}
         bindings = contract.get("bindings", {})
         owners = {out["declaration"]: key for key, rows in bindings.items() for out in rows}
         reviews = (formal.get("review_snapshot") or {}).get("representation_reviews", {})
+        requirements = {}
+        for ledger in (formal, contract):
+            for item in ledger.get("requirements", []):
+                for owner in item.get("tasks", []):
+                    requirements.setdefault(owner, []).append(item)
         for name, row in state.get("formal_tasks", {}).items():
             outputs = bindings.get(name, [])
             targets = [contract["targets"][out["declaration"]] for out in outputs]
             dependencies = set(row.get("dependencies") or ())
+            for key in ("statement_dependencies", "proof_dependencies"):
+                dependencies.update(row.get(key, []))
             for item in targets:
                 for key in ("meaning_dependencies", "verification_dependencies"):
                     dependencies.update(owners[dep] for dep in item[key] if dep in owners)
-            yield name, dependencies if "dependencies" in row else None, [out["file"] for out in outputs], {
-                "statement": [row.get("revision"), outputs, row.get("informal_statement")],
+            review = reviews.get(name) or {}
+            yield name, dependencies if isinstance(row.get("dependencies"), list) else None, [out["file"] for out in outputs], {
+                "statement": [row.get("revision"), outputs, row.get("informal_statement"),
+                              row.get("statement_dependencies"), row.get("proposed_formal_statement"),
+                              [[t.get("target_kind"), t.get("module"), t.get("fingerprint")] for t in targets]],
                 "computation": [t["meaning_dependencies"] for t in targets],
-                "proof": [t["verification_dependencies"] for t in targets],
-                "source": [row.get("source_components"), row.get("requirements")],
-                "review": reviews.get(name),
+                "proof": [row.get("accepted_candidate"), row.get("informal_proof"), row.get("proof_dependencies"),
+                          [t["verification_dependencies"] for t in targets]],
+                "source": [row.get("source_components"), row.get("requirements"), row.get("anchor_ids"),
+                           row.get("requirement_ids"), requirements.get(name)],
+                "review": [review, state.get("representation_reviews", {}).get(review.get("input_sha256"))],
             }
 
 
@@ -122,7 +164,8 @@ def capture(final, evidence, *, state, target, prove_check=None):
         "source": [evidence["requirement_sha256"], final["goal_sha256"], final["source_sha256"],
                    final["bump"], formal.get("solution_sha256"), formal.get("spec"), state.get("source_repairs")],
         "computation": [contract.get("external_declarations"), contract.get("prerequisite_declarations")],
-        "review": [evidence["review_sha256"], state.get("representation_reviews")],
+        "review": [evidence["review_sha256"],
+                   None if snapshot.get("representation_reviews") else state.get("representation_reviews")],
     }
     if command == "optimize":
         fields["measurement"] = [state.get("metric"), final.get("metrics_sha256"),
@@ -133,7 +176,7 @@ def capture(final, evidence, *, state, target, prove_check=None):
     if command == "prove" and state.get("dependency_base") != final["revision"]:
         complete = False
     for path, value in files.items():
-        graph[digest(["file", path])] = dict(elaboration=value, requires=sorted(
+        graph[digest(["file", path])] = dict(**_lean_inputs(target / path, value), requires=sorted(
             digest(["file", dep]) for dep in (imports or {}).get(path, ())))
     # A formal task can use instances outside the proof graph. Share the full file list.
     project = digest(["project"])
@@ -148,7 +191,7 @@ def capture(final, evidence, *, state, target, prove_check=None):
                                    or not inputs["statement"][0]):
             complete = False
         links = {project} if project in graph else {digest(["file", p]) for p in paths or ()}
-        links.update(digest(["task", d]) for d in deps or ())
+        links.update(digest(["task", d.get("chunk_id") if isinstance(d, dict) else d]) for d in deps or ())
         graph[key] = dict(requires=sorted(links), **{k: digest(v) for k, v in inputs.items()})
     if any(set(row["requires"]) - graph.keys() for row in graph.values()):
         complete = False
@@ -182,31 +225,81 @@ def saved(row):
     return data
 
 
+_LEAN = {"statement", "computation", "proof", "elaboration", "build", "review", "measurement"}
+_CHECKS = {
+    "proof": {"proof", "build", "review", "measurement"},
+    "statement": _LEAN,
+    "computation": _LEAN,
+    "elaboration": _LEAN,
+    "requires": _LEAN,
+    "build": _LEAN,
+    "revision": {"review"},
+    "review": {"review"},
+    "measurement": {"measurement", "review"},
+}
+
+
+def _applicable(command):
+    """Include score checks only for Optimize."""
+    return (_LEAN | {"source"}) - (set() if command == "optimize" else {"measurement"})
+
+
+def full(row, reason):
+    """Require all checks. List only the tasks from an intact, approved record."""
+    tasks = []
+    with suppress(Exception):
+        tasks = sorted(set(saved(row)["tasks"]))
+    checks = {task: {key: [reason] for key in sorted(_applicable(row["command"]))} for task in tasks}
+    return dict(scope="full", reasons=[reason], affected=tasks, unaffected=[], checks=checks)
+
+
 def predict(before, after):
-    """Propagate changes through both graphs. A removed edge can still affect its former consumer."""
+    """Follow both graphs. A removed edge can still affect its former consumer."""
     if before["command"] != after["command"]:
         raise ValueError("Different commands")
     old, new = before["graph"], after["graph"]
-    changes = {k for k in before["inputs"].keys() | after["inputs"].keys()
-               if before["inputs"].get(k) != after["inputs"].get(k)}
-    full = not before["complete"] or not after["complete"] or bool(changes - {"measurement", "review"})
+    global_changes = {k for k in before["inputs"].keys() | after["inputs"].keys()
+                      if before["inputs"].get(k) != after["inputs"].get(k)}
+    if old.keys() != new.keys():
+        global_changes.add("inventory")
     if not before["complete"] or not after["complete"]:
-        changes.add("incomplete")
-    links, seeds = {}, set()
+        global_changes.add("incomplete")
+    if before["revision"] != after["revision"]:
+        global_changes.add("revision")
+    full = bool(global_changes - {"measurement", "review", "revision"})
+    links, seeds = {}, {}
     for name in old.keys() | new.keys():
         a, b = old.get(name, {}), new.get(name, {})
         links[name] = set(a.get("requires", [])) | set(b.get("requires", []))
         if a != b:
-            seeds.add(name)
-            changes.update(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+            changed = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)} - {"content"}
+            for reason in changed or {"elaboration"}:
+                seeds.setdefault(reason, set()).add(name)
     tasks = set(before["tasks"]) | set(after["tasks"])
-    if old.keys() != new.keys():
-        full = True
-    invalid = tasks if full else tasks & affected(links, seeds)
-    if before["revision"] != after["revision"]:
-        changes.add("revision")
-    return dict(scope="full" if full else "affected" if invalid or changes else "unchanged",
-                reasons=sorted(changes), affected=sorted(invalid), unaffected=sorted(tasks - invalid))
+    checks = {task: {} for task in sorted(tasks)}
+    applicable = _applicable(before["command"])
+
+    def mark(task, reason, inherited=False):
+        cause = ("dependency." if inherited else "") + reason
+        for check in sorted(applicable & _CHECKS.get(reason, applicable)):
+            reasons = checks[task].setdefault(check, [])
+            if cause not in reasons:
+                reasons.append(cause)
+
+    for reason in sorted(global_changes):
+        for task in tasks:
+            mark(task, reason)
+    # Keep machine comparisons separate from changes to the review or the score context.
+    invalid = set(tasks) if full else set()
+    consumers = consumers_of(links)
+    for reason, direct in sorted(seeds.items()):
+        impacted = tasks & downstream(consumers, direct)
+        invalid.update(impacted)
+        for task in impacted:
+            mark(task, reason, task not in direct)
+    reasons = sorted(global_changes | seeds.keys())
+    return dict(scope="full" if full else "affected" if reasons else "unchanged",
+                reasons=reasons, affected=sorted(invalid), unaffected=sorted(tasks - invalid), checks=checks)
 
 
 def compare(previous, current):
@@ -223,4 +316,6 @@ def compare(previous, current):
                 changed = sorted(k for k in checked if before["observations"][k] != after["observations"][k])
                 result.update(comparison="disagreement" if changed else "match",
                               compared=len(checked), disagreements=changed)
+    if "checks" not in result:
+        result.update(full(current, "unknown"))
     return result

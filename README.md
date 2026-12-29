@@ -415,6 +415,31 @@ Optimize records its original source/metric baseline separately from current mea
 
 Metric Markdown and custom helper files remain supported; they are not automatically executable scorers. Reports distinguish tool-measured values from agent judgments and do not substitute lines of code for tactic counts. Length/modularity retain statements and add no holes; completion may start with errors or holes but does not claim completion while they remain. Compilation/lexical checks are not a proof of semantic equivalence. Existing fresh-run, version-matched LeanArchitect setup remains separate from optimization improvement; Optimize does not inherit Bump's toolchain migration or dependency recursion.
 
+#### Optional limits on project growth
+
+To set limits, append this section to the metric file. Use a JSON object
+with one nonnegative integer for each limit. Omit a key to omit its limit.
+
+```markdown
+## Secondary limits
+{"source_bytes": 512, "declarations": 1, "imports": 0}
+```
+
+This example permits an increase of 512 bytes and one declaration. The
+number of imports must not increase. Unity counts all project Lean source
+files, including helpers outside the selected tasks. It excludes the root
+`lakefile.lean` and build and runtime directories. Bytes include comments
+and whitespace. The source scanner counts declaration commands and imported
+module names. Unusual syntax and generated declarations can escape this
+count. Keep the compiler and review checks.
+
+Candidate review and integration compare the changes with the current
+accepted source. Final review compares total growth with the initial project.
+The `secondary` report gives both counts, the changes, the limits and the
+downstream modules from both import graphs. Check `unresolved_import_files`
+for incomplete import data. A metric without this section keeps its original
+rules. Each score must identify the task that requested it.
+
 ## CLI Commands
 
 If Unity must recover work before it removes an agent worktree, it saves a Git reference
@@ -601,12 +626,41 @@ identifiers and inputs. A change can affect a task through an old or a
 new dependency. If the dependency data is incomplete, use a full check.
 Create and Verify have project reviews only. They require a full check.
 
+Each entry in `impact.current.checks` maps a task hash to checks and their
+reasons. An empty task entry means that Unity detected no change for that
+task. Checks cover statements, proofs, definition bodies (`computation`),
+elaboration, builds, source material, review and Optimize measurements.
+The prefix `dependency.` identifies an effect through another file or task.
+The Lean source classification is an estimate. If there is no reliable
+task list, Unity reports a full check with an empty map.
+
 `comparisons` compares consecutive invocations of the same run. For tasks
 that the prediction identifies as unaffected, Unity compares available
 results from fresh checks. A `match` applies only to the compared tasks
 and results. A `disagreement` identifies a different result. The value
 is `unavailable` if there is no comparable result. A prediction cannot
 skip a check or change the command decision.
+
+### Reuse of successful checks
+
+Unity can reuse two deterministic results within one invocation. For an
+adopted declaration, Unity can reuse the type and definition check. It
+checks the current proof dependencies and axioms separately. For a Prove
+candidate, Unity can reuse a successful dependency check if every reachable
+dependency, owner, edge and trust flag is the same.
+
+Unity compares the full inputs from the current Lean inspection. Missing
+inputs, failed checks and `--continue` require a new result. This rule
+does not remove a build, Lean inspection, review, measurement or final
+acceptance check. At the end of the invocation, Unity repeats each reused
+check once. See `invocations[].reuse` for counts, input hashes and comparisons.
+The value of `matches` is `true` for agreement, `false` for disagreement
+and `null` if the check could not finish. The [Lean proof](docs/Reuse.lean)
+states the assumptions for the rule.
+
+During idle worker polls, Autoformalize and Formalize compare file details
+and the Forum revision. They read the complete source after a change, on
+the first poll after one second, and before an acceptance decision.
 
 ### Recovery after an interrupted merge
 

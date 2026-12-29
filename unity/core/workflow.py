@@ -158,6 +158,7 @@ def scan_sources(hooks, root: 'Path', files, *, limitation, initial, after_exit)
         if not source_path.resolve().is_relative_to(root):
             raise ValueError("source symlink escapes project")
         source = source_path.read_text()
+        original = source.splitlines()
         lines = hooks.mask_source(source).splitlines()
         commands = hooks._commands(lines)
         imports, namespace, blocks, mutual, counts = [], [], [], None, {}
@@ -196,7 +197,7 @@ def scan_sources(hooks, root: 'Path', files, *, limitation, initial, after_exit)
             inventory["chunks"][key] = {"chunk_id": key, "path": path, "name": qualified,
                 "kind": kind, "start_line": line, "end_line": max(line, end_line),
                 "group_id": mutual, "after_exit": exit_line is not None and line > exit_line,
-                "source_sha256": hashlib.sha256("\n".join(source.splitlines()[line - 1:end_line]).encode()).hexdigest(),
+                "source_sha256": hashlib.sha256("\n".join(original[line - 1:end_line]).encode()).hexdigest(),
                 "status": after_exit if exit_line is not None and line > exit_line else initial}
         inventory["files"][path] = {"sha256": hashlib.sha256(source.encode()).hexdigest(),
                                     "imports": sorted(set(imports)), "exit_line": exit_line}

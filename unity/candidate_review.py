@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from . import blueprint
+from .core.contract import active_reuse
 
 
 _DECL_HEAD_RE = re.compile(
@@ -91,6 +92,33 @@ def _unsafe_dependency_closure(kernel: dict, target: str) -> list[dict]:
     return sorted(unsafe, key=lambda item: item["name"])
 
 
+def _proof_dependencies(inputs):
+    """Check the resolved dependencies of one declaration. Save only an empty result."""
+    unsafe = _unsafe_dependency_closure(*inputs)
+    return not unsafe, tuple(unsafe)
+
+
+def _check_dependencies(kernel, target):
+    """Bind the check to every reachable edge, module and trust flag in this inspection."""
+    reuse = active_reuse()
+    if reuse is None:
+        return _unsafe_dependency_closure(kernel, target)
+    records = {}
+    pending = [target]
+    while pending:
+        name = pending.pop()
+        if name in records:
+            continue
+        row = kernel.get(name)
+        if (not row or not all(isinstance(row.get(k), str) and row[k] for k in ("name", "module", "kind"))
+                or type(row.get("sorried")) is not bool or not isinstance(row.get("deps"), list)
+                or not all(isinstance(dep, str) and dep for dep in row["deps"])):
+            return _unsafe_dependency_closure(kernel, target)
+        records[name] = {key: row[key] for key in ("name", "module", "kind", "sorried", "deps")}
+        pending.extend(row["deps"])
+    return list(reuse.check(_proof_dependencies, [records, target]))
+
+
 def review_candidate(
     project_root: Path,
     candidate: dict,
@@ -156,7 +184,7 @@ def review_candidate(
         issues.append("target declaration still depends directly on sorryAx")
 
     unsafe_dependencies = (
-        _unsafe_dependency_closure(kernel, kernel_target[0])
+        _check_dependencies(kernel, kernel_target[0])
         if kernel_available and kernel_target else []
     )
     if any(row["kind"] == "missing" for row in unsafe_dependencies):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import stat
 import subprocess
 import time
 import uuid
@@ -662,6 +663,51 @@ def _source_files(paths) -> list[Path]:
     if not files or not any(path.stat().st_size for path in files):
         raise ValueError("Add nonempty source documents with `unity source add <file-or-folder>`")
     return files
+
+
+def _source_stamp(paths) -> dict | None:
+    """Collect file details for one poll. Use a full check if any entry is uncertain."""
+    root = paths.unity / "source"
+    pending = [root, paths.unity_md]
+    files = {}
+    try:
+        while pending:
+            path = pending.pop()
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode) and path != paths.unity_md:
+                pending.extend(path.iterdir())
+            elif not stat.S_ISREG(info.st_mode) or path == root:
+                return None
+            files[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                           info.st_mtime_ns, info.st_ctime_ns)
+    except OSError:
+        return None
+    return files
+
+
+class IdleSourceMonitor:
+    """Combine changes between worker polls. Read all bytes at least once each second."""
+
+    def __init__(self):
+        """Start each round without data from the previous round."""
+        self.previous = None
+        self.deadline = 0.0
+
+    def check(self, paths, state, require, *, idle: bool) -> None:
+        """Use file details only while the workers and the saved state stay the same."""
+        # Each Forum transaction increments the revision when it changes the state.
+        stamp = _source_stamp(paths) if idle and type(state.get("revision")) is int else None
+        current = (state.get("run_id"), state.get("revision"), state.get("problem_sha256"),
+                   (state.get("input_source") or {}).get("sha256"), stamp)
+        now = time.monotonic()
+        if stamp is not None and now < self.deadline and current == self.previous:
+            return
+        self.previous = None
+        require(paths, state)
+        # Discard the record if the input changed during the read.
+        if stamp is not None and stamp == _source_stamp(paths):
+            self.previous = current
+            self.deadline = now + 1.0
 
 
 def _digest(files: dict[str, str]) -> str:

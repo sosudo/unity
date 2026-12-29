@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from .artifacts import _atomic_write
 from .config import find_unity_dir
-from .core import impact, schedule, trial, validation
+from .core import contract, impact, schedule, trial, validation
 
 _run = ContextVar("measurement", default=None)
 _call = ContextVar("worker_call", default=None)
@@ -153,6 +153,7 @@ class _Run:
         self.header = dict(command=command, run_id=directory.name, invocation_id=invocation,
                            started_ns=time_ns(), continued=resume, initial=self.initial,
                            selection=selection, unity=_implementation())
+        self.reuse = contract.Reuse() if self.header["unity"]["files_sha256"] else None
 
     def begin(self, options=None):
         """Require a complete initial record before a controlled command can start."""
@@ -239,6 +240,9 @@ class _Run:
             if evidence and outcome == "completed":
                 dependencies = impact.capture(final, evidence, **context, prove_check=self.prove_check)
         extra = {}
+        if self.reuse is not None:
+            with suppress(Exception):
+                extra["reuse"] = self.reuse.comparisons()
         if "trial" in self.header:
             with suppress(Exception):
                 extra["resources"] = trial.resources(self, target)
@@ -468,14 +472,14 @@ def _check(root, directory, request, checker):
 def _assessment(root, command, first, last):
     """Compare current inputs. A prediction cannot change the evidence status."""
     record = last.get("evidence")
-    fallback = {"scope": "full", "reasons": ["unknown"]}
+    fallback = impact.full(last, "unknown")
     if (not isinstance(record, dict) or first["continued"] or not first.get("initial")
             or first["invocation_id"] != first["run_id"] or not record.get("implementation_sha256")):
         return "unknown", fallback
     status = "stale"
     with suppress(Exception):
         if record["implementation_sha256"] != _implementation()["files_sha256"]:
-            return status, {"scope": "full", "reasons": ["build"]}
+            return status, impact.full(last, "build")
         final = validation.snapshot(root, command)
         context = {}
         live = validation.evidence(root, command, first, last, final, context=context)

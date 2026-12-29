@@ -21,7 +21,7 @@ from threading import Event
 
 from asyncclick import ClickException
 
-from . import integration, schedule, trial
+from . import integration, schedule, spec, trial
 from .spawn import ProviderLimit
 
 
@@ -2821,13 +2821,19 @@ class FormalWorkers:
 
     async def run_round(self, collect_finished, jobs, *, retire_siblings=None, cleanup_error_type=None) -> dict:
         """Check Forum events until the round ends or the controller requests a stop."""
+        monitor = spec.IdleSourceMonitor() if self.pipeline in {"autoformalize", "formalize"} else None
         try:
             self.launch_idle()
             while not self.hooks.stop_requested(self.paths.project_root):
                 await asyncio.sleep(0.1)
                 state = self.state_api.load_state(self.paths.forum)
                 self.refresh_worker_targets(state)
-                if self.pipeline != "solve":
+                if monitor is not None:
+                    idle = (state.get("phase") == "formalizing" and not self.stopping
+                            and self.integration is None and bool(self.tasks) and self.tasks.keys() == self.agents.keys()
+                            and not any(task.done() for task in self.tasks.values()))
+                    monitor.check(self.paths, state, self.hooks.require_source_matches, idle=idle)
+                elif self.pipeline != "solve":
                     self.hooks.require_source_matches(self.paths, state)
                 if state.get("phase") == "formalizing":
                     if self.pipeline == "solve":

@@ -13,6 +13,71 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
+
+
+class Reuse:
+    """Keep successful, deterministic checks for one command invocation."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._results = {}
+        self._remaining = 8 * 1024 * 1024
+        self._counts = {}
+
+    def check(self, checker, inputs):
+        """Compare complete inputs. Use hashes only for the report."""
+        # Both checkers take JSON records from the current Lean inspection.
+        # Each returns a success flag and an immutable value on success.
+        try:
+            data = json.dumps(inputs, ensure_ascii=False, allow_nan=False,
+                              sort_keys=True, separators=(",", ":")).encode()
+        except (TypeError, ValueError, RecursionError):
+            return checker(inputs)[1]
+        key = checker, data
+        with self._lock:
+            counts = self._counts.setdefault(checker.__name__, dict(fresh=0, reused=0))
+            if key in self._results:
+                counts["reused"] += 1
+                self._results[key][1] += 1
+                return self._results[key][0]
+            counts["fresh"] += 1
+        # Bind the producer to the exact bytes used for lookup and replay.
+        try:
+            snapshot = json.loads(data)
+        except (ValueError, RecursionError):
+            return checker(inputs)[1]
+        passed, value = checker(snapshot)
+        if passed:
+            with self._lock:
+                if (key not in self._results and len(self._results) < 1024
+                        and len(data) <= self._remaining):
+                    self._results[key] = [value, 0]
+                    self._remaining -= len(data)
+        return value
+
+    def comparisons(self):
+        """Repeat each reused check once. Do not use this report for acceptance."""
+        with self._lock:
+            results, self._results = self._results, {}
+            self._remaining = 0
+            counts = copy.deepcopy(self._counts)
+        rows = []
+        for (checker, data), (value, hits) in results.items():
+            if hits:
+                try:
+                    matches = checker(json.loads(data)) == (True, value)
+                except Exception:
+                    matches = None
+                rows.append(dict(check=checker.__name__, inputs_sha256=hashlib.sha256(data).hexdigest(),
+                                 reused=hits, matches=matches))
+        return dict(counts=counts, comparisons=rows)
+
+
+def active_reuse():
+    """Return the current checks. Never load results from a saved run."""
+    from ..measure import _run
+    return getattr(_run.get(), "reuse", None)
 
 
 def _native_axioms(axioms: list[str]) -> set[str]:
@@ -632,6 +697,28 @@ def _semantic_record(record: dict, *, fingerprint_version: int = 1) -> dict:
     return _alpha_binders(result) if fingerprint_version == 2 else result
 
 
+def _declaration_meaning(inputs):
+    """Check the type and the definitions that give it meaning."""
+    _, version, expected, semantic = inputs
+    fingerprint = digest(semantic if version == 1 else _semantic_record(semantic, fingerprint_version=version))
+    hole = '"sorryAx"' in json.dumps(semantic)
+    return not hole and fingerprint == expected, (fingerprint, hole)
+
+
+def _check_meaning(task, row, version, expected, reuse):
+    """Use only a complete Lean record for an adopted target with a known fingerprint."""
+    inputs = [task, version, expected, _semantic_record(row)]
+    if (reuse is not None and type(version) is int and version in (1, 2)
+            and isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected)
+            and row.get("name") == task["lean_decl"] and isinstance(row.get("module"), str) and row["module"]
+            and row.get("target_kind") in ("theorem", "def", "opaque", "inductive", "constructor", "recursor", "quot")
+            and isinstance(row.get("type"), list) and row["type"]
+            and isinstance(row.get("level_params"), list) and isinstance(row.get("meanings"), dict)
+            and isinstance(row.get("proof_dependencies"), list) and isinstance(row.get("axioms"), list)):
+        return reuse.check(_declaration_meaning, inputs)
+    return _declaration_meaning(inputs)[1]
+
+
 def _external_records(hooks, records: dict, *, fingerprint_version: int = 1) -> dict:
     """Add a semantic fingerprint to each external declaration record."""
     result = {}
@@ -1132,21 +1219,23 @@ def _check_incremental_contract(
             checked_issue("project retains proof holes: " + ", ".join(inspection["project_sorries"]), "project_proof_holes",
                           set(), "Complete the named proof holes or remove genuinely obsolete drafts without dropping source coverage.")
     verified_targets = {}
+    reuse = None if final or task_id is None or issues else active_reuse()
     for task in actual_tasks:
         name, owner = task["lean_decl"], task["task_id"]
         row = targets[name]
-        fingerprint = digest(_semantic_record(row, fingerprint_version=fingerprint_version))
+        expected = contract["targets"].get(name, {}).get("fingerprint")
+        fingerprint, hole = _check_meaning(task, row, fingerprint_version, expected, reuse)
         if row["module"] != hooks.module_for_file(
                 root, task["lean_file"], _editable_modules(layout) if project else layout["modules"]):
             checked_issue(f"candidate declaration {name} is not in {task['lean_file']}", "target_wrong_file", {owner},
                           "Correct the output file mapping; explicitly reopen adopted representations before relocating them.")
-        if name in contract["targets"] and fingerprint != contract["targets"][name].get("fingerprint"):
+        if name in contract["targets"] and fingerprint != expected:
             checked_issue(f"contract changed for {name}: type, definition, or declaration identity differs",
                           "target_meaning_changed", {owner},
                           "Restore the protected meaning or explicitly reopen the representation and review its source correspondence.")
         if row["target_kind"] == "axiom":
             checked_issue(f"candidate declaration {name} is an axiom", "target_is_axiom", {owner}, "Prove the declaration.")
-        if '"sorryAx"' in json.dumps(_semantic_record(row)):
+        if hole:
             checked_issue(f"{name} has a proof hole in its type or meaning-bearing definitions", "target_meaning_hole", {owner},
                           "Implement the type/definition completely; representation-stage proof holes are only permitted in theorem proofs.")
         allowed = hooks.AXIOMS | ({"sorryAx"} if owner not in checked_complete and row["target_kind"] == "theorem" else set())
