@@ -632,8 +632,152 @@ def _study_summary(group, planned_reviews):
                                false_rejection_rate=correct["pass", "fail"] / good if good else None))
 
 
+_PRIMARY = ("confirmed", "cost_usd", "seconds")
+_RSS = ("peak_rss_bytes", "controller_peak_rss_bytes", "descendants_peak_rss_bytes")
+_DURATIONS = ("build", "verification", "synchronization", "recovery")
+_TIMING = ("cold_delta_seconds", "warm_delta_seconds")
+_RETAINED = ("retained_submitted", "retained_checked", "retained_passed", "retained_unchecked", "retained_pass_rate")
+_INTERRUPTED = ("interrupted_workers", "interrupted_worker_seconds")
+_COUNTS = ("human_edits", "failed_calls", "failed_attempts", "interrupted_attempts")
+
+
+def _analysis_metrics(command, timings):
+    """Keep the same columns when all trials in a condition are missing."""
+    metrics = [*_COUNTS, "independent_pass", *_RSS, *sorted(measure._TOKENS)]
+    metrics.extend(name + "_seconds" for name in _DURATIONS)
+    if command in ("prove", "optimize"):
+        metrics.extend(("retained_work", *_RETAINED))
+    if command == "prove":
+        metrics.extend(_INTERRUPTED)
+    if command == "bump":
+        metrics.append("root_errors")
+    if timings:
+        metrics.extend(_TIMING)
+    return metrics
+
+
+def _analysis_values(row):
+    """Read one trial. Keep unknown observations separate from measured zeros."""
+    resources = [inv.get("resources") or {} for inv in row.get("invocations", [])]
+    memory = [r.get("process_memory") or {} for r in resources]
+    samples = [m for m in memory if m.get("samples", 0) > 0]
+    complete = samples and len(samples) == len(memory) and all(m.get("coverage") == "sampled" for m in samples)
+    coverage = "sampled" if complete else "partial" if samples else "unknown"
+    values = {k: row.get(k) for k in _COUNTS}
+    values["independent_pass"] = {"pass": 1, "fail": 0}.get(row["independent"]["status"])
+    values.update({k: (row.get("usage") or {}).get(k) for k in sorted(measure._TOKENS)})
+    for kind in ("calls", "attempts"):
+        if (row.get("provider_" + kind) or {}).get("unknown"):
+            values["failed_" + kind] = None
+    for key in _RSS:
+        values[key] = max(m[key] for m in samples) if complete and all(m.get(key) is not None for m in samples) else None
+    if row["command"] == "bump":
+        values["root_errors"] = row.get("root_errors")
+    if row["command"] in {"prove", "optimize"}:
+        retained = [r.get("retained_work") for r in resources]
+        values["retained_work"] = sum(retained) if retained and None not in retained else None
+    observations = row.get("observations") or {}
+    for name in _DURATIONS:
+        key = name + "_seconds"
+        parts = [r.get(key) for r in resources]
+        value = observations.get(key)
+        if not observations and parts and None not in parts:
+            value = sum(parts)
+        if any((r.get("incomplete_operations") or {}).get(name) for r in resources):
+            value = None
+        values[key] = value
+    values.update({k: observations.get(k) for k in _INTERRUPTED + _RETAINED})
+    passed, checked = values["retained_passed"], values["retained_checked"]
+    if any(n is not None and (type(n) is not int or n < 0) for n in (passed, checked)) or (
+            passed is not None and checked is not None and passed > checked):
+        raise ValueError("Invalid counts for retained candidates")
+    values["retained_pass_rate"] = passed / checked if checked and passed is not None else None
+    if "incomplete_history" in row["controls"]["issues"]:
+        coverage = "partial" if samples else "unknown"
+        for key in values.keys() - {"independent_pass", "human_edits"}:
+            values[key] = None
+    for key, value in values.items():
+        if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
+            raise ValueError(f"Invalid measurement for {key}")
+    return values, coverage
+
+
+def _analysis_group(group, extra, timings, trials, measurements):
+    """Count all planned trials. Pool only candidates with a recorded check."""
+    counters = defaultdict(Counter)
+    passed = checked = observed = 0
+    columns = defaultdict(list)
+    durations = {"cold": [], "warm": []}
+    for row in group:
+        if row is None:
+            counters["independent"]["missing"] += 1
+            counters["memory_coverage"]["missing"] += 1
+            continue
+        values, coverage = _analysis_values(row)
+        measurements[row["run_id"]] = values
+        counters["memory_coverage"][coverage] += 1
+        counters["independent"][row["independent"]["status"]] += 1
+        counters["issues"].update(row["controls"]["issues"])
+        for key in ("provider_calls", "provider_attempts", "reuse"):
+            counters[key].update(row.get(key) or {})
+        for inv in row.get("invocations", []):
+            counters["invocation_outcomes"][inv["outcome"]] += 1
+            for key in ("operation_counts", "incomplete_operations"):
+                counters[key].update((inv.get("resources") or {}).get(key) or {})
+        if values.get("retained_checked") is not None and values.get("retained_passed") is not None:
+            observed += 1
+            checked += values["retained_checked"]
+            passed += values["retained_passed"]
+        timing = row.get("timing") if timings else None
+        if timing:
+            samples = timing["samples"]
+            if len(samples) != timing["pairs"]:
+                raise ValueError("Wrong number of timing samples")
+            for mode, distribution in durations.items():
+                differences = []
+                for sample in samples:
+                    x, y = (sample[side][mode] for side in ("initial", "final"))
+                    if any(t is not None and (type(t) not in (int, float) or not 0 <= t < math.inf) for t in (x, y)):
+                        raise ValueError("Invalid timing sample")
+                    if x is not None and y is not None:
+                        differences.append(y - x)
+                distribution.extend(differences)
+                values[mode + "_delta_seconds"] = median(differences) if differences else None
+        for key in extra:
+            if values.get(key) is not None:
+                columns[key].append(values[key])
+        for key in ("cost_usd", "seconds"):
+            if row[key] is not None:
+                columns[key].append(float(row[key]))
+    summary = dict(counters)
+    summary["measurements"] = {}
+    for key in ("cost_usd", "seconds", *extra):
+        planned = len(timings) * trials if key in _TIMING else len(group)
+        data = columns[key]
+        summary["measurements"][key] = dict(observed=len(data), missing=planned - len(data),
+                                             median=median(data) if data else None)
+    if "retained_checked" in extra:
+        summary["retained"] = dict(observed=observed, checked=checked if observed else None,
+                                   passed=passed if observed else None, pass_rate=passed / checked if checked else None)
+    if timings:
+        count = sum(timings.values()) * trials
+        summary["timing"] = {mode: dict(planned=count, missing=count - len(values), paired_seconds=values)
+                             for mode, values in durations.items()}
+    return summary
+
+
+def analyze(plan, records):
+    """Compare outcomes and resources. Read only the supplied study records."""
+    return _compare(plan, records, analysis=True)
+
+
 def compare(plan, records):
     """Compare planned pairs. Report missing records, unconfirmed results and disagreements."""
+    return _compare(plan, records, analysis=False)
+
+
+def _compare(plan, records, *, analysis):
+    """Use the same trial validation, matching and weighting for both reports."""
     study, command = plan["study"], plan["command"]
     labels, trials = plan["conditions"], plan["trials"]
     tasks = [(row["repository"], row["task"]) for row in plan["tasks"]]
@@ -656,7 +800,12 @@ def compare(plan, records):
         indexed[key] = row
         if row["alerts"]:
             alerts.append(dict(run_id=row["run_id"], reasons=row["alerts"]))
-    summary, contrasts = {}, []
+    summary, contrasts, measurements = {}, [], {}
+    timings, extra = {}, []
+    if analysis:
+        if prepared:
+            timings = {(t["repository"], t["task"]): t["timing"]["pairs"] for t in plan["tasks"] if t["timing"]}
+        extra = _analysis_metrics(command, timings)
     for label in labels:
         group = [indexed.get(key) for key in sorted(expected) if key[-1] == label]
         values = Counter(map(_confirmed, group))
@@ -668,8 +817,12 @@ def compare(plan, records):
         if prepared:
             reviews = sum(item["kind"] == "review" for task in plan["tasks"] for item in task["requirements"])
             summary[label].update(_study_summary(group, reviews * trials))
+        if analysis:
+            summary[label]["analysis"] = _analysis_group(group, extra, timings, trials, measurements)
+    metrics = (*_PRIMARY, *extra)
     for left, right in combinations(labels, 2):
-        groups = defaultdict(lambda: ([], {key: defaultdict(list) for key in ("confirmed", "cost_usd", "seconds")}))
+        groups = defaultdict(lambda: ([], {key: defaultdict(list) for key in metrics}))
+        matched, timed = Counter(), Counter()
         for pair, n in product(tasks, range(1, trials+1)):
             a, b = (indexed.get((*pair, n, label)) for label in (left, right))
             basis, mixed = _basis(a, b)
@@ -680,17 +833,32 @@ def compare(plan, records):
             if reasons:
                 excluded.append(dict(repository=pair[0], task=pair[1], trial=n, reasons=reasons))
                 continue
+            if analysis:
+                matched[basis, mixed] += 1
+                if pair in timings:
+                    timed[basis, mixed] += 1
             for metric, effect in effects.items():
-                x, y = (_confirmed(row) if metric == "confirmed" else row[metric] for row in (a, b))
+                if metric in _PRIMARY:
+                    x, y = (_confirmed(row) if metric == "confirmed" else row[metric] for row in (a, b))
+                else:
+                    x, y = (measurements[row["run_id"]].get(metric) for row in (a, b))
                 if x is not None and y is not None:
                     delta = float(Decimal(str(y)) - Decimal(str(x)))
                     if math.isfinite(delta):
                         effect[pair].append(delta)
         for (basis, mixed), (excluded, effects) in sorted(groups.items()):
             contrasts.append(dict(left=left, right=right, basis=basis, mixed_team=mixed, excluded=excluded,
-                                  **{key: _estimate(effect) for key, effect in effects.items()}))
+                                  **{key: _estimate(effects[key]) for key in _PRIMARY}))
             if prepared:
                 contrasts[-1]["provider_comparison"] = providers
+            if analysis:
+                count = matched[basis, mixed]
+                resources = {k: _estimate(effects[k]) for k in extra}
+                missing = {k: count - contrasts[-1][k]["pairs"] for k in _PRIMARY}
+                for key, estimate in resources.items():
+                    eligible = timed[basis, mixed] if key in _TIMING else count
+                    missing[key] = eligible - estimate["pairs"]
+                contrasts[-1]["analysis"] = dict(matched=count, missing=missing, measurements=resources)
     return dict(plan=plan, summary=summary, contrasts=contrasts, alerts=sorted(alerts, key=lambda a: a["run_id"]),
                 missing=sorted(expected - indexed.keys()), records=sorted(row["sha256"] for row in indexed.values()))
 
@@ -711,9 +879,10 @@ def main():
     collect.add_argument("--evidence", type=Path)
     collect.add_argument("--time-command", nargs=argparse.REMAINDER)
     collect.add_argument("--check", nargs=argparse.REMAINDER)
-    compare_parser = commands.add_parser("compare")
-    compare_parser.add_argument("plan", type=Path)
-    compare_parser.add_argument("records", type=Path, nargs="*")
+    for action in ("compare", "analyze"):
+        report = commands.add_parser(action)
+        report.add_argument("plan", type=Path)
+        report.add_argument("records", type=Path, nargs="*")
     args = parser.parse_args()
     try:
         if args.action == "prepare":
@@ -726,7 +895,8 @@ def main():
                              checker=args.check, plan=validation._record(args.plan.resolve()) if args.plan else None,
                              reference=args.check_reference, evidence=args.evidence, time_command=args.time_command)
         else:
-            result = compare(validation._record(args.plan.resolve()),
+            command = analyze if args.action == "analyze" else compare
+            result = command(validation._record(args.plan.resolve()),
                              [validation._record(path.resolve()) for path in args.records])
     except (ValueError, KeyError, AttributeError, TypeError, OSError, DecimalException, subprocess.SubprocessError, trial.TrialError) as exc:
         parser.error(f"Cannot use trial evidence ({type(exc).__name__}). {exc}")

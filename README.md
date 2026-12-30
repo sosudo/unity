@@ -971,6 +971,51 @@ cold and warm differences, candidate minus baseline. Failed or missing
 measurements do not enter the median. Host caches and system load remain
 shared. Only use this option for trusted projects and programs.
 
+### Analyze a controlled study
+
+Use the original plan and the saved publication records. The command
+reads these files only. It does not start workers, run a checker or
+change a pipeline decision.
+
+```sh
+python -m unity.publish analyze /study/prepared/plan.json /study/results/publication-*.json
+```
+
+The report keeps the fields from `compare`. It adds an `analysis` section
+to each condition in `summary` and to each pair of conditions in `contrasts`.
+
+- Start with `missing`, `alerts` and the reasons in `excluded`. An absent
+  trial, a failed check and an unknown check have different meanings.
+  The independent decision is separate from completion and from the
+  count of confirmed results without human edits.
+- The condition summary describes all supplied records, including records
+  excluded from a comparison. Each measurement gives the number observed,
+  the number missing and the median. The retained success rate in
+  `retained.pass_rate` uses all checked candidates with known results.
+  A trial with no checked candidate has no rate.
+- Use the contrasts to compare conditions. Each contrast uses only
+  matched trials and keeps the original allowance and team groups.
+  `analysis.matched` counts matched pairs before the measurement checks.
+  `analysis.missing` counts otherwise eligible pairs with an unavailable
+  observation for each measure. Check `pairs` for each estimate. Differences
+  are the right condition minus the left condition. The report uses the
+  same task and repository weights and the same uncertainty calculation
+  as `compare`.
+- A failed provider attempt can be followed by a successful call. Check
+  the separate counts. The report excludes incomplete operation times
+  and partial memory samples from the corresponding estimates. It uses
+  the largest simultaneous memory sample across invocations. Do not add
+  the separate controller and child process peaks.
+- For Optimize, `timing` lists the observed differences in seconds and the
+  missing pair counts for cold and warm tests separately. Each difference
+  is the final time minus the initial time. The contrast compares the
+  median differences for each matched trial. Only tasks with planned
+  timing contribute to timing coverage.
+
+The command accepts earlier comparison plans. Fields absent from earlier
+records remain unknown. A report cannot establish the accuracy of the
+original observations or the identity of an external reviewer.
+
 ## Roster Configuration
 
 Your roster lives in `.unity/agents.yaml` — one entry per agent. The easiest way to build it is the agents tab in the webview (presets + a form), but here's what the fields mean if you're filling them in yourself:
