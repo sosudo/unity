@@ -172,12 +172,15 @@ def _preamble(
     icrl_enabled: bool = True,
 ) -> str:
     if not icrl_enabled:
-        if trial.condition() in ("A", "B", "C"):
+        condition = trial.condition()
+        if condition in ("A", "B", "C") or (condition == "D" and trial.planned()):
             return (
                 f"You are agent '{agent.name}', running model '{agent.model}' "
                 f"(backend: {agent.backend}). The primary agent is '{roster.primary.name}'.\n"
-                "Discussion is off. Use only the listed proof controls on unity-forum. "
-                "Do not exchange messages or read Forum files.\n\n"
+                + ("Discussion is on. Use the listed discussion tools on unity-forum.\n\n"
+                   if condition == "D" else
+                   "Discussion is off. Use only the listed proof controls on unity-forum. "
+                   "Do not exchange messages or read Forum files.\n\n")
             )
         team = "\n".join(
             f"- {a.name}: {a.model} ({a.backend})"

@@ -889,6 +889,11 @@ class State:
         op = integration.load(path)
         if not op:
             return
+        with trial.observe("recovery"):
+            self._recover_pending(root, forum_dir, path, op)
+
+    def _recover_pending(self, root, forum_dir, path, op):
+        """Check the interrupted operation before you restore or record the result."""
         state = self.load_state(forum_dir)
         candidate = state["candidates"].get(op["candidate_id"])
         if not candidate or candidate["decl"] not in state["declarations"]:
@@ -1943,7 +1948,9 @@ prove_mcp = Mcp()
 
 def _trial_prompt(name, text):
     """Keep the common search, build, repair and review instructions in each condition."""
-    if trial.condition() == "D":
+    condition = trial.condition()
+    paired = condition in ("C", "D") and trial.planned()
+    if condition == "D" and not paired:
         if name == "prove/PROVING":
             return (text[:text.index("After a merge event")]
                     + "Unity saves work and synchronizes all workers after each merge. "
@@ -1951,6 +1958,13 @@ def _trial_prompt(name, text):
                     + text[text.index("## Coordination"):])
         return text
     if name == "PROVE_TOOLS":
+        assistance = discussion = ""
+        if paired:
+            assistance = "Use assist_strategy(strategy_id, author, contribution?) to help with a claimed strategy.\n"
+        if paired and condition == "D":
+            discussion = ("\n## Discussion\n\n"
+                          + text[text.index("- `publish_finding"):text.index("For shell commands")]
+                          + "Answer questions addressed to you. Report blockers with forum_obstacle.\n")
         return (
             text[:text.index("## Forum")]
             + "## Proof controls\n\n"
@@ -1959,10 +1973,12 @@ def _trial_prompt(name, text):
             "claim_strategy(strategy_id, author) before submission. "
             "Use unclaim_strategy(strategy_id, author, reason?) to release a claim. "
             "Use mark_strategy_incorrect(strategy_id, author, reason, evidence?) for an invalid method.\n"
+            + assistance
             + text[text.index("### Candidates"):text.index("- `endorse_candidate")]
             + text[text.index("- `sync_to_main"):text.index("- `prove_status")]
             + text[text.index("- `artifact_info"):text.index("- `publish_finding")]
             + text[text.index("## Lean LSP"):]
+            + discussion
         )
     if name == "prove/PROVING":
         return (
@@ -1986,6 +2002,9 @@ def _trial_config(servers, name, env):
     condition = trial.condition()
     if not condition:
         return servers, env
+    if condition == "D" and trial.planned():
+        # The worker starts a new process. Keep this mode out of saved project state.
+        condition = "D:planned"
     identity = {"UNITY_AGENT_NAME": name, "UNITY_PROVE_CONDITION": condition}
     if "unity-forum" in servers:
         spec = servers["unity-forum"]
@@ -2320,6 +2339,7 @@ class Runtime:
         condition = trial.condition()
         independent = condition in ("A", "B")
         quiet = independent or condition == "C"
+        shared_instructions = quiet or (condition == "D" and trial.planned())
 
         tools_ref = self.load_prompt("PROVE_TOOLS")
         context = self.library.library_context()
@@ -2370,7 +2390,7 @@ class Runtime:
             "continue by stating and proving missing helper lemmas. Share checked partial progress and "
             "exact remaining goals; avoid ending a turn with only a repeated search blocker."
         )
-        if quiet:
+        if shared_instructions:
             normal_task = (
                 "Check prove_status before each change of method or target. Use your own worktree. "
                 "Start with a focused search of the project and Mathlib. Prove missing helper lemmas. "
@@ -2393,7 +2413,7 @@ class Runtime:
             if existing is not None and not existing.done():
                 return
             task_prompt = self._prove_workspace_context(root, worktrees[agent_name], agent_name) + task_prompt
-            if quiet:
+            if shared_instructions:
                 task_prompt = task_prompt.replace("files, commits and Forum findings", "files and commits")
             if target_decl:
                 worker_decls[agent_name] = target_decl
@@ -2536,7 +2556,8 @@ class Runtime:
                             released = self.prove_state.release_author_claims(
                                 paths.forum, name, "merge synchronization fallback"
                             )
-                            synced = self.worktree.sync_prove_worker(root, name)
+                            with trial.observe("synchronization"):
+                                synced = self.worktree.sync_prove_worker(root, name)
                             self.prove_state.record_sync(paths.forum, name, synced["main_sha"], released)
                         pending_sync.discard(name)
                         current = self.prove_state.load_state(paths.forum)
@@ -2689,18 +2710,19 @@ class Runtime:
                             worktrees[name], name, worker_decls.get(name), current, affected)}
                         restart = [name for name in agents if name not in keep]
                         checkpoints = {}
-                        for name in restart:
-                            merge_followups.pop(name, None)
-                            await cancel(name, f"{event['decl']} merged into main")
-                        for name in restart:
-                            synced = self.worktree.sync_prove_worker(root, name)
-                            checkpoints[name] = synced
-                            released = self.prove_state.release_author_claims(
-                                paths.forum, name, f"{event['decl']} merged"
-                            )
-                            self.prove_state.record_sync(
-                                paths.forum, name, synced["main_sha"], released
-                            )
+                        with trial.observe("synchronization"):
+                            for name in restart:
+                                merge_followups.pop(name, None)
+                                await cancel(name, f"{event['decl']} merged into main")
+                            for name in restart:
+                                synced = self.worktree.sync_prove_worker(root, name)
+                                checkpoints[name] = synced
+                                released = self.prove_state.release_author_claims(
+                                    paths.forum, name, f"{event['decl']} merged"
+                                )
+                                self.prove_state.record_sync(
+                                    paths.forum, name, synced["main_sha"], released
+                                )
                         with self.prove_state.transaction(paths.forum) as latest:
                             for name in agents:
                                 self.prove_state._event(
@@ -2939,7 +2961,8 @@ async def prove(targets, continue_):
                        agent_env_overrides=primary_env)
     _check_stop(root)
     try:
-        prove_contract.verify_final(root, original)
+        with trial.observe("verification"):
+            prove_contract.verify_final(root, original)
     except ValueError as exc:
         raise click.ClickException(f"Final Prove check failed: {exc}") from exc
     _check_stop(root)

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from .. import artifacts
-from . import integration
+from . import integration, trial
 
 
 def now() -> 'str':
@@ -257,7 +257,7 @@ def publish(controller, workflow, jobs, command, candidate, state, after, verifi
         raise ValueError("Project changed during integration verification")
     integration.check_new_paths(root, op["before"], op["tree"])
     workflow.git(root, "merge", "--ff-only", after, "--no-overwrite-ignore")
-    with jobs.cancellation_disabled():
+    with jobs.cancellation_disabled(), trial.publication():
         controller.recover_integration()
 
 
@@ -268,6 +268,12 @@ def recover(controller, workflow, command, record):
     op = integration.load(path)
     if op is None:
         return
+    with trial.observe("recovery"):
+        _recover_pending(controller, workflow, command, record, root, path, op)
+
+
+def _recover_pending(controller, workflow, command, record, root, path, op):
+    """Restore or finish the operation in the pending journal."""
     state = controller.state()
     phase = op.get("phase")
     row = _candidate(state, op, command)

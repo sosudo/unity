@@ -19,7 +19,7 @@ from .config import (
     UNITY_DIRNAME, Paths, copy_new_file, file_inventory, find_unity_dir, load_paths, load_roster, project_entry,
     require_unity_dir, save_source, source_name,
 )
-from .core import command as _command_core, spec, validation
+from .core import command as _command_core, spec, trial, validation
 from . import orchestrator as reviewed
 from .core.spawn import ProviderLimit, budgeted_command
 from .forum import web
@@ -538,24 +538,26 @@ async def _run_reviewed(pipeline, continue_, targets):
     if not approved:
         raise _ReviewExit("exhausted", f"{pipeline} ended without critic approval")
 
-    reviewed.graph_progress(paths, pipeline, require_dependencies=True)
-    identity = review_identity(paths, pipeline, decision)
-    if resume == "retrospective":
-        previous = json.loads(receipt.read_bytes())
-        if not isinstance(previous, dict) or previous.get("identity") != identity:
-            raise ValueError("The original review no longer matches this project")
-    lake.build(root)
-    report = {"identity": identity}
-    if not creating:
-        properties = verify_properties(paths, saved["inputs"]["files"], saved["properties"], targets=targets)
-        evidence = verify_evidence(root, properties, decision, levels=report.setdefault("levels", {}))
-        report.update(inputs=saved["inputs"], properties=properties, correspondence=evidence)
-        artifacts._atomic_write(diagnostics, json.dumps(report, indent=2).encode())
-        reviewed.require_verify_levels(evidence, report["levels"])
-    _check_inputs()
-    _check_stop()
-    if review_identity(paths, pipeline, critic_result(paths)) != identity:
-        raise ValueError("The project changed during the final checks")
+    with trial.observe("verification"):
+        reviewed.graph_progress(paths, pipeline, require_dependencies=True)
+        identity = review_identity(paths, pipeline, decision)
+        if resume == "retrospective":
+            previous = json.loads(receipt.read_bytes())
+            if not isinstance(previous, dict) or previous.get("identity") != identity:
+                raise ValueError("The original review no longer matches this project")
+        with trial.observe("build"):
+            lake.build(root)
+        report = {"identity": identity}
+        if not creating:
+            properties = verify_properties(paths, saved["inputs"]["files"], saved["properties"], targets=targets)
+            evidence = verify_evidence(root, properties, decision, levels=report.setdefault("levels", {}))
+            report.update(inputs=saved["inputs"], properties=properties, correspondence=evidence)
+            artifacts._atomic_write(diagnostics, json.dumps(report, indent=2).encode())
+            reviewed.require_verify_levels(evidence, report["levels"])
+        _check_inputs()
+        _check_stop()
+        if review_identity(paths, pipeline, critic_result(paths)) != identity:
+            raise ValueError("The project changed during the final checks")
     report_bytes = json.dumps(report, indent=2).encode()
     artifacts._atomic_write(receipt, report_bytes)
     await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/RETROSPECTIVE"),

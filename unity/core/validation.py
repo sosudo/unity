@@ -272,7 +272,30 @@ def snapshot(root: Path, command: str) -> dict:
     return result
 
 
-def validate(root: Path, request: dict, checker: list[str]) -> dict:
+def item_status(items, required):
+    """Require each planned observation once. Keep reviewer calibration separate."""
+    if type(items) is not list or len(items) != len(required):
+        raise ValueError("Missing benchmark items")
+    remaining = {r["id"]: r for r in required}
+    statuses = set()
+    for item in items:
+        spec = remaining.pop(item["id"])
+        status = item["status"]
+        if item["kind"] != spec["kind"] or status not in ("pass", "fail", "unknown"):
+            raise ValueError("Unexpected benchmark item")
+        if item["kind"] == "review":
+            if item != dict(spec, actual=status, status=status):
+                raise ValueError("Invalid reviewer result")
+        else:
+            if item != dict(spec, status=status):
+                raise ValueError("Unexpected benchmark fields")
+            statuses.add(status)
+    if not statuses or remaining:
+        raise ValueError("Incomplete benchmark check")
+    return "fail" if "fail" in statuses else "unknown" if "unknown" in statuses else "pass"
+
+
+def validate(root: Path, request: dict, checker: list[str], *, required=None) -> dict:
     """Check a completed invocation. Require the checker to identify its scope and exact request."""
     unknown = {"status": "unknown", "reason": "missing_evidence"}
     try:
@@ -295,7 +318,12 @@ def validate(root: Path, request: dict, checker: list[str]) -> dict:
             return unknown
         unknown["reason"] = "invalid_response"
         response = json.loads(check.stdout, object_pairs_hook=_object)
-        if (check.returncode or set(response) != {"status", "request_sha256", "scope"}
+        fields = {"status", "request_sha256", "scope"}
+        if required is not None:
+            fields.add("items")
+            if item_status(response["items"], required) != response["status"]:
+                return unknown
+        if (check.returncode or set(response) != fields
                 or response["request_sha256"] != unknown["request_sha256"]
                 or response["status"] not in {"pass", "fail", "unknown"}
                 or not isinstance(response["scope"], str) or not response["scope"].strip()

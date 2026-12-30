@@ -174,6 +174,8 @@ def run(
     if on_output is not None and input is not None:
         raise ValueError("streamed build events do not support a buffered stdin payload")
     args = list(args)
+    measured_build = (task_id == "workflow-build" or
+                      args[:1] == ["lake"] and "build" in args[1:3] and trial.planned())
     resolve(args, project_root, cwd)
     project_root = Path(project_root).resolve()
     cwd = Path(cwd or project_root).resolve()
@@ -200,7 +202,7 @@ def run(
                 else:
                     timings["process_seconds"] = finished - acquired
 
-    with maybe_locked(), trial.build_time() if task_id == "workflow-build" else nullcontext():
+    with maybe_locked(), trial.build_time() if measured_build else nullcontext():
         jobs.check_cancelled()
         # leanclient starts the Lake shim as a process-group leader, then kills
         # that group on close. Keep the real server inside it, not in a detached

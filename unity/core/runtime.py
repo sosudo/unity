@@ -1226,7 +1226,8 @@ def recover_interrupted_formal_merges(hooks, state_api, paths) -> None:
         path = _merge_path(hooks, paths)
         op = integration.load(path)
         if op:
-            _recover_operation(hooks, paths, state, path, op)
+            with trial.observe("recovery"):
+                _recover_operation(hooks, paths, state, path, op)
             state = state_api.load_state(paths.forum)
         formal = state["formalization"]
         interrupted = [
@@ -1237,24 +1238,25 @@ def recover_interrupted_formal_merges(hooks, state_api, paths) -> None:
         ]
         if not interrupted:
             return
-        status = hooks._git(
-            paths.project_root, "status", "--porcelain", "--untracked-files=no",
-        )
-        if (
-            status.returncode
-            or status.stdout.strip()
-            or hooks.worktree.main_commit(paths.project_root) != formal["main_sha"]
-        ):
-            raise ValueError(
-                "Interrupted formal merge: main is dirty or differs from "
-                f"the last accepted commit {formal['main_sha']}. "
-                "Inspect and reconcile main before resuming. No changes were discarded."
+        with trial.observe("recovery"):
+            status = hooks._git(
+                paths.project_root, "status", "--porcelain", "--untracked-files=no",
             )
-        for candidate in interrupted:
-            state_api.finish_formal_merge(
-                paths.forum, candidate["candidate_id"], success=False,
-                error="Merge interrupted; task reopened for resubmission.",
-            )
+            if (
+                status.returncode
+                or status.stdout.strip()
+                or hooks.worktree.main_commit(paths.project_root) != formal["main_sha"]
+            ):
+                raise ValueError(
+                    "Interrupted formal merge: main is dirty or differs from "
+                    f"the last accepted commit {formal['main_sha']}. "
+                    "Inspect and reconcile main before resuming. No changes were discarded."
+                )
+            for candidate in interrupted:
+                state_api.finish_formal_merge(
+                    paths.forum, candidate["candidate_id"], success=False,
+                    error="Merge interrupted; task reopened for resubmission.",
+                )
 
 
 def _affected_tasks(state: dict, requested: list[str] | None) -> set[str]:
@@ -1323,7 +1325,8 @@ def refresh_replanned_worktrees(hooks, server, state_api, paths, assignments: di
                     raise ValueError(f"Candidate review still protects {author}'s branch; source preserved")
                 if hooks.worktree.main_commit(paths.project_root) != current["formalization"]["main_sha"]:
                     raise ValueError("Main changed before replanned worktree refresh; source preserved")
-                result = hooks.worktree.force_sync_from_main(paths.project_root, author)
+                with trial.observe("synchronization"):
+                    result = hooks.worktree.force_sync_from_main(paths.project_root, author)
                 if not result.get("ok"):
                     raise ValueError(result.get("error") or "replanned worktree refresh failed")
     return saved

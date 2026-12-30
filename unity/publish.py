@@ -1,21 +1,27 @@
-"""Collect one controlled trial or compare a planned set of trials. Never start workers."""
+"""Prepare a study, collect a trial or compare results. Never start workers."""
 
 import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
 from collections import Counter, defaultdict
 from decimal import Decimal, DecimalException
 from itertools import chain, combinations, product
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, median
+from time import monotonic
 
 from . import measure
 from .config import find_unity_dir
-from .core import validation
+from .core import trial, validation
 from .core.integration import digest
 
 _LABELS = ("study", "repository", "task", "trial", "condition")
@@ -44,6 +50,187 @@ def _checker(root, argv):
         else:
             arguments.append(["argument", str(arg)])
     return digest(arguments)
+
+
+def _slots(plan):
+    """Validate the labels. Return one slot for each required observation."""
+    study, command = plan["study"], plan["command"]
+    labels, trials = plan["conditions"], plan["trials"]
+    tasks = [(row["repository"], row["task"]) for row in plan["tasks"]]
+    if (command not in validation._COMMANDS or type(trials) is not int or trials < 1
+            or not isinstance(labels, list) or len(set(labels)) != len(labels) or len(labels) < 2
+            or not tasks or len(tasks) != len(set(tasks))
+            or any(not isinstance(x, str) or not x.strip() for x in chain([study], labels, *tasks))
+            or command == "prove" and set(labels) - set("ABCDE")):
+        raise ValueError("Invalid trial plan")
+    return [(repo, name, n, label) for (repo, name), n, label in product(tasks, range(1, trials+1), labels)]
+
+
+def _budget(roster):
+    """Count dollars only when every worker has an enforced Claude allowance."""
+    if roster and all(a["backend"] == "claude_code" and measure._cost(a["budget"]) is not None for a in roster):
+        return sum(Decimal(str(a["budget"])) for a in roster)
+
+
+def _checker_id():
+    """Bind the installed checker, its Unity dependencies and the Python executable."""
+    return digest([validation.implementation_sha256(), _checker(Path.cwd(), [sys.executable])])
+
+
+def _input(initial, selection):
+    """Bind the original project and the exact command selection."""
+    return digest([{k: v for k, v in initial.items() if k != "result"}, selection])
+
+
+def _allowance(spec):
+    """Select one comparison basis. Do not infer a missing allowance."""
+    calls, dollars = spec.get("worker_call_limit"), measure._cost(spec.get("budget_usd"))
+    if type(calls) is int and calls > 0 and "budget_usd" not in spec:
+        return dict(worker_call_limit=calls)
+    if "worker_call_limit" not in spec and dollars and Decimal(dollars) > 0:
+        return dict(budget_usd=format(Decimal(dollars).normalize(), "f"))
+    raise ValueError("Supply one positive worker call limit or Claude dollar allowance")
+
+
+def _profiles(spec, base, root):
+    """Freeze effective settings. Keep credentials and local paths out of the plan."""
+    command = spec["command"]
+    if set(spec["rosters"]) != set(spec["conditions"]):
+        raise ValueError("Supply a roster for every condition")
+    library = validation._tree(Path.home() / ".unity/library") or digest({})
+    rows = {}
+    for label, filename in spec["rosters"].items():
+        # load_env adds project variables. Never carry those variables to a different project.
+        previous = dict(os.environ)
+        try:
+            row = trial.profile(root, command, (base / filename).resolve())
+        finally:
+            for key in os.environ.keys() - previous.keys():
+                del os.environ[key]
+        roster = row["roster"]
+        if command == "prove" and len(roster) != (1 if label == "A" else 4):
+            raise ValueError("Use one worker for A and four for B through E")
+        if not row["lean"] or not roster or sum(a["is_primary"] for a in roster) != 1:
+            raise ValueError("Check the toolchain and the primary worker")
+        if "budget_usd" in spec and (_budget(roster) != Decimal(str(spec["budget_usd"]))
+                                     or any(Decimal(str(a["budget"])) <= 0 for a in roster)):
+            raise ValueError("The roster does not enforce the planned dollar allowance")
+        row["library_sha256"] = library
+        if "worker_call_limit" in spec:
+            row["worker_call_limit"] = spec["worker_call_limit"]
+        rows[label] = row
+    return rows
+
+
+def _prepare_task(spec, item, base, output):
+    """Read one project. Do not start a worker or execute a reference."""
+    from .benchmark import requirements
+
+    command = spec["command"]
+    root, path = [(base / item[k]).resolve() for k in ("project", "reference")]
+    if (output.is_relative_to(root) or path.is_relative_to(root) or not (root / ".unity").is_dir()
+            or item.keys() - {"repository", "task", "project", "reference", "bump_options", "timing"}):
+        raise ValueError("Check the project and keep references and study files outside it")
+    raw = validation._read(path)
+    reference = json.loads(raw, object_pairs_hook=validation._object)
+    required = requirements(command, reference)
+    initial = validation.snapshot(root, command)
+    if initial["revision"] != reference["revision"] or initial.get("bump"):
+        raise ValueError("Use the initial project revision before migration")
+    profiles = _profiles(spec, base, root)
+    if command == "bump":
+        options = item.get("bump_options", {})
+        if set(options) - {"dependency_values", "lake_options", "required_checks"}:
+            raise ValueError("Unknown migration option")
+        for row in profiles.values():
+            row.update(trial._bump_inputs(options, {}))
+    elif "bump_options" in item:
+        raise ValueError("Only Bump takes migration options")
+    if "timing" in item:
+        timing = item["timing"]
+        if (command != "optimize" or set(timing) != {"pairs", "program"} or type(timing["pairs"]) is not int
+                or timing["pairs"] < 2 or not isinstance(timing["program"], list) or not timing["program"]
+                or not all(isinstance(arg, str) and arg for arg in timing["program"])):
+            raise ValueError("Optimize timing requires a program and at least two pairs")
+        timing = dict(pairs=timing["pairs"], program_sha256=_checker(root, timing["program"]))
+    else:
+        timing = None
+    return dict(repository=item["repository"], task=item["task"], revision=initial["revision"],
+                input_sha256=_input(initial, reference["selection"]), reference_sha256=validation._digest(raw),
+                requirements=required,
+                settings={k: digest(v) for k, v in profiles.items()}, timing=timing)
+
+
+def prepare(spec_path, output):
+    """Save a fixed study and numbered trial files without changing the projects."""
+    spec_path, output = spec_path.resolve(), output.resolve()
+    spec = validation._record(spec_path)
+    slots = _slots(spec)
+    if (spec.keys() - {"study", "command", "tasks", "conditions", "trials", "seed", "rosters",
+                       "worker_call_limit", "budget_usd", "provider_comparison"}
+            or type(spec.get("seed")) is not int or type(spec.get("provider_comparison", False)) is not bool):
+        raise ValueError("Check study fields, the integer seed and the provider comparison flag")
+    rng = random.Random(spec["seed"])
+    rng.shuffle(slots)
+    allowance = _allowance(spec)
+    tasks = [_prepare_task(spec, t, spec_path.parent, output) for t in spec["tasks"]]
+    plan = dict(schema=2, **{k: spec[k] for k in ("study", "command", "conditions", "trials", "seed")},
+                provider_comparison=spec.get("provider_comparison", False), **allowance,
+                tasks=tasks, order=[list(s) for s in slots], unity=measure._implementation(), checker_sha256=_checker_id())
+    plan["sha256"] = digest(plan)
+    output.mkdir(mode=0o700)
+    (output / "plan.json").write_bytes(validation._encode(plan) + b"\n")
+    for i, slot in enumerate(slots, 1):
+        labels = dict(zip(_LABELS, [spec["study"], *slot], strict=True), plan_sha256=plan["sha256"])
+        if "worker_call_limit" in allowance:
+            labels.update(allowance)
+        (output / f"trial-{i:05}.json").write_bytes(validation._encode(labels) + b"\n")
+    return plan
+
+
+def _verify_plan(plan):
+    """Require the prepared identities and the original trial order."""
+    if (plan["schema"] != 2 or plan["sha256"] != digest({k: v for k, v in plan.items() if k != "sha256"})):
+        raise ValueError("The study plan changed")
+    slots = _slots(plan)
+    random.Random(plan["seed"]).shuffle(slots)
+    if [list(s) for s in slots] != plan["order"]:
+        raise ValueError("The trial order changed")
+    _allowance(plan)
+
+
+def _task(plan, labels, settings, unity, original):
+    """Match the trial to one planned input, worker configuration and repetition."""
+    key = [labels[k] for k in _LABELS[1:]]
+    if (labels["study"] != plan["study"] or type(labels["trial"]) is not int or key not in plan["order"]
+            or settings.get("plan_sha256") != plan["sha256"] or unity != plan["unity"]):
+        raise ValueError("The trial is outside the study plan")
+    task = next(row for row in plan["tasks"] if [row["repository"], row["task"]] == key[:2])
+    actual = {k: v for k, v in settings.items() if k != "plan_sha256"}
+    if (task["input_sha256"] != original or task["settings"][key[-1]] != digest(actual)
+            or settings.get("worker_call_limit") != plan.get("worker_call_limit")
+            or "budget_usd" in plan and _budget(settings["roster"]) != Decimal(plan["budget_usd"])):
+        raise ValueError("The trial inputs, workers or allowance changed")
+    return task
+
+
+def check_start(run, first, path):
+    """Check the initial project once. Check the same plan at each continuation."""
+    try:
+        plan = validation._record(path)
+        _verify_plan(plan)
+        header = first if run.header["continued"] else run.header
+        labels = run.header["trial"]
+        if (run.command != plan["command"] or plan["checker_sha256"] != _checker_id()
+                or any(digest(header["selection"].get(k)) != digest(v) for k, v in run.header["selection"].items())):
+            raise ValueError("The command, selection or checker changed")
+        position = plan["order"].index([labels[k] for k in _LABELS[1:]]) + 1
+        if Path(os.environ["UNITY_TRIAL"]).expanduser().resolve().name != f"trial-{position:05}.json":
+            raise ValueError("The trial number and file differ")
+        _task(plan, labels, {k: v for k, v in labels.items() if k not in _LABELS}, run.header["unity"],
+              _input(header["initial"], header["selection"]))
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, StopIteration, DecimalException) as exc:
+        raise trial.TrialError("Cannot match this command to the prepared study. Check the plan and inputs.") from exc
 
 
 def _controls(report):
@@ -79,12 +266,10 @@ def _controls(report):
     if any(settings.get(row["agent"]) != (row["backend"], row["model"])
            for row in report["calls"] + report["attempts"]):
         issues.append("unexpected_worker")
-    priced = all(a["backend"] == "claude_code" and measure._cost(a["budget"]) is not None for a in roster)
-    budget = sum(Decimal(str(a["budget"])) for a in roster) if priced and roster else None
+    budget = _budget(roster)
     if budget is None:
         issues.append("unknown_budget")
-    inputs = {k: v for k, v in initial.items() if k != "result"}
-    return dict(unity=first["unity"], input_sha256=digest([inputs, report["selection"]]),
+    return dict(unity=first["unity"], input_sha256=_input(initial, report["selection"]),
                 initial_revision=initial.get("revision"), budget_usd=format(budget.normalize(), "f") if budget is not None else None,
                 settings={k: v for k, v in trial.items() if k not in _LABELS}, issues=issues)
 
@@ -115,7 +300,132 @@ def _check(root, report, checker, edits, history):
     return check, fingerprint
 
 
-def capture(root, command, run_id=None, *, human_edits=None, checker=None):
+def _study_check(root, report, task, plan, reference, evidence, edits, history):
+    """Run the installed validator only for an explicit, matching reference."""
+    fingerprint = plan["checker_sha256"]
+    if not reference:
+        return dict(status="unknown", reason="unchecked"), None
+    if report["outcome"] != "completed" or report["evidence_status"] != "current":
+        return dict(status="unknown", reason="no_current_approval"), fingerprint
+    reference = Path(reference).resolve()
+    argv = [sys.executable, "-I", str(Path(__file__).with_name("benchmark.py").resolve()), str(reference)]
+    if evidence:
+        evidence = Path(evidence).resolve()
+        argv.extend(["--evidence", str(evidence)])
+    try:
+        if (fingerprint != _checker_id() or reference.is_relative_to(root)
+                or validation._digest(validation._read(reference)) != task["reference_sha256"]):
+            return dict(status="unknown", reason="changed_reference"), fingerprint
+        external = validation._digest(validation._read(evidence)) if evidence else None
+        request = {k: report[k] for k in _REQUEST}
+        request["publication"] = dict(history_sha256=history, checker_sha256=fingerprint, human_edits=edits,
+                                      reference_sha256=task["reference_sha256"], plan_sha256=plan["sha256"],
+                                      evidence_sha256=external)
+        result = validation.validate(root, request, argv, required=task["requirements"])
+        if (fingerprint != _checker_id() or validation._digest(validation._read(reference)) != task["reference_sha256"]
+                or evidence and validation._digest(validation._read(evidence)) != external):
+            return dict(status="unknown", reason="changed_inputs"), fingerprint
+        return dict(result, evidence_sha256=external, revision=report["final"]["revision"],
+                    reference_sha256=task["reference_sha256"], invocation_id=report["invocation_id"]), fingerprint
+    except (OSError, ValueError):
+        return dict(status="unknown", reason="missing_inputs"), fingerprint
+
+
+def _timed_copy(root, snapshot, program, program_sha256):
+    """Measure a fresh checkout and the same checkout with its build products."""
+    samples = {"cold": None, "warm": None}
+    with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryFile() as stream:
+        work = Path(folder).resolve()
+        subprocess.run(["git", "archive", snapshot["revision"]], cwd=root, stdout=stream, check=True)
+        stream.seek(0)
+        with tarfile.open(fileobj=stream) as archive:
+            archive.extractall(work, filter="data")
+        if validation._tree(work, project=True) != snapshot["files_sha256"]:
+            return samples
+        for mode in samples:
+            if _checker(work, program) != program_sha256:
+                break
+            start = monotonic()
+            result = subprocess.run(program, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL)
+            seconds = monotonic() - start
+            if result.returncode or validation._tree(work, project=True) != snapshot["files_sha256"]:
+                break
+            samples[mode] = seconds
+    return samples
+
+
+def _timing(root, report, task, program):
+    """Alternate the two revisions. Never infer a duration for a failed measurement."""
+    settings = task["timing"]
+    if program and "/" not in program[0]:
+        executable = shutil.which(program[0])
+        if not executable:
+            raise ValueError("Cannot find the timing program")
+        program = [str(Path(executable).absolute()), *program[1:]]
+    if not settings or _checker(root, program) != settings["program_sha256"]:
+        raise ValueError("Use the planned Optimize timing program")
+    if (report["outcome"] != "completed" or report["evidence_status"] != "current"
+            or validation.snapshot(root, "optimize") != report["final"]):
+        return None
+    samples = []
+    for i in range(settings["pairs"]):
+        pair = {}
+        for side in (("initial", "final") if i % 2 == 0 else ("final", "initial")):
+            if _checker(root, program) != settings["program_sha256"]:
+                raise ValueError("The timing program changed")
+            try:
+                pair[side] = _timed_copy(root, report[side], program, settings["program_sha256"])
+            except (OSError, subprocess.SubprocessError, tarfile.TarError, ValueError):
+                pair[side] = {"cold": None, "warm": None}
+        samples.append(pair)
+    if (_checker(root, program) != settings["program_sha256"]
+            or validation.snapshot(root, "optimize") != report["final"]):
+        raise ValueError("The timing inputs changed")
+    distributions = {}
+    for mode in ("cold", "warm"):
+        differences = [p["final"][mode] - p["initial"][mode] for p in samples
+                       if all(values[mode] is not None for values in p.values())]
+        distributions[mode] = dict(paired_seconds=differences, missing=len(samples)-len(differences),
+                                   median_seconds=median(differences) if differences else None)
+    return dict(**settings, samples=samples, **distributions,
+                scope="Fresh Git archive, then the same directory. Host caches and other processes are shared.")
+
+
+def _observations(report, result):
+    """Keep retries separate from calls. Include failures and incomplete observations."""
+    for key in ("calls", "attempts"):
+        counts = Counter(row.get("provider_outcome") or "unknown" for row in report[key])
+        result["provider_" + key] = dict(counts)
+        result["failed_" + key] = sum(n for k, n in counts.items()
+                                       if k not in ("success", "empty_success", "unknown", "interrupted"))
+    rows = report["invocations"]
+    reused = Counter()
+    for row in rows:
+        record = row.get("reuse")
+        if not record:
+            reused["missing_invocations"] += 1
+            continue
+        for comparison in record["comparisons"]:
+            key = {True: "matched", False: "disagreed", None: "unavailable"}[comparison["matches"]]
+            reused[key] += comparison["reused"]
+    if reused["disagreed"]:
+        result["alerts"].append("reuse_disagreement")
+    result["reuse"] = dict(reused)
+    resources = [row.get("resources") or {} for row in rows]
+    totals = {}
+    for key in ("synchronization_seconds", "interrupted_worker_seconds", "recovery_seconds",
+                "retained_submitted", "retained_unchecked", "interrupted_workers",
+                "retained_checked", "retained_passed", "build_seconds", "verification_seconds"):
+        values = [r.get(key) for r in resources]
+        totals[key] = sum(values) if None not in values else None
+    checked, passed = totals["retained_checked"], totals["retained_passed"]
+    totals["retained_pass_rate"] = passed / checked if checked and passed is not None else None
+    result["observations"] = totals
+
+
+def capture(root, command, run_id=None, *, human_edits=None, checker=None, plan=None, reference=None,
+            evidence=None, time_command=None):
     """Save a trial before the project changes. Never use a previous trial's check."""
     if human_edits is not None and (type(human_edits) is not int or human_edits < 0):
         raise ValueError("Supply a nonnegative number of human edits")
@@ -125,10 +435,23 @@ def capture(root, command, run_id=None, *, human_edits=None, checker=None):
     rows = report["invocations"]
     labels = {k: rows[0]["trial"][k] for k in _LABELS}
     history = digest([rows, report["calls"], report["attempts"]])
-    check, controls["checker_sha256"] = _check(root, report, checker, human_edits, history)
+    prepared = "plan_sha256" in controls["settings"]
+    if (prepared != (plan is not None) or prepared and checker is not None or evidence and not reference
+            or not prepared and (reference or time_command)):
+        raise ValueError("Use the original plan and --check-reference only for prepared trials")
+    if prepared:
+        _verify_plan(plan)
+        if command != plan["command"]:
+            raise ValueError("Wrong study command")
+        task = _task(plan, labels, controls["settings"], controls["unity"], controls["input_sha256"])
+        check, controls["checker_sha256"] = _study_check(
+            root, report, task, plan, reference, evidence, human_edits, history)
+        timing = _timing(root, report, task, time_command) if time_command else None
+    else:
+        check, controls["checker_sha256"] = _check(root, report, checker, human_edits, history)
     if report["outcome"] == "completed" and report["evidence_status"] != "current":
         controls["issues"].append("stale_or_missing_evidence")
-    if checker and report["outcome"] == "completed" and report["evidence_status"] == "current":
+    if (checker or reference or time_command) and report["outcome"] == "completed" and report["evidence_status"] == "current":
         latest = measure.report(root, command, report["run_id"])
         if (latest["evidence_status"] != "current" or latest["invocations"] != rows
                 or latest["calls"] != report["calls"] or latest["attempts"] != report["attempts"]):
@@ -158,6 +481,10 @@ def capture(root, command, run_id=None, *, human_edits=None, checker=None):
         roots = [(row.get("resources") or {}).get("root_diagnostics") for row in rows]
         result["root_errors"] = (len({key for batch in roots for key in batch})
                                  if all(isinstance(batch, list) for batch in roots) else None)
+    if prepared:
+        result.update(schema=2, reference_sha256=task["reference_sha256"], timing=timing,
+                      position=plan["order"].index([labels[k] for k in _LABELS[1:]]) + 1)
+        _observations(report, result)
     record = dict(result, sha256=digest(result))
     path = measure._directory(root, command, report["run_id"]) / f"publication-{record['sha256']}.json"
     try:
@@ -183,7 +510,7 @@ def _basis(a, b):
     return ("equal_calls" if calls else "equal_dollars"), mixed
 
 
-def _matched(a, b):
+def _matched(a, b, *, providers=False):
     """Require equal allowances. Only Prove A can change the number of workers."""
     if not a or not b:
         return ["missing_trial"]
@@ -208,6 +535,12 @@ def _matched(a, b):
         issues.add("unknown_budget")
     if a["command"] == "bump" and not all(map(_has_bump_inputs, configs)):
         issues.add("missing_bump_inputs")
+    if providers:
+        # The plan already binds each roster. Only provider-specific fields can vary here.
+        for config in configs:
+            config["roster"] = [{k: v for k, v in w.items() if k not in
+                                 ("model", "backend", "endpoint_sha256", "effort", "provider_sha256")}
+                                for w in config["roster"]]
     if a["command"] == "prove" and "A" in (a["condition"], b["condition"]):
         solo, team = (config.pop("roster", []) for config in
                       (configs if a["condition"] == "A" else reversed(configs)))
@@ -254,26 +587,71 @@ def _estimate(deltas):
                 mean=fmean(sample) if sample else None, interval_95=interval)
 
 
+def _verify_record(plan, record):
+    """Reject an observation from another task, reference, position or inspection."""
+    controls = record["controls"]
+    task = _task(plan, record, controls["settings"], controls["unity"], controls["input_sha256"])
+    check = record["independent"]
+    if (record["reference_sha256"] != task["reference_sha256"] or controls["initial_revision"] != task["revision"]
+            or controls["checker_sha256"] not in (None, plan["checker_sha256"])
+            or record["position"] != plan["order"].index([record[k] for k in _LABELS[1:]]) + 1):
+        raise ValueError("The result does not match the trial")
+    if check["status"] != "unknown" or "items" in check:
+        if (not controls["checker_sha256"] or not validation._REVISION.fullmatch(record["final_revision"])
+                or record["final_revision"] != check["revision"]
+                or check["reference_sha256"] != task["reference_sha256"]
+                or check["invocation_id"] != record["invocations"][-1]["invocation_id"]
+                or check["status"] != validation.item_status(check.get("items"), task["requirements"])):
+            raise ValueError("The independent check is incomplete")
+    if record["timing"] is not None and (not task["timing"] or any(
+            record["timing"].get(k) != v for k, v in task["timing"].items())):
+        raise ValueError("The timing method changed")
+
+
+def _study_summary(group, planned_reviews):
+    """Include failed runs in the cost. Report missing reviewer decisions separately."""
+    correct = Counter()
+    theorems = 0
+    for row in group:
+        if not row:
+            continue
+        for item in row["independent"].get("items", []):
+            if item["kind"] == "theorem" and _confirmed(row) == 1:
+                theorems += 1
+            if item["kind"] == "review" and item["actual"] != "unknown":
+                correct[item["expected"], item["actual"]] += 1
+    costs = [measure._cost(r["cost_usd"]) if r else None for r in group]
+    complete = all(_confirmed(r) is not None for r in group) and None not in costs
+    per_theorem = str(sum(map(Decimal, costs)) / theorems) if complete and theorems else None
+    good = correct["pass", "pass"] + correct["pass", "fail"]
+    bad = correct["fail", "pass"] + correct["fail", "fail"]
+    return dict(confirmed_theorems=theorems, cost_per_theorem_usd=per_theorem,
+                reviewers=dict(valid=good, invalid=bad, unknown=planned_reviews-good-bad,
+                               detected=correct["fail", "fail"], false_rejections=correct["pass", "fail"],
+                               detection_rate=correct["fail", "fail"] / bad if bad else None,
+                               false_rejection_rate=correct["pass", "fail"] / good if good else None))
+
+
 def compare(plan, records):
     """Compare planned pairs. Report missing records, unconfirmed results and disagreements."""
     study, command = plan["study"], plan["command"]
     labels, trials = plan["conditions"], plan["trials"]
     tasks = [(row["repository"], row["task"]) for row in plan["tasks"]]
-    if (command not in validation._COMMANDS or type(trials) is not int or trials < 1
-            or not isinstance(labels, list) or len(set(labels)) != len(labels) or len(labels) < 2
-            or not tasks or len(tasks) != len(set(tasks))
-            or any(not isinstance(x, str) or not x.strip() for x in chain([study], labels, *tasks))
-            or command == "prove" and set(labels) - set("ABCDE")):
-        raise ValueError("Invalid trial plan")
-    expected = {(repo, task, n, label) for (repo, task), n, label in product(tasks, range(1, trials+1), labels)}
+    prepared = plan.get("schema") == 2
+    if prepared:
+        _verify_plan(plan)
+    providers = prepared and plan["provider_comparison"]
+    expected = set(_slots(plan))
     indexed, ids, alerts = {}, set(), []
     for row in records:
         key = (row["repository"], row["task"], row["trial"], row["condition"])
-        if (type(row["schema"]) is not int or row["schema"] != 1 or row["study"] != study
+        if (type(row["schema"]) is not int or row["schema"] != (2 if prepared else 1) or row["study"] != study
                 or row["command"] != command or key not in expected
                 or type(row["trial"]) is not int or key in indexed or row["run_id"] in ids
                 or digest({k: v for k, v in row.items() if k != "sha256"}) != row["sha256"]):
             raise ValueError("Unexpected, duplicate or damaged trial")
+        if prepared:
+            _verify_record(plan, row)
         ids.add(row["run_id"])
         indexed[key] = row
         if row["alerts"]:
@@ -287,12 +665,18 @@ def compare(plan, records):
                               unknown=values[None], missing=group.count(None),
                               bounds=[values[1]/count, (values[1]+values[None])/count],
                               outcomes=dict(Counter(r["outcome"] for r in group if r)))
+        if prepared:
+            reviews = sum(item["kind"] == "review" for task in plan["tasks"] for item in task["requirements"])
+            summary[label].update(_study_summary(group, reviews * trials))
     for left, right in combinations(labels, 2):
         groups = defaultdict(lambda: ([], {key: defaultdict(list) for key in ("confirmed", "cost_usd", "seconds")}))
         for pair, n in product(tasks, range(1, trials+1)):
             a, b = (indexed.get((*pair, n, label)) for label in (left, right))
-            excluded, effects = groups[_basis(a, b)]
-            reasons = _matched(a, b)
+            basis, mixed = _basis(a, b)
+            if prepared:
+                basis = "equal_calls" if "worker_call_limit" in plan else "equal_dollars"
+            excluded, effects = groups[basis, mixed]
+            reasons = _matched(a, b, providers=providers)
             if reasons:
                 excluded.append(dict(repository=pair[0], task=pair[1], trial=n, reasons=reasons))
                 continue
@@ -305,6 +689,8 @@ def compare(plan, records):
         for (basis, mixed), (excluded, effects) in sorted(groups.items()):
             contrasts.append(dict(left=left, right=right, basis=basis, mixed_team=mixed, excluded=excluded,
                                   **{key: _estimate(effect) for key, effect in effects.items()}))
+            if prepared:
+                contrasts[-1]["provider_comparison"] = providers
     return dict(plan=plan, summary=summary, contrasts=contrasts, alerts=sorted(alerts, key=lambda a: a["run_id"]),
                 missing=sorted(expected - indexed.keys()), records=sorted(row["sha256"] for row in indexed.values()))
 
@@ -313,26 +699,36 @@ def main():
     """Collect one trial or compare saved records. Only an explicit check runs an external command."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    setup = commands.add_parser("prepare")
+    setup.add_argument("spec", type=Path)
+    setup.add_argument("output", type=Path)
     collect = commands.add_parser("capture")
     collect.add_argument("command", choices=sorted(validation._COMMANDS))
     collect.add_argument("--run-id")
     collect.add_argument("--human-edits", type=int)
+    collect.add_argument("--plan", type=Path)
+    collect.add_argument("--check-reference", type=Path)
+    collect.add_argument("--evidence", type=Path)
+    collect.add_argument("--time-command", nargs=argparse.REMAINDER)
     collect.add_argument("--check", nargs=argparse.REMAINDER)
     compare_parser = commands.add_parser("compare")
     compare_parser.add_argument("plan", type=Path)
     compare_parser.add_argument("records", type=Path, nargs="*")
     args = parser.parse_args()
     try:
-        if args.action == "capture":
+        if args.action == "prepare":
+            result = prepare(args.spec, args.output)
+        elif args.action == "capture":
             directory = find_unity_dir()
-            if not directory or args.check == []:
+            if not directory or args.check == [] or args.time_command == []:
                 parser.error("Supply a Unity project and a command after --check")
             result = capture(directory.parent, args.command, args.run_id, human_edits=args.human_edits,
-                             checker=args.check)
+                             checker=args.check, plan=validation._record(args.plan.resolve()) if args.plan else None,
+                             reference=args.check_reference, evidence=args.evidence, time_command=args.time_command)
         else:
             result = compare(validation._record(args.plan.resolve()),
                              [validation._record(path.resolve()) for path in args.records])
-    except (ValueError, KeyError, AttributeError, TypeError, OSError, DecimalException) as exc:
+    except (ValueError, KeyError, AttributeError, TypeError, OSError, DecimalException, subprocess.SubprocessError, trial.TrialError) as exc:
         parser.error(f"Cannot use trial evidence ({type(exc).__name__}). {exc}")
     print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
 

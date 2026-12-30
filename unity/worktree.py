@@ -13,7 +13,7 @@ from pathlib import Path
 import fcntl
 
 from . import artifacts, candidate_review, lake
-from .core import integration, validation
+from .core import integration, trial, validation
 
 
 def _safe(name: str) -> str:
@@ -248,9 +248,10 @@ def _sync_candidate(project_path, candidate, declaration, journal=None):
                 raise ValueError("Prove did not apply the expected change")
             integration.advance(*journal, "applied")
         try:
-            build = subprocess.run(
-                ["lake", "build"], cwd=project_path, capture_output=True, text=True, check=False,
-            )
+            with trial.observe("build"):
+                build = subprocess.run(
+                    ["lake", "build"], cwd=project_path, capture_output=True, text=True, check=False,
+                )
         except OSError as exc:
             rollback()
             return {"ok": False, "error": f"could not run lake build: {exc}"}

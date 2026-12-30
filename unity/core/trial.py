@@ -4,8 +4,11 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import threading
 from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -32,6 +35,12 @@ def condition():
         return run.header.get("trial", {}).get("condition")
 
 
+def planned():
+    """Return true only for an invocation with a prepared study plan."""
+    run = _current()
+    return bool(run and "plan_sha256" in run.header.get("trial", {}))
+
+
 def library():
     """Give the private library path for this invocation."""
     run = _current()
@@ -56,7 +65,7 @@ def _labels(command):
         limit = labels.get("worker_call_limit", 1)
         if type(limit) is not int or limit < 1:
             raise TrialError("Set worker_call_limit to a positive integer.")
-        if (labels.keys() - {"worker_call_limit"} != fields | {"trial"}
+        if (labels.keys() - {"worker_call_limit", "plan_sha256"} != fields | {"trial"}
                 or type(labels["trial"]) is not int or labels["trial"] < 1
                 or any(not isinstance(labels[k], str) or not labels[k].strip() for k in fields)):
             raise ValueError
@@ -67,7 +76,7 @@ def _labels(command):
     return labels
 
 
-def _roster(command, roster):
+def _roster(command, roster, *, bind_provider=False):
     from .command import codex_reasoning_effort
 
     setting = f"UNITY_{command.upper()}_CODEX_REASONING_EFFORT"
@@ -80,6 +89,8 @@ def _roster(command, roster):
         rows.append(dict(name=a.name, model=a.model, backend=a.backend, strength=a.strength,
                          budget=a.budget, is_primary=a.is_primary, effort=effort,
                          endpoint_sha256=validation._digest(host.encode()) if host else None))
+        if bind_provider:
+            rows[-1]["provider_sha256"] = validation._digest(validation._encode([a.provider, a.base_url]))
     return rows
 
 
@@ -87,7 +98,7 @@ def check_roster(roster):
     """Check the roster that the pipeline loads against the recorded roster."""
     run = _current()
     if run and (expected := run.header.get("trial", {}).get("roster")):
-        if _roster(run.command, roster) != expected:
+        if _roster(run.command, roster, bind_provider=planned()) != expected:
             raise TrialError("The worker settings changed during the trial.")
 
 
@@ -152,9 +163,19 @@ def _bump_inputs(options, first):
     return dict(bump_options=fields, bump_inputs=validation._digest(validation._encode(fields)))
 
 
+def profile(root, command, roster_path, *, bind_provider=True):
+    """Read the same worker settings for preparation and execution."""
+    from ..config import load_env, load_roster
+
+    load_env(root / ".unity")
+    roster = load_roster(roster_path, use_learned_strength=command in {"create", "verify", "optimize"})
+    package = Path(__file__).resolve().parents[1]
+    return dict(roster=_roster(command, roster, bind_provider=bind_provider), settings=_settings(command), tools_sha256=_tools(),
+                prompts_sha256=validation._tree(package / "prompts"), **_versions(root))
+
+
 def prepare(run, original, options=None):
     """Copy the initial library once. Use a new working copy for each invocation."""
-    from ..config import load_env, load_roster
 
     command = run.command
     labels = _labels(command)
@@ -181,19 +202,128 @@ def prepare(run, original, options=None):
     shutil.copytree(seed, work, symlinks=True)
     if validation._tree(work) != digest:
         raise TrialError("The working library does not match the initial library.")
-    unity = run.root / ".unity"
-    load_env(unity)
-    roster = load_roster(unity / "agents.yaml", use_learned_strength=command in {"create", "verify", "optimize"})
-    rows = _roster(command, roster)
+    labels.update(library_sha256=digest, **profile(run.root, command, run.root / ".unity/agents.yaml",
+                                                   bind_provider=planned()))
+    rows = labels["roster"]
     if command == "prove":
         size = 1 if labels["condition"] == "A" else 4
         if len(rows) != size or len({a["name"] for a in rows}) != size or sum(a["is_primary"] for a in rows) != 1:
             raise TrialError(f"Prove condition {labels['condition']} requires {size} distinct workers with one primary.")
-    package = Path(__file__).resolve().parents[1]
-    labels.update(library_sha256=digest, roster=rows, settings=_settings(command), tools_sha256=_tools(),
-                  prompts_sha256=validation._tree(package / "prompts"), **_versions(run.root))
+    if "plan_sha256" in labels:
+        from ..publish import check_start
+        check_start(run, original, Path(os.environ["UNITY_TRIAL"]).expanduser().resolve().parent / "plan.json")
     if first and (labels != first or run.header["unity"] != original["unity"]):
         raise TrialError("The trial settings or Unity implementation changed. Check the original record.")
+
+
+def _process_rss(rows, controller, sampler):
+    """Sum one RSS sample for the controller and its visible descendants."""
+    children, resident = {}, {}
+    for line in rows.splitlines():
+        pid, parent, kb = map(int, line.split())
+        if pid in resident or kb < 0:
+            raise ValueError("Invalid process sample")
+        resident[pid] = kb * 1024
+        if pid != sampler:
+            children.setdefault(parent, []).append(pid)
+    if not resident.get(controller):
+        raise ValueError("No controller sample")
+    seen, pending = {controller}, [controller]
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child in seen:
+                raise ValueError("Invalid process tree")
+            seen.add(child)
+            pending.append(child)
+    total = sum(resident[pid] for pid in seen)
+    return dict(peak_rss_bytes=total, controller_peak_rss_bytes=resident[controller],
+                descendants_peak_rss_bytes=total - resident[controller], peak_processes=len(seen))
+
+
+def _sample_memory():
+    """Read only process IDs, parent IDs and resident sizes. Exclude the sampler."""
+    with subprocess.Popen(["/bin/ps", "-axo", "pid=,ppid=,rss="], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as ps:
+        try:
+            rows, _ = ps.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            ps.kill()
+            ps.communicate()
+            raise
+        if ps.returncode:
+            raise ValueError("Cannot read process data")
+        return _process_rss(rows, os.getpid(), ps.pid)
+
+
+def start_resources(run):
+    """Sample simultaneous process memory only for a prepared trial."""
+    if "plan_sha256" not in run.header.get("trial", {}):
+        return
+    stop = threading.Event()
+    memory = dict(scope="sampled_controller_and_visible_descendants_rss",
+                  interval_seconds=1, samples=0, failed_samples=0, peak_rss_bytes=None,
+                  controller_peak_rss_bytes=None, descendants_peak_rss_bytes=None,
+                  peak_processes=None)
+
+    def sample():
+        while True:
+            try:
+                values = _sample_memory()
+                for key, value in values.items():
+                    memory[key] = max(memory[key] or 0, value)
+                memory["samples"] += 1
+            except Exception:
+                memory["failed_samples"] += 1
+            if stop.wait(memory["interval_seconds"]):
+                break
+
+    worker = threading.Thread(target=sample, daemon=True, name="unity-trial-rss")
+    worker.start()
+    run.memory_sampler = stop, worker, memory
+
+
+def stop_resources(run):
+    """Stop sampling. Do not treat the largest sample as an exact peak."""
+    if sampler := getattr(run, "memory_sampler", None):
+        stop, worker, memory = sampler
+        stop.set()
+        worker.join(timeout=3)
+        record = memory.copy()
+        record["coverage"] = ("unknown" if not record["samples"] else
+                              "partial" if worker.is_alive() or record["failed_samples"] else "sampled")
+        run.timings["process_memory"] = record
+
+
+_publishing = ContextVar("trial_publication", default=False)
+
+
+@contextmanager
+def publication():
+    """Exclude normal journal closure from recovery after an interruption."""
+    if not planned():
+        yield
+        return
+    token = _publishing.set(True)
+    try:
+        yield
+    finally:
+        _publishing.reset(token)
+
+
+@contextmanager
+def observe(stage):
+    """Measure one controller operation. Keep the original result or exception."""
+    if not planned() or stage == "recovery" and _publishing.get():
+        yield
+        return
+    timings = _current().timings
+    start = monotonic()
+    complete = False
+    try:
+        yield
+        complete = True
+    finally:
+        timings.setdefault("operations", {}).setdefault(stage, []).append((monotonic() - start, complete))
 
 
 @contextmanager
@@ -202,6 +332,10 @@ def build_time():
     run = _current()
     if not run or "trial" not in run.header:
         yield
+        return
+    if planned():
+        with observe("build"):
+            yield
         return
     start = monotonic()
     yield
@@ -235,12 +369,75 @@ def bump_diagnostics(state, build):
         run.timings.setdefault("root_diagnostics", set()).update(roots)
 
 
+def _retention(result, state, start, command):
+    """Count only fresh checks of candidates from retained work in this invocation."""
+    retained, interrupted = set(), []
+    events = state["events"]
+    if command == "prove":
+        if len(events) >= 1000 and events[0]["timestamp"] > start:
+            return
+        # A preservation is a worker event. A worker can survive several merges
+        # but submit just one candidate. A synchronization ends that interval.
+        workers = {}
+        for event in events:
+            if event["timestamp"] < start:
+                continue
+            kind, author = event["kind"], event.get("author")
+            if kind == "worker_preserved":
+                workers[author] = event["decl"]
+            elif kind in {"worktree_synced", "worker_refreshed"}:
+                workers.pop(author, None)
+                if event.get("interrupted"):
+                    interrupted.append(event["elapsed_seconds"])
+            elif kind == "candidate_submitted" and author in workers:
+                if workers[author] == event["decl"]:
+                    retained.add(event["candidate_id"])
+                    workers.pop(author)
+        result["interrupted_workers"] = len(interrupted)
+        if all(type(n) in (float, int) and 0 <= n < float("inf") for n in interrupted):
+            result["interrupted_worker_seconds"] = sum(interrupted)
+    else:
+        retained = {e["candidate_id"] for e in events if e["kind"] == "candidate_replayed"
+                    and datetime.fromisoformat(e["at"]).timestamp() >= start}
+    outcomes = []
+    for cid in retained:
+        check = state["candidates"][cid].get("verification") or {}
+        if command == "prove":
+            value = {"passed": True, "failed": False}.get(check.get("status"))
+        else:
+            value = check.get("passed")
+        if type(value) is bool:
+            outcomes.append(value)
+    result.update(retained_submitted=len(retained), retained_checked=len(outcomes),
+                  retained_passed=sum(outcomes), retained_unchecked=len(retained) - len(outcomes))
+
+
+def _observations(result):
+    """Report the scope of each observation. Do not add overlapping times."""
+    result.setdefault("process_memory", None)
+    result.update(synchronization_seconds=None, interrupted_worker_seconds=None, interrupted_workers=None,
+                  retained_submitted=None, retained_checked=None, retained_passed=None, retained_unchecked=None,
+                  recovery_seconds=None, timing_scope="observed_controller_operations_may_overlap",
+                  operation_counts={}, incomplete_operations={})
+    for stage, samples in result.pop("operations", {}).items():
+        result["operation_counts"][stage] = len(samples)
+        result["incomplete_operations"][stage] = sum(not ok for _, ok in samples)
+        key = stage + "_seconds"
+        # Formal candidate records already include the build. Prefer the
+        # individual Lake jobs when both views of the same build are available.
+        previous = (result.get(key) or 0) if stage == "verification" else 0
+        result[key] = previous + sum(seconds for seconds, _ in samples)
+
+
 def resources(run, target):
     """Report only observed work and times. Keep the memory scope explicit."""
     result = dict(peak_memory_bytes=None, peak_memory_scope="controller_process_lifetime",
                   build_seconds=None, verification_seconds=None,
                   retained_work=None, root_errors=None, **_versions(target))
     result.update(run.timings)
+    prepared = "plan_sha256" in run.header.get("trial", {})
+    if prepared:
+        _observations(result)
     if samples := result.pop("build_samples", None):
         result["build_seconds"] = sum(samples)
     with suppress(ImportError, OSError):
@@ -252,15 +449,21 @@ def resources(run, target):
     unity = target / ".unity"
     if run.command == "prove":
         with suppress(OSError, ValueError, KeyError, TypeError):
-            events = validation._record(unity / "forum/prove-state.json")["events"]
+            state = validation._record(unity / "forum/prove-state.json")
+            events = state["events"]
             if len(events) < 1000 or events[0]["timestamp"] <= start:
                 result["retained_work"] = sum(e["timestamp"] >= start and e["kind"] == "worker_preserved"
                                               for e in events)
+            if prepared:
+                _retention(result, state, start, run.command)
     if run.command == "optimize":
         with suppress(OSError, ValueError, KeyError, TypeError):
-            events = validation._record(unity / "forum/optimize/optimize-workflow.json")["events"]
+            state = validation._record(unity / "forum/optimize/optimize-workflow.json")
+            events = state["events"]
             result["retained_work"] = sum(e["kind"] == "candidate_replayed"
                                           and datetime.fromisoformat(e["at"]).timestamp() >= start for e in events)
+            if prepared:
+                _retention(result, state, start, run.command)
     if run.command == "bump":
         from .runtime import _migration_errors
 
@@ -280,6 +483,6 @@ def resources(run, target):
             builds = [e["elapsed_seconds"] for e in map(json.loads, rows) if e["event"] in
                       {"original_build_finished", "target_build_finished"}
                       and datetime.fromisoformat(e["timestamp"]).timestamp() >= start]
-            if builds and all(isinstance(v, (int, float)) and 0 <= v < float("inf") for v in builds):
+            if not prepared and builds and all(isinstance(v, (int, float)) and 0 <= v < float("inf") for v in builds):
                 result["build_seconds"] = (result["build_seconds"] or 0) + sum(builds)
     return result

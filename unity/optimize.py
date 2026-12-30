@@ -15,7 +15,7 @@ import time
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
@@ -30,7 +30,7 @@ from . import artifacts
 from . import spawn as _shared_spawn
 from . import worktree as _shared
 from .config import Agent, Paths, load_paths, load_roster
-from .core import integration, schedule, validation
+from .core import integration, schedule, trial, validation
 from .core import spawn as _spawn_core
 from .core import workflow as _workflow_core
 from .core import workspace
@@ -2635,10 +2635,11 @@ the actual changes."""
             comparison_records=comparison["measurements"], cache=after_cache)
         if not final and self.file_identity(before_root, scope=scope, lake_args=lake_args) != comparison["identity"]:
             raise ValueError("accepted source changed during candidate scoring")
-        snapshot = await run_checked(self._verify, root, baseline=baseline, metric=metric, scope=scope,
-            measurements=after["measurements"], task=task, lake_args=lake_args, project_root=owner,
-            judgments=after["judgments"], comparison=None if final else comparison,
-            config_revision=config_revision, selected_files=selected, final=final, build_result=after["build"])
+        with trial.observe("verification") if final else nullcontext():
+            snapshot = await run_checked(self._verify, root, baseline=baseline, metric=metric, scope=scope,
+                measurements=after["measurements"], task=task, lake_args=lake_args, project_root=owner,
+                judgments=after["judgments"], comparison=None if final else comparison,
+                config_revision=config_revision, selected_files=selected, final=final, build_result=after["build"])
         if not final and self.file_identity(before_root, scope=scope, lake_args=lake_args) != comparison["identity"]:
             raise ValueError("accepted source changed during candidate verification")
         # Include the actual before-scores in the same sealed verification result.
@@ -3398,7 +3399,8 @@ class Controller:
                 after = optimize_workflow.git(tree, "rev-parse", "HEAD")
                 optimize_workflow.write_json(self.paths.forum / "setup-integration.json", {"before": before, "after": after})
                 optimize_workflow.git(self.paths.project_root, "merge", "--ff-only", after)
-                self.recover_setup()
+                with trial.publication():
+                    self.recover_setup()
             with optimize_workflow.tasks.transaction(self.paths.forum) as current:
                 current["architect_done"] = True
                 current["setup_changes"] = {"before": before, "after": optimize_workflow.git(self.paths.project_root, "rev-parse", "HEAD"),
@@ -3459,16 +3461,17 @@ class Controller:
         journal = json.loads(path.read_text())
         if journal.get("status") == "complete":
             return
-        head = optimize_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
-        if head == journal["before"]:
-            return
-        if head != journal["after"]:
-            raise ValueError("Unrecognized source change during Architect publication")
-        with optimize_workflow.tasks.transaction(self.paths.forum) as state:
-            state["main_sha"] = head
-            state["architect_done"] = True
-            state["setup_changes"] = {**journal, "optimization_improvement": False}
-        optimize_workflow.write_json(path, {**journal, "status": "complete"})
+        with trial.observe("recovery"):
+            head = optimize_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
+            if head == journal["before"]:
+                return
+            if head != journal["after"]:
+                raise ValueError("Unrecognized source change during Architect publication")
+            with optimize_workflow.tasks.transaction(self.paths.forum) as state:
+                state["main_sha"] = head
+                state["architect_done"] = True
+                state["setup_changes"] = {**journal, "optimization_improvement": False}
+            optimize_workflow.write_json(path, {**journal, "status": "complete"})
 
     @staticmethod
     def _candidate_evidence(state):

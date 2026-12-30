@@ -15,6 +15,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
+from . import trial
+
 
 class Reuse:
     """Keep successful, deterministic checks for one command invocation."""
@@ -1425,6 +1427,7 @@ def verify_final_project(
     )
 
 
+@trial.observe("verification")
 def _verify_final_project(
     hooks, evidence, cache_api, source_matches, representation_snapshot,
     interface_available, repair_digest, pipeline, paths, state: dict, *, project_api,

@@ -836,6 +836,141 @@ A missing test or toolchain gives an unknown result.
 PYTHONPATH="$PWD:$PWD/tests" python tests/test_publication_changes.py
 ```
 
+### Prepare a benchmark study
+
+Use this optional procedure to fix the trial inputs before you start a
+study. Existing trial files and comparison plans keep their previous
+rules. Keep the study files outside the project. Use a new output
+directory. Preparation reads local inputs. It does not start workers,
+compile a project or contact a provider.
+
+The example uses one Prove task, two conditions and three repetitions.
+Each condition uses a roster file in the same format as `agents.yaml`.
+Paths in the study file are relative to that file.
+
+```json
+{
+  "study": "discussion", "command": "prove", "seed": 13,
+  "conditions": ["C", "D"], "trials": 3, "worker_call_limit": 40,
+  "rosters": {"C": "team.yaml", "D": "team.yaml"},
+  "tasks": [{"repository": "Lib", "task": "goal", "project": "../Lib",
+             "reference": "goal.json"}]
+}
+```
+
+Supply exactly one allowance. Use `worker_call_limit` for equal calls.
+For equal dollars use `budget_usd`. Each worker must then have a positive
+Claude allowance and the sum must equal the study allowance. Only set
+`"provider_comparison": true` for a planned change of provider or model.
+The comparison marks this change. It can also include a change of Prove
+condition. It cannot isolate the provider effect in that case.
+
+For prepared Prove trials, C and D have the same proof instructions, tools
+for proof work, assignments and synchronization rules. D also permits
+discussion. Files on the host remain accessible. For Bump, supply any
+nondefault inputs under `bump_options` in the task. Use lists of argument
+values for `dependency_values`, `lake_options` and `required_checks`.
+Each required check is a JSON string.
+
+Prepare one reference for each task. Use the exact original Git revision
+and the selection from the command. Give each item a unique identifier.
+Use opaque identifiers if a name could disclose a hidden test.
+
+```json
+{
+  "command": "prove", "revision": "<full original Git commit>",
+  "selection": {"targets": "All"},
+  "items": [{"id": "t1", "kind": "theorem", "module": "Goal",
+             "name": "goal", "type": "True"}]
+}
+```
+
+| Command | Required item kinds | Additional fields |
+|---|---|---|
+| Prove | `theorem` | Give the module, full declaration name and proposition in `module`, `name` and `type`. |
+| Formalize | `theorem`, `protected` | Give the original module and name for each protected declaration. |
+| Solve and Autoformalize | `theorem`, `expert` | Describe the independent solution or source claim in `description`. Supply the expert finding separately. |
+| Bump | `module`, `downstream` | List the required modules in build order. Give the module name in `module`. Supply downstream findings separately. |
+| Optimize | `protected`, `score` | Give a numeric `baseline` and a `direction` of `lower` or `higher`. Supply each independent candidate score separately. |
+| Create | `consumer` | Give the absolute external Lean file `path` and its raw `sha256`. List the project `modules` in the reference. |
+| Verify | `property`, `correspondence` | Use the theorem fields for each property. Supply the check of the program and model separately. |
+
+For Lean checks, list any additional project `modules` in build order.
+Use `imports` for the separate reference propositions. Use `libraries`
+for trusted prebuilt library directories. Give each absolute `path` and
+the `sha256` from `unity.core.validation._tree`. Bump uses its own
+migration checker. The Lean checker supports closed propositions without
+universe parameters. It checks ownership, kernel equality and axioms.
+It can only assess listed declarations. A missing toolchain, library or
+finding can give an unknown result.
+
+```sh
+python -m unity.publish prepare study.json prepared
+```
+
+Keep the original `prepared/plan.json` and its numbered trial files.
+Use the printed order. Unity checks each number against its place in the
+plan. It does not start or schedule the trials. For each trial, restore
+the specified initial inputs, learning state and roster. Run the ordinary
+command with the numbered file. Use the same file for continuation.
+Collect the result before you change the project.
+
+```sh
+UNITY_TRIAL=/study/prepared/trial-00001.json unity prove --targets All
+python -m unity.publish capture prove --plan /study/prepared/plan.json --human-edits 0 --check-reference /study/goal.json
+python -m unity.publish compare /study/prepared/plan.json /study/results/publication-*.json
+```
+
+Collect the saved publication records in the results directory before
+comparison. Only use `--check-reference` for trusted Lean inputs. This
+explicit check can execute Lean code. It builds in temporary directories
+with the installed compiler. It does not run the target software for
+Verify. Unity binds the reference bytes and the item results to the
+study and the final revision. An independent result cannot change
+pipeline acceptance. Local hashes detect changes. They are unsigned.
+
+For separate findings, add `--evidence /study/findings.json` to capture.
+Use the SHA-256 of the original reference bytes and the final Git revision.
+For each external item, give `id`, `kind` and `status` (`pass`, `fail` or
+`unknown`). Add `reviewer` and `reason` for expert, downstream and
+correspondence findings. Add a numeric `candidate` for a score. These are
+reported observations. Unity cannot authenticate their author.
+
+```json
+{"reference_sha256":"<reference digest>", "revision":"<full final Git commit>",
+ "items":[{"id":"e1","kind":"expert","status":"pass","reviewer":"reviewer-2",
+           "reason":"The argument covers the listed claim and all assumptions."}]}
+```
+
+To test reviewer accuracy, include optional `review` items with an
+`expected` decision of `pass` or `fail` in the reference. Supply actual
+decisions in the findings. The report separates detection of invalid
+claims, false rejections and missing decisions. Calibration does not
+change the independent decision. Cost per confirmed theorem includes
+failed runs. It stays unknown if a cost or outcome is missing, or if
+there is no confirmed theorem.
+
+A prepared trial samples the memory of the controller and visible child
+processes. The sum of resident sizes can count shared pages more than
+once. Short processes can escape sampling. Check the coverage and sample
+counts. Build and verification times can overlap. Recovery time measures
+controller work after an interruption. Interrupted worker time includes
+work that the worker might recover. The retained success rate uses only
+checked candidates. See each invocation for the observation scope,
+incomplete operations and unchecked candidates.
+
+For repeated Optimize measurements, set a task field such as
+`"timing":{"pairs":4,"program":["/absolute/path/to/trusted-timer"]}`.
+Use at least two pairs. Append `--time-command /absolute/path/to/trusted-timer`
+as the last capture option to run that exact program. Use absolute paths
+for file arguments. The timer must return zero for a valid measurement.
+Unity measures elapsed seconds in a fresh Git archive and then in the
+same directory with the build products. The baseline and candidate run
+first in alternate pairs. The report gives the samples and separate
+cold and warm differences, candidate minus baseline. Failed or missing
+measurements do not enter the median. Host caches and system load remain
+shared. Only use this option for trusted projects and programs.
+
 ## Roster Configuration
 
 Your roster lives in `.unity/agents.yaml` — one entry per agent. The easiest way to build it is the agents tab in the webview (presets + a form), but here's what the fields mean if you're filling them in yourself:

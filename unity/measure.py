@@ -167,6 +167,9 @@ class _Run:
                 _atomic_write(self.path.parent / "worker-calls.json", b'{"ids":[]}')
             self.count = 1
             _append(self.path, dict(event="start", seq=1, **self.header))
+            if trial.planned():
+                with suppress(Exception):
+                    trial.start_resources(self)
         elif "trial" in original or (self.path.parent / "initial-library").exists():
             raise trial.TrialError("Set UNITY_TRIAL to the original trial file before continuation.")
         else:
@@ -216,6 +219,9 @@ class _Run:
             _append(self.path, dict(event=event, seq=self.count, **fields))
 
     def finish(self, outcome):
+        if "plan_sha256" in self.header.get("trial", {}):
+            with suppress(Exception):
+                trial.stop_resources(self)
         for meter in list(self.active):
             meter.finish(outcome or "unknown")
         final = _snapshot(self.root, self.command)

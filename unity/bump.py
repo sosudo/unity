@@ -6055,6 +6055,7 @@ changes."""
                     "patch_ref": record, "commands": ["git apply --check --index", "git apply --index"],
                     "qualification": "Patch replay and byte comparison; not a second dependency rebuild."}
 
+    @trial.observe("verification")
     def verify_final(self, root: 'Path', *, base_sha: 'str', scope: 'dict', lake_args=(), artifacts_dir=None,
                      config_revision=0, required_checks=None, check_revision=0) -> 'dict':
         bump_project_checks = bump_planner
@@ -7419,23 +7420,24 @@ class Controller:
         journal = json.loads(path.read_text())
         if journal.get("status") == "complete":
             return
-        head = bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
-        if head == journal["before"]:
-            return
-        if (bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD^") != journal["before"]
-                or bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD^{tree}") != journal["tree"]):
-            raise ValueError("Current main does not match the interrupted configuration checkpoint")
-        setup = journal["setup"]
-        with bump_tasks.transaction(self.paths.forum) as state:
-            if state["main_sha"] not in {head, journal["before"]}:
-                raise ValueError("Configuration journal conflicts with Bump state")
-            if state["main_sha"] != head:
-                state["config"]["revision"] += 1
-            state["main_sha"], state["setup"] = head, setup
-            state["dependencies"] = setup.get("dependencies", {})
-            state["config"]["scope"] = setup.get("scope", {})
-        bump_workflow.write_json(self.paths.unity / "bump" / "setup.json", setup)
-        bump_workflow.write_json(path, {"status": "complete", "after": head})
+        with trial.observe("recovery"):
+            head = bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
+            if head == journal["before"]:
+                return
+            if (bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD^") != journal["before"]
+                    or bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD^{tree}") != journal["tree"]):
+                raise ValueError("Current main does not match the interrupted configuration checkpoint")
+            setup = journal["setup"]
+            with bump_tasks.transaction(self.paths.forum) as state:
+                if state["main_sha"] not in {head, journal["before"]}:
+                    raise ValueError("Configuration journal conflicts with Bump state")
+                if state["main_sha"] != head:
+                    state["config"]["revision"] += 1
+                state["main_sha"], state["setup"] = head, setup
+                state["dependencies"] = setup.get("dependencies", {})
+                state["config"]["scope"] = setup.get("scope", {})
+            bump_workflow.write_json(self.paths.unity / "bump" / "setup.json", setup)
+            bump_workflow.write_json(path, {"status": "complete", "after": head})
 
     async def prepare(self):
         """Dependencies finish first; recoverable setup failures become Forum work."""

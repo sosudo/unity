@@ -19,6 +19,7 @@ from pathlib import Path
 from fastmcp import FastMCP
 
 from .. import artifacts as artifact_store
+from ..core import trial
 from ..prove import prove_state as prove_store
 from .. import worktree
 
@@ -1922,12 +1923,17 @@ def ledger_get(query: str = "", chunk: str = "", limit: int = 8) -> dict:
 def build_brief(author: str, chunk: str = "") -> str:
     """Compact digest of the workspace for one agent (also used by the dispatch
     injection). Empty string when there is nothing to show (e.g. a fresh run)."""
+    return _brief(author, chunk, discussion_only=trial.condition() == "D" and trial.planned())
+
+
+def _brief(author, chunk, *, discussion_only):
+    """Add only messages when both conditions already have the same proof instructions."""
     lines: list[str] = []
     prove = prove_store.load_state(FORUM_DIR)
     declarations = prove.get("declarations", {})
-    if declarations:
+    unresolved = [decl for decl, item in declarations.items() if item.get("status") != "solved"]
+    if declarations and not discussion_only:
         solved = [decl for decl, item in declarations.items() if item.get("status") == "solved"]
-        unresolved = [decl for decl, item in declarations.items() if item.get("status") != "solved"]
         lines.append(f"Proof goals: {len(solved)}/{len(declarations)} solved.")
         if unresolved:
             lines.append("Unresolved: " + ", ".join(
@@ -2011,6 +2017,7 @@ def build_brief(author: str, chunk: str = "") -> str:
                     f"status={item['status']} owner={owner}{yours} assistants={assistants}; "
                     f"id={item['strategy_id']}: {item['description'][:120]}"
                 )
+    if declarations:
         unresolved_set = set(unresolved)
         findings = [
             item for item in prove.get("findings", {}).values()
@@ -2137,9 +2144,12 @@ def prove_server():
     """Give the native server and the shell bridge the same Prove tools."""
     condition = prove_store.load_state(FORUM_DIR).get("condition")
     requested = os.getenv("UNITY_PROVE_CONDITION")
+    discussion = requested == "D:planned"
+    if discussion:
+        requested = "D"
     if requested and requested != condition:
         raise ValueError("The worker and the project have different Prove conditions.")
-    if condition not in ("A", "B", "C"):
+    if condition not in ("A", "B", "C") and not discussion:
         return mcp
     name = os.getenv("UNITY_AGENT_NAME")
     if not name:
@@ -2156,7 +2166,8 @@ def prove_server():
     def status(decl: str = "", include_type_contract: bool = False) -> dict:
         """Get target and proof records for this worker."""
         data = prove_status(decl, include_type_contract)
-        data["findings"] = [] if decl else {}
+        if not discussion:
+            data["findings"] = [] if decl else {}
         data["events"] = []
         if private:
             for key, field in (("strategies", "creator"), ("candidates", "author")):
@@ -2179,11 +2190,12 @@ def prove_server():
         data = status(chunk)
         targets = [data["declaration"]] if chunk else data["declarations"].values()
         strategies = data["strategies"] if chunk else data["strategies"].values()
-        return json.dumps({
+        summary = json.dumps({
             "targets": {row["decl"]: row["status"] for row in targets},
             "strategies": [{k: row.get(k) for k in ("strategy_id", "decl", "status", "owner", "description")}
                            for row in strategies if row["status"] in prove_store._ACTIVE_STRATEGIES],
         })
+        return summary + "\n" + _brief(author, chunk, discussion_only=True) if discussion else summary
 
     def bind(tool):
         """Permit calls only for the current worker and its visible records."""
@@ -2214,8 +2226,12 @@ def prove_server():
     for tool in (register_strategy, claim_strategy, unclaim_strategy, mark_strategy_incorrect,
                  emit_candidate, sync_to_main, sync_from_main, artifact_info, artifact_read):
         bind(tool)
-    if condition == "C":
+    if condition == "C" or discussion:
         bind(assist_strategy)
+    if discussion:
+        for tool in (publish_finding, supersede_finding, forum_post, forum_obstacle, forum_question,
+                     forum_answer, forum_decision, ledger_add, ledger_get, forum_read, forum_list):
+            bind(tool)
 
     @controls.tool(name="artifact_snapshot_file")
     def snapshot(path: str, known_sha256: str = "", offset: int = 0,
