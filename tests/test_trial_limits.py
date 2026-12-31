@@ -49,7 +49,7 @@ class WorkerLimitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(record["attempt_statuses"], {"failed": 1, "success": 1})
                 self.assertEqual(record["call_statuses"], {"returned": 1})
                 self.assertEqual(len(record["invocations"]), 2)
-                self.assertEqual(record["outcome"], "quota")
+                self.assertEqual(record["outcome"], "allowance")
                 self.assertIsNone(record["cost_usd"])
 
     async def test_both_dispatch_paths_compete_for_one_call_and_cancellation_counts(self):

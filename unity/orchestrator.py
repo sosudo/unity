@@ -69,7 +69,8 @@ def load_prompt(name: str) -> str:
         cmd, phase = name.split("/", 1)
         mark_phase(cmd, phase.lower())
     text = (_PROMPTS / f"{name}.md").read_text()
-    if trial.condition() in ("A", "B", "C", "D"):
+    condition = trial.condition()
+    if condition in ("A", "B", "C", "D") or condition == "E" and trial.planned():
         from .prove import _trial_prompt
         return _trial_prompt(name, text)
     return text
@@ -173,12 +174,12 @@ def _preamble(
 ) -> str:
     if not icrl_enabled:
         condition = trial.condition()
-        if condition in ("A", "B", "C") or (condition == "D" and trial.planned()):
+        if condition in ("A", "B", "C") or (condition in ("D", "E") and trial.planned()):
             return (
                 f"You are agent '{agent.name}', running model '{agent.model}' "
                 f"(backend: {agent.backend}). The primary agent is '{roster.primary.name}'.\n"
                 + ("Discussion is on. Use the listed discussion tools on unity-forum.\n\n"
-                   if condition == "D" else
+                   if condition in ("D", "E") else
                    "Discussion is off. Use only the listed proof controls on unity-forum. "
                    "Do not exchange messages or read Forum files.\n\n")
             )

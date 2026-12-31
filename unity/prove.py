@@ -2001,7 +2001,7 @@ prove_mcp = Mcp()
 def _trial_prompt(name, text):
     """Keep the common search, build, repair and review instructions in each condition."""
     condition = trial.condition()
-    paired = condition in ("C", "D") and trial.planned()
+    paired = condition in ("C", "D", "E") and trial.planned()
     if condition == "D" and not paired:
         if name == "prove/PROVING":
             return (text[:text.index("After a merge event")]
@@ -2013,7 +2013,7 @@ def _trial_prompt(name, text):
         assistance = discussion = ""
         if paired:
             assistance = "Use assist_strategy(strategy_id, author, contribution?) to help with a claimed strategy.\n"
-        if paired and condition == "D":
+        if paired and condition in ("D", "E"):
             discussion = ("\n## Discussion\n\n"
                           + text[text.index("- `publish_finding"):text.index("For shell commands")]
                           + "Answer questions addressed to you. Report blockers with forum_obstacle.\n")
@@ -2054,9 +2054,9 @@ def _trial_config(servers, name, env):
     condition = trial.condition()
     if not condition:
         return servers, env
-    if condition == "D" and trial.planned():
+    if condition in ("D", "E") and trial.planned():
         # The worker starts a new process. Keep this mode out of saved project state.
-        condition = "D:planned"
+        condition += ":planned"
     identity = {"UNITY_AGENT_NAME": name, "UNITY_PROVE_CONDITION": condition}
     if "unity-forum" in servers:
         spec = servers["unity-forum"]
@@ -2394,7 +2394,8 @@ class Runtime:
         condition = trial.condition()
         independent = condition in ("A", "B")
         quiet = independent or condition == "C"
-        shared_instructions = quiet or (condition == "D" and trial.planned())
+        paired = condition in ("C", "D", "E") and trial.planned()
+        shared_instructions = quiet or paired
 
         tools_ref = self.load_prompt("PROVE_TOOLS")
         context = self.library.library_context()
@@ -2451,7 +2452,9 @@ class Runtime:
                 "Start with a focused search of the project and Mathlib. Prove missing helper lemmas. "
                 "Register and claim a strategy. Release a claim if you stop work on it. "
                 "Continue until you solve the target or can identify a specific blocker. "
-                "Unity saves work and synchronizes all workers after each merge. "
+                + ("After a merge, check your claim. Continue independent work if your claim remains active. "
+                   "If Unity synchronizes all workers, inspect your saved work before a new claim. "
+                   if paired else "Unity saves work and synchronizes all workers after each merge. ")
                 + ("Work independently. Use only your own strategies, files and proof attempts."
                    if independent else
                    "Check shared claims. Use assist_strategy(strategy_id, author, contribution?) "

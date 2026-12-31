@@ -14,7 +14,7 @@ from pathlib import Path
 import asyncclick as click
 import yaml
 
-from . import __version__, artifacts, autoformalize, bump, formalize, lake, optimize, prove, solve
+from . import __version__, artifacts, autoformalize, bump, formalize, lake, measure, optimize, prove, solve
 from .config import (
     UNITY_DIRNAME, Paths, copy_new_file, file_inventory, find_unity_dir, load_paths, load_roster, project_entry,
     require_unity_dir, save_source, source_name,
@@ -302,6 +302,7 @@ async def _run(pipeline, continue_, targets=None):
         raise click.ClickException(str(exc)) from exc
     finally:
         artifacts._atomic_write(record, json.dumps({"command": pipeline, "outcome": outcome}).encode())
+        measure.record_terminal(pipeline, outcome)
 
 
 def _requirements(paths, creating, targets):

@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from statistics import median
 from time import monotonic
 
+from . import trial
 from .integration import consumers_of, downstream, digest
 
 _target = ContextVar("schedule_target", default=None)
@@ -126,7 +127,8 @@ def _relative(value, center):
 
 def rank(ids, tasks, *, active=(), evidence=None, tier=None):
     """Rank the supplied choices. Preserve their earlier order when priorities are equal."""
-    history = _history()
+    fixed = trial.factor("scheduling") == "fixed"
+    history = None if fixed else _history()
     load = Counter(active)
     live = {
         name: row
@@ -136,16 +138,24 @@ def rank(ids, tasks, *, active=(), evidence=None, tier=None):
     consumers = consumers_of({name: row.get("dependencies") or () for name, row in live.items()})
     rows = {}
     for name in ids:
-        item = (evidence or {}).get(name, {})
         rows[name] = dict(
             active=load[name],
             tier=(tier or {}).get(name, 0),
             unblocks=len(downstream(consumers, [name])) - 1,
+        )
+        if fixed:
+            # Keep the controller's priorities and the counts for statement review.
+            rows[name]["fixed_position"] = len(rows)
+            continue
+        item = (evidence or {}).get(name, {})
+        rows[name].update(
             root=item.get("root") is True,
             verified=_number(item.get("verified")) or 0,
             failed=_number(item.get("failed")) or 0,
             **history.inputs(_key(name), item),
         )
+    if fixed:
+        return dict(sorted(rows.items(), key=lambda x: (x[1]["active"], x[1]["tier"])))
     centers = {}
     for key in ("cost_usd", "model_seconds", "check_seconds"):
         values = [row[key] for row in rows.values() if row[key] is not None]
@@ -160,7 +170,7 @@ def rank(ids, tasks, *, active=(), evidence=None, tier=None):
 
 
 def record(ranked, chosen, agent_name):
-    """Record the chosen task and its score. Advance waiting time only on assignment."""
+    """Record the task and the reason for its selection. Update wait times only on assignment."""
     run = _run()
     if run and chosen in ranked:
         run.write(
@@ -231,9 +241,14 @@ def failure_kind(failure):
 
 def advice(failure="", *, repeats=1, strategies=0, parallel=False, task_id=None):
     """Give fixed repair guidance for an existing worker turn."""
+    outcome = _history().outcomes.get(_key(task_id)) if task_id else None
+    if outcome == "allowance":
+        return "Keep the saved work. Check the remaining local allowance before you continue."
+    if outcome == "accounting":
+        return "Keep the saved work. Check the local accounting records before you continue."
     kind = failure_kind(failure)
     notes = []
-    if task_id and _history().outcomes.get(_key(task_id)) in {"failed", "timeout", "quota", "rejected"}:
+    if outcome in {"failed", "timeout", "quota", "rejected"}:
         notes.append(_RULES[0][2])
     if kind and kind != "provider" and repeats >= 2 and kind in {"tactic", "type"}:
         notes.append("This proof step failed again. Use a different proof method.")

@@ -30,7 +30,11 @@ CompletionCallback = Callable[[str | None], Awaitable[str | None]]
 
 
 class ProviderLimit(click.ClickException):
-    """Stop the command if the provider cannot accept another request."""
+    """Stop a request. Keep the reason separate from the provider response."""
+
+    def __init__(self, message, *, reason="quota"):
+        super().__init__(message)
+        self.reason = reason
 
 
 class FailedTurn(click.ClickException):
@@ -46,9 +50,10 @@ def turn_error(error, outcome):
 def check_quota(message, code=""):
     """Stop for a billing limit. Keep the retry rules for a temporary rate limit."""
     text = f"{message} {code} {getattr(message, 'code', '')}".lower()
+    if "error_max_budget_usd" in text or "sessionbudgetexceeded" in text:
+        raise ProviderLimit("The session allowance is exhausted.", reason="allowance")
     if (any(key in text for key in ("insufficient_quota", "project_spend_limit_exceeded",
-                                    "billing_hard_limit", "credit_balance_exhausted",
-                                    "sessionbudgetexceeded", "usagelimitexceeded", "error_max_budget_usd",
+                                    "billing_hard_limit", "credit_balance_exhausted", "usagelimitexceeded",
                                     "quota_exhausted", "quota exhausted", "exhausted your quota",
                                     "exhausted your capacity for this model", "reached the quota limit for this model",
                                     "usage limit reached", "usage_limit_reached", "credit balance is too low"))
@@ -142,7 +147,8 @@ def _amount(value):
     except InvalidOperation:
         amount = Decimal("NaN")
     if not amount.is_finite() or amount < 0:
-        raise ProviderLimit("The Claude cost is unknown. Check the account before you start a new run.")
+        raise ProviderLimit("The Claude cost is unknown. Check the account before you start a new run.",
+                            reason="accounting")
     return amount
 
 
@@ -152,7 +158,8 @@ _budget = ContextVar("unity_command_budget", default=None)
 def _require_claude_result(result, start, error_type=FailedTurn):
     """Check the result before Unity gives the text to a caller."""
     if result is None and start is not None:
-        raise turn_error(ProviderLimit("The Claude cost is unknown. No result was received."), "invalid_response")
+        error = ProviderLimit("The Claude cost is unknown. No result was received.", reason="accounting")
+        raise turn_error(error, "invalid_response")
     if getattr(result, "is_error", False) is True or str(getattr(result, "subtype", "")).startswith("error"):
         raise turn_error(error_type("Claude turn failed: " + str(getattr(result, "subtype", "error"))), "rejected")
     if (getattr(result, "is_error", None) is not False
@@ -275,14 +282,14 @@ class _Costs:
                 if self.totals is None:
                     return None
         except (ValueError, KeyError, TypeError, OSError, click.ClickException) as exc:
-            raise ProviderLimit(f"Cannot read or lock the Claude cost record: {exc}") from exc
+            raise ProviderLimit(f"Cannot read or lock the Claude cost record: {exc}", reason="accounting") from exc
         if agent.budget is None and agent.name not in self.limits:
             return None
         limit = _amount(self.limits.get(agent.name, agent.budget))
         spent = _amount(self.totals.get(agent.name, 0))
         available = (min(limit, _amount(agent.budget)) if agent.budget is not None else limit) - spent
         if available <= 0:
-            raise ProviderLimit(f"The Claude budget for {agent.name} is exhausted.")
+            raise ProviderLimit(f"The Claude budget for {agent.name} is exhausted.", reason="allowance")
         self.limits[agent.name] = str(limit)
         self.save(agent.name, None)
         return spent, available
@@ -297,7 +304,7 @@ class _Costs:
             _atomic_write(self.path, json.dumps(self.totals, sort_keys=True).encode())
         except OSError as exc:
             self.totals[name] = None
-            raise ProviderLimit(f"Cannot save the Claude cost record: {exc}") from exc
+            raise ProviderLimit(f"Cannot save the Claude cost record: {exc}", reason="accounting") from exc
 
 
 def _reserve(agent, options, *, first=True):
@@ -315,10 +322,21 @@ def _reserve(agent, options, *, first=True):
 def _claude_result(agent, msg, start, meter, turns):
     """Record the cumulative session cost, including the cost of a failed turn."""
     meter.sample(cost=getattr(msg, "total_cost_usd", None), usage=getattr(msg, "usage", None), turns=turns)
+    accounting = None
     if start is not None:
-        _budget.get().save(agent.name, start + _amount(getattr(msg, "total_cost_usd", None)))
+        try:
+            _budget.get().save(agent.name, start + _amount(getattr(msg, "total_cost_usd", None)))
+        except ProviderLimit as exc:
+            accounting = exc
     if getattr(msg, "is_error", False) or str(getattr(msg, "subtype", "")).startswith("error"):
-        check_quota((getattr(msg, "errors", None), getattr(msg, "result", "")), getattr(msg, "subtype", ""))
+        try:
+            check_quota((getattr(msg, "errors", None), getattr(msg, "result", "")), getattr(msg, "subtype", ""))
+        except ProviderLimit as exc:
+            if accounting is None:
+                raise
+            accounting.provider_outcome = exc.reason
+    if accounting:
+        raise accounting
 
 
 async def _completion_feedback(hooks, callback: CompletionCallback, final: str | None,
@@ -762,7 +780,8 @@ async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *,
                 check_quota(e)
                 costs = _budget.get()
                 if costs and agent.name in (costs.limits or {}) and costs.totals[agent.name] is None:
-                    limit = ProviderLimit("The Claude cost is unknown after an interrupted request.")
+                    limit = ProviderLimit("The Claude cost is unknown after an interrupted request.",
+                                          reason="accounting")
                     raise turn_error(limit, "timeout" if isinstance(e, TimeoutError) else "worker_crash") from e
                 if runtime._give_up(e, attempt):
                     raise

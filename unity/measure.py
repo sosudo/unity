@@ -27,13 +27,24 @@ _TOKENS = {"input_tokens", "output_tokens", "cached_input_tokens", "reasoning_ou
 
 def status(error):
     """Classify the exception. Do not save its text."""
+    from .core.spawn import FailedTurn, ProviderLimit
+
     if isinstance(error, asyncio.CancelledError):
         return "cancelled"
     if isinstance(error, KeyboardInterrupt):
         return "interrupted"
     if isinstance(error, TimeoutError):
         return "timeout"
-    return {"ProviderLimit": "quota", "FailedTurn": "rejected"}.get(type(error).__name__, "failed")
+    if isinstance(error, ProviderLimit):
+        return error.reason
+    return "rejected" if isinstance(error, FailedTurn) else "failed"
+
+
+def record_terminal(command, outcome):
+    """Keep the decision from this controller. Ignore earlier result files."""
+    run = _run.get()
+    if run and run.command == command:
+        run.terminal_outcome = outcome
 
 
 def _duration(start):
@@ -129,6 +140,7 @@ class _Run:
         self.root, self.command = root, command
         self.start = monotonic_ns()
         self.active = set()
+        self.terminal_outcome = None
         self.prove_check = None
         self.timings = {}
         self.reserved = None
@@ -198,16 +210,16 @@ class _Run:
                             or sorted(ids) != sorted(c["call_id"] for c in calls)):
                         raise ValueError("Incomplete call history")
                 if len(ids) >= limit:
-                    raise ProviderLimit("The trial worker call limit is exhausted.")
+                    raise ProviderLimit("The trial worker call limit is exhausted.", reason="allowance")
                 self.reserved = None
-                self.count += 1
-                _append(self.path, dict(event="call", seq=self.count, **fields, status="unfinished",
+                _append(self.path, dict(event="call", seq=self.count + 1, **fields, status="unfinished",
                                         seconds=None), durable=True)
+                self.count += 1
                 ids.append(fields["call_id"])
                 _atomic_write(ledger, validation._encode(dict(ids=ids)))
                 self.reserved = ids
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise ProviderLimit("Cannot verify or save the trial worker call count.") from exc
+            raise ProviderLimit("Cannot verify or save the trial worker call count.", reason="accounting") from exc
 
     def write(self, event, **fields):
         self.count += 1
@@ -218,12 +230,12 @@ class _Run:
         with suppress(Exception):
             _append(self.path, dict(event=event, seq=self.count, **fields))
 
-    def finish(self, outcome):
+    def finish(self, outcome, error=None):
         if "plan_sha256" in self.header.get("trial", {}):
             with suppress(Exception):
                 trial.stop_resources(self)
         for meter in list(self.active):
-            meter.finish(outcome or "unknown")
+            meter.finish(outcome or "unknown", error=error)
         final = _snapshot(self.root, self.command)
         target = self.root
         bump = (final or {}).get("bump")
@@ -233,6 +245,8 @@ class _Run:
                     (final == self.initial or bump and bump == (self.initial or {}).get("bump")))
         if (target / ".unity/stop-requested").exists():
             outcome = "stopped"
+        elif outcome == "failed" and self.terminal_outcome in ("rejected", "exhausted", "blocked", "stopped"):
+            outcome = self.terminal_outcome
         elif outcome is None:
             approved = ((final or {}).get("result") or {}).get("approved")
             outcome = "completed" if approved else "returned"
@@ -246,6 +260,8 @@ class _Run:
             if evidence and outcome == "completed":
                 dependencies = impact.capture(final, evidence, **context, prove_check=self.prove_check)
         extra = {}
+        if self.terminal_outcome is not None:
+            extra["terminal_outcome"] = self.terminal_outcome
         if self.reuse is not None:
             with suppress(Exception):
                 extra["reuse"] = self.reuse.comparisons()
@@ -267,7 +283,7 @@ def record(command, cwd, options):
     except Exception:
         pass
     token = _run.set(run)
-    outcome = None
+    error = None
     try:
         if not run and "UNITY_TRIAL" in os.environ:
             raise trial.TrialError("Cannot open the trial record. Check the project directory.")
@@ -282,12 +298,12 @@ def record(command, cwd, options):
         try:
             yield
         except BaseException as exc:
-            outcome = status(exc)
+            error = exc
             raise
         finally:
             if run:
                 with suppress(Exception):
-                    run.finish(outcome)
+                    run.finish(status(error) if error is not None else None, error)
     finally:
         _run.reset(token)
 
@@ -525,11 +541,14 @@ def report(root: Path, command: str, run_id=None, *, checker=None):
     independent = _check(root, directory, request, checker)
     status, current = _assessment(root, command, first, last)
     comparisons = [impact.compare(a, b) for a, b in zip(invocations, invocations[1:])]
-    return dict(request, history_complete=complete, seconds=sum(durations) if complete else None,
-                agents={key: _totals(rows, complete) for key, rows in agents.items()},
-                invocations=invocations, calls=calls, attempts=attempts, **_totals(attempts, complete),
-                independent=independent, evidence=last.get("evidence"), evidence_status=status,
-                impact={"current": current, "comparisons": comparisons})
+    result = dict(request, history_complete=complete, seconds=sum(durations) if complete else None,
+                  agents={key: _totals(rows, complete) for key, rows in agents.items()},
+                  invocations=invocations, calls=calls, attempts=attempts, **_totals(attempts, complete),
+                  independent=independent, evidence=last.get("evidence"), evidence_status=status,
+                  impact={"current": current, "comparisons": comparisons})
+    if "terminal_outcome" in last:
+        result["terminal_outcome"] = last["terminal_outcome"]
+    return result
 
 
 def main():

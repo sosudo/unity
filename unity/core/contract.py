@@ -37,9 +37,10 @@ class Reuse:
         except (TypeError, ValueError, RecursionError):
             return checker(inputs)[1]
         key = checker, data
+        fresh = trial.factor("reuse") == "fresh"
         with self._lock:
             counts = self._counts.setdefault(checker.__name__, dict(fresh=0, reused=0))
-            if key in self._results:
+            if not fresh and key in self._results:
                 counts["reused"] += 1
                 self._results[key][1] += 1
                 return self._results[key][0]
@@ -50,7 +51,7 @@ class Reuse:
         except (ValueError, RecursionError):
             return checker(inputs)[1]
         passed, value = checker(snapshot)
-        if passed:
+        if passed and not fresh:
             with self._lock:
                 if (key not in self._results and len(self._results) < 1024
                         and len(data) <= self._remaining):

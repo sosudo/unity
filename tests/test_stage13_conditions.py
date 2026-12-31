@@ -50,7 +50,7 @@ class DiscussionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_unrelated_and_legacy_conditions_keep_their_prompts(self):
         self.project()
-        for label in ("A", "B", "E", None):
+        for label in ("A", "B", None):
             self.assertEqual(self.prompts(label), self.prompts(label, False))
         self.assertNotIn("publish_finding", self.prompts("C", False)[3])
         self.assertIn("endorse_candidate", self.prompts("D", False)[3])

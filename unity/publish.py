@@ -57,11 +57,17 @@ def _slots(plan):
     study, command = plan["study"], plan["command"]
     labels, trials = plan["conditions"], plan["trials"]
     tasks = [(row["repository"], row["task"]) for row in plan["tasks"]]
+    if "comparison" in plan:
+        if not isinstance(plan["comparison"], str):
+            raise ValueError("Specify one comparison by name.")
+        choices, commands = trial.COMPARISONS.get(plan["comparison"], ((), ()))
+        if command not in commands or labels != list(choices) or plan.get("provider_comparison"):
+            raise ValueError("Select one supported comparison and its two conditions in order.")
     if (command not in validation._COMMANDS or type(trials) is not int or trials < 1
             or not isinstance(labels, list) or len(set(labels)) != len(labels) or len(labels) < 2
             or not tasks or len(tasks) != len(set(tasks))
             or any(not isinstance(x, str) or not x.strip() for x in chain([study], labels, *tasks))
-            or command == "prove" and set(labels) - set("ABCDE")):
+            or command == "prove" and "comparison" not in plan and set(labels) - set("ABCDE")):
         raise ValueError("Invalid trial plan")
     return [(repo, name, n, label) for (repo, name), n, label in product(tasks, range(1, trials+1), labels)]
 
@@ -92,7 +98,7 @@ def _allowance(spec):
     raise ValueError("Supply one positive worker call limit or Claude dollar allowance")
 
 
-def _profiles(spec, base, root):
+def _profiles(spec, base, root, libraries):
     """Freeze effective settings. Keep credentials and local paths out of the plan."""
     command = spec["command"]
     if set(spec["rosters"]) != set(spec["conditions"]):
@@ -103,7 +109,8 @@ def _profiles(spec, base, root):
         # load_env adds project variables. Never carry those variables to a different project.
         previous = dict(os.environ)
         try:
-            row = trial.profile(root, command, (base / filename).resolve())
+            source = libraries.get(label)
+            row = trial.profile(root, command, (base / filename).resolve(), source=source)
         finally:
             for key in os.environ.keys() - previous.keys():
                 del os.environ[key]
@@ -115,14 +122,21 @@ def _profiles(spec, base, root):
         if "budget_usd" in spec and (_budget(roster) != Decimal(str(spec["budget_usd"]))
                                      or any(Decimal(str(a["budget"])) <= 0 for a in roster)):
             raise ValueError("The roster does not enforce the planned dollar allowance")
-        row["library_sha256"] = library
+        row["library_sha256"] = (validation._tree(source) or digest({})) if source else library
+        if "comparison" in spec:
+            row["comparison"] = spec["comparison"]
         if "worker_call_limit" in spec:
             row["worker_call_limit"] = spec["worker_call_limit"]
         rows[label] = row
+    if "comparison" in spec:
+        controls = [{k: v for k, v in row.items() if not libraries or k != "library_sha256"}
+                    for row in rows.values()]
+        if controls[0] != controls[1]:
+            raise ValueError("Use the same roster, strengths and settings for both conditions.")
     return rows
 
 
-def _prepare_task(spec, item, base, output):
+def _prepare_task(spec, item, base, output, libraries):
     """Read one project. Do not start a worker or execute a reference."""
     from .benchmark import requirements
 
@@ -137,7 +151,7 @@ def _prepare_task(spec, item, base, output):
     initial = validation.snapshot(root, command)
     if initial["revision"] != reference["revision"] or initial.get("bump"):
         raise ValueError("Use the initial project revision before migration")
-    profiles = _profiles(spec, base, root)
+    profiles = _profiles(spec, base, root, libraries)
     if command == "bump":
         options = item.get("bump_options", {})
         if set(options) - {"dependency_values", "lake_options", "required_checks"}:
@@ -167,21 +181,47 @@ def prepare(spec_path, output):
     spec = validation._record(spec_path)
     slots = _slots(spec)
     if (spec.keys() - {"study", "command", "tasks", "conditions", "trials", "seed", "rosters",
-                       "worker_call_limit", "budget_usd", "provider_comparison"}
+                       "worker_call_limit", "budget_usd", "provider_comparison", "comparison", "learned_library"}
             or type(spec.get("seed")) is not int or type(spec.get("provider_comparison", False)) is not bool):
         raise ValueError("Check study fields, the integer seed and the provider comparison flag")
     rng = random.Random(spec["seed"])
     rng.shuffle(slots)
     allowance = _allowance(spec)
-    tasks = [_prepare_task(spec, t, spec_path.parent, output) for t in spec["tasks"]]
+    libraries = {}
+    if spec.get("comparison") == "learning":
+        learned = spec.get("learned_library")
+        if not isinstance(learned, str) or not learned.strip():
+            raise ValueError("Specify a library saved after the earlier tasks.")
+        saved = spec_path.parent / learned
+        if saved.is_symlink() or not saved.is_dir():
+            raise ValueError("Specify the directory of the saved library.")
+        libraries = dict(frozen=Path.home() / ".unity/library", learned=saved.resolve())
+        if any(output.is_relative_to(path) for path in libraries.values()):
+            raise ValueError("Keep the prepared study outside both library directories.")
+        hashes = {k: validation._tree(path) or digest({}) for k, path in libraries.items()}
+        if hashes["frozen"] == hashes["learned"]:
+            raise ValueError("The learning comparison requires two different libraries.")
+    elif "learned_library" in spec:
+        raise ValueError("Use learned_library only for a learning comparison.")
+    tasks = [_prepare_task(spec, t, spec_path.parent, output, libraries) for t in spec["tasks"]]
     plan = dict(schema=2, **{k: spec[k] for k in ("study", "command", "conditions", "trials", "seed")},
                 provider_comparison=spec.get("provider_comparison", False), **allowance,
                 tasks=tasks, order=[list(s) for s in slots], unity=measure._implementation(), checker_sha256=_checker_id())
+    if "comparison" in spec:
+        plan["comparison"] = spec["comparison"]
+    if libraries:
+        plan["libraries"] = hashes
     plan["sha256"] = digest(plan)
     output.mkdir(mode=0o700)
+    for label, source in libraries.items():
+        trial.copy_library(source, output / label)
+        if validation._tree(output / label) != hashes[label]:
+            raise ValueError("A library changed during study preparation.")
     (output / "plan.json").write_bytes(validation._encode(plan) + b"\n")
     for i, slot in enumerate(slots, 1):
         labels = dict(zip(_LABELS, [spec["study"], *slot], strict=True), plan_sha256=plan["sha256"])
+        if "comparison" in plan:
+            labels["comparison"] = plan["comparison"]
         if "worker_call_limit" in allowance:
             labels.update(allowance)
         (output / f"trial-{i:05}.json").write_bytes(validation._encode(labels) + b"\n")
@@ -193,6 +233,12 @@ def _verify_plan(plan):
     if (plan["schema"] != 2 or plan["sha256"] != digest({k: v for k, v in plan.items() if k != "sha256"})):
         raise ValueError("The study plan changed")
     slots = _slots(plan)
+    if plan.get("comparison") == "learning":
+        libraries = plan["libraries"]
+        if (not isinstance(libraries, dict) or set(libraries) != {"frozen", "learned"}
+                or any(not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v) for v in libraries.values())
+                or libraries["frozen"] == libraries["learned"]):
+            raise ValueError("Invalid learning library identities")
     random.Random(plan["seed"]).shuffle(slots)
     if [list(s) for s in slots] != plan["order"]:
         raise ValueError("The trial order changed")
@@ -207,7 +253,9 @@ def _task(plan, labels, settings, unity, original):
         raise ValueError("The trial is outside the study plan")
     task = next(row for row in plan["tasks"] if [row["repository"], row["task"]] == key[:2])
     actual = {k: v for k, v in settings.items() if k != "plan_sha256"}
-    if (task["input_sha256"] != original or task["settings"][key[-1]] != digest(actual)
+    if (settings.get("comparison") != plan.get("comparison")
+            or plan.get("comparison") == "learning" and settings.get("library_sha256") != plan["libraries"][key[-1]]
+            or task["input_sha256"] != original or task["settings"][key[-1]] != digest(actual)
             or settings.get("worker_call_limit") != plan.get("worker_call_limit")
             or "budget_usd" in plan and _budget(settings["roster"]) != Decimal(plan["budget_usd"])):
         raise ValueError("The trial inputs, workers or allowance changed")
@@ -398,7 +446,8 @@ def _observations(report, result):
         counts = Counter(row.get("provider_outcome") or "unknown" for row in report[key])
         result["provider_" + key] = dict(counts)
         result["failed_" + key] = sum(n for k, n in counts.items()
-                                       if k not in ("success", "empty_success", "unknown", "interrupted"))
+                                       if k not in ("success", "empty_success", "unknown", "interrupted",
+                                                    "allowance", "accounting"))
     rows = report["invocations"]
     reused = Counter()
     for row in rows:
@@ -406,6 +455,9 @@ def _observations(report, result):
         if not record:
             reused["missing_invocations"] += 1
             continue
+        if row.get("trial", {}).get("comparison") == "reuse":
+            for kind in ("fresh", "reused"):
+                reused[kind] += sum(c[kind] for c in record["counts"].values())
         for comparison in record["comparisons"]:
             key = {True: "matched", False: "disagreed", None: "unavailable"}[comparison["matches"]]
             reused[key] += comparison["reused"]
@@ -477,10 +529,17 @@ def capture(root, command, run_id=None, *, human_edits=None, checker=None, plan=
                   failed_attempts=sum(statuses[k] for k in failure_types), interrupted_attempts=interruptions,
                   invocations=[dict(invocation_id=row["invocation_id"], outcome=row["outcome"],
                                     seconds=row["seconds"], resources=row.get("resources")) for row in rows])
+    for invocation, row in zip(result["invocations"], rows):
+        if "terminal_outcome" in row:
+            invocation["terminal_outcome"] = row["terminal_outcome"]
+    if "terminal_outcome" in rows[-1]:
+        result["terminal_outcome"] = rows[-1]["terminal_outcome"]
     if command == "bump":
-        roots = [(row.get("resources") or {}).get("root_diagnostics") for row in rows]
-        result["root_errors"] = (len({key for batch in roots for key in batch})
-                                 if all(isinstance(batch, list) for batch in roots) else None)
+        resources = [row.get("resources") or {} for row in rows]
+        counts = trial.diagnostic_counts(resources)
+        result["root_errors"] = counts["distinct_diagnostics"]
+        if any("distinct_diagnostics" in row for row in resources):
+            result.update(counts)
     if prepared:
         result.update(schema=2, reference_sha256=task["reference_sha256"], timing=timing,
                       position=plan["order"].index([labels[k] for k in _LABELS[1:]]) + 1)
@@ -510,7 +569,7 @@ def _basis(a, b):
     return ("equal_calls" if calls else "equal_dollars"), mixed
 
 
-def _matched(a, b, *, providers=False):
+def _matched(a, b, *, providers=False, learning=False):
     """Require equal allowances. Only Prove A can change the number of workers."""
     if not a or not b:
         return ["missing_trial"]
@@ -522,6 +581,10 @@ def _matched(a, b, *, providers=False):
     if not left["checker_sha256"]:
         issues.add("unchecked")
     configs = [dict(row["settings"]) for row in (left, right)]
+    if learning:
+        # _verify_record has already checked each library against this exact plan.
+        for config in configs:
+            config.pop("library_sha256")
     basis, mixed = _basis(a, b)
     if basis == "equal_calls":
         limits = [row.get("worker_call_limit") for row in configs]
@@ -560,7 +623,7 @@ def _confirmed(record):
     if record is None:
         return None
     if record["outcome"] in ("failed", "stopped", "timeout", "interrupted", "cancelled", "rejected",
-                              "quota", "returned"):
+                              "quota", "allowance", "accounting", "exhausted", "blocked", "returned"):
         return 0
     if record["outcome"] == "completed":
         if record["human_edits"] or record["independent"]["status"] == "fail":
@@ -571,20 +634,23 @@ def _confirmed(record):
             return 1
 
 
-def _estimate(deltas):
-    """Average repeats within tasks, then tasks within repositories. Resample repositories."""
+def _estimate(deltas, *, single_repository=True):
+    """Average paired repeats first. Resample tasks only for a single-repository plan."""
     repositories = defaultdict(list)
     for (repository, task), values in deltas.items():
         repositories[repository].append(fmean(values))
     means = {key: fmean(values) for key, values in sorted(repositories.items())}
     sample = list(means.values())
+    by_task = single_repository and len(means) == 1 and len(deltas) > 1
+    units = sorted(next(iter(repositories.values()))) if by_task else sample
     interval = None
-    if len(sample) > 1:
+    if len(units) > 1:
         rng = random.Random(0)
-        draws = sorted(fmean(rng.choices(sample, k=len(sample))) for _ in range(2000))
+        draws = sorted(fmean(rng.choices(units, k=len(units))) for _ in range(2000))
         interval = [draws[49], draws[1949]]
     return dict(pairs=sum(map(len, deltas.values())), repositories=means,
-                mean=fmean(sample) if sample else None, interval_95=interval)
+                mean=fmean(sample) if sample else None, interval_95=interval,
+                **(dict(interval_unit="task", tasks=len(units)) if by_task else {}))
 
 
 def _verify_record(plan, record):
@@ -639,6 +705,7 @@ _TIMING = ("cold_delta_seconds", "warm_delta_seconds")
 _RETAINED = ("retained_submitted", "retained_checked", "retained_passed", "retained_unchecked", "retained_pass_rate")
 _INTERRUPTED = ("interrupted_workers", "interrupted_worker_seconds")
 _COUNTS = ("human_edits", "failed_calls", "failed_attempts", "interrupted_attempts")
+_DIAGNOSTICS = ("root_errors", "distinct_diagnostics", "probable_root_causes", "ungrouped_diagnostics")
 
 
 def _analysis_metrics(command, timings):
@@ -650,7 +717,7 @@ def _analysis_metrics(command, timings):
     if command == "prove":
         metrics.extend(_INTERRUPTED)
     if command == "bump":
-        metrics.append("root_errors")
+        metrics.extend(_DIAGNOSTICS)
     if timings:
         metrics.extend(_TIMING)
     return metrics
@@ -672,7 +739,7 @@ def _analysis_values(row):
     for key in _RSS:
         values[key] = max(m[key] for m in samples) if complete and all(m.get(key) is not None for m in samples) else None
     if row["command"] == "bump":
-        values["root_errors"] = row.get("root_errors")
+        values.update({key: row.get(key) for key in _DIAGNOSTICS})
     if row["command"] in {"prove", "optimize"}:
         retained = [r.get("retained_work") for r in resources]
         values["retained_work"] = sum(retained) if retained and None not in retained else None
@@ -722,6 +789,8 @@ def _analysis_group(group, extra, timings, trials, measurements):
             counters[key].update(row.get(key) or {})
         for inv in row.get("invocations", []):
             counters["invocation_outcomes"][inv["outcome"]] += 1
+            if "terminal_outcome" in inv:
+                counters["terminal_outcomes"][inv["terminal_outcome"]] += 1
             for key in ("operation_counts", "incomplete_operations"):
                 counters[key].update((inv.get("resources") or {}).get(key) or {})
         if values.get("retained_checked") is not None and values.get("retained_passed") is not None:
@@ -781,9 +850,12 @@ def _compare(plan, records, *, analysis):
     study, command = plan["study"], plan["command"]
     labels, trials = plan["conditions"], plan["trials"]
     tasks = [(row["repository"], row["task"]) for row in plan["tasks"]]
+    single = len({repo for repo, _ in tasks}) == 1
     prepared = plan.get("schema") == 2
     if prepared:
         _verify_plan(plan)
+    elif "comparison" in plan:
+        raise ValueError("A controlled comparison requires a prepared plan.")
     providers = prepared and plan["provider_comparison"]
     expected = set(_slots(plan))
     indexed, ids, alerts = {}, set(), []
@@ -829,7 +901,7 @@ def _compare(plan, records, *, analysis):
             if prepared:
                 basis = "equal_calls" if "worker_call_limit" in plan else "equal_dollars"
             excluded, effects = groups[basis, mixed]
-            reasons = _matched(a, b, providers=providers)
+            reasons = _matched(a, b, providers=providers, learning=plan.get("comparison") == "learning")
             if reasons:
                 excluded.append(dict(repository=pair[0], task=pair[1], trial=n, reasons=reasons))
                 continue
@@ -848,12 +920,14 @@ def _compare(plan, records, *, analysis):
                         effect[pair].append(delta)
         for (basis, mixed), (excluded, effects) in sorted(groups.items()):
             contrasts.append(dict(left=left, right=right, basis=basis, mixed_team=mixed, excluded=excluded,
-                                  **{key: _estimate(effects[key]) for key in _PRIMARY}))
+                                  **{key: _estimate(effects[key], single_repository=single) for key in _PRIMARY}))
             if prepared:
                 contrasts[-1]["provider_comparison"] = providers
+                if "comparison" in plan:
+                    contrasts[-1]["comparison"] = plan["comparison"]
             if analysis:
                 count = matched[basis, mixed]
-                resources = {k: _estimate(effects[k]) for k in extra}
+                resources = {k: _estimate(effects[k], single_repository=single) for k in extra}
                 missing = {k: count - contrasts[-1][k]["pairs"] for k in _PRIMARY}
                 for key, estimate in resources.items():
                     eligible = timed[basis, mixed] if key in _TIMING else count

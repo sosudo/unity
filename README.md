@@ -749,15 +749,25 @@ To limit worker calls, add `"worker_call_limit": 40` to the trial file.
 Use a positive integer. All roles and all continuations share this limit.
 Unity reserves one call before dispatch. Failed and interrupted calls
 use one reservation each. Provider retries within a call use the same
-reservation. The provider limits stay in force. A limit stop has the
-`quota` status. The error message identifies the limit.
+reservation. The provider limits stay in force. `quota` identifies a
+provider limit. `allowance` identifies a local call or spending limit.
+`accounting` means that Unity cannot confirm a count or a charge.
+Check `provider_outcome` for the provider response. For example, the
+provider can report a quota limit and omit the charge. Earlier records
+can use `quota` for all three cases. Create and Verify also save their
+decision in `terminal_outcome`. For example, `blocked` can occur with
+`allowance`. The analysis counts these decisions per invocation.
 
 For Bump, the trial records digests of the dependency pins, Lake options
 and required checks. On continuation, omit these options or repeat the
 original values. The report counts distinct source diagnostics from
-current full builds in `root_errors`. A repeated diagnostic counts once
+current full builds in `distinct_diagnostics`. The earlier field
+`root_errors` keeps this meaning. A repeated diagnostic counts once
 across the trial. A clean build gives zero if there were no earlier errors.
-Missing observations stay unknown.
+For `probable_root_causes`, Unity groups errors that explicitly identify
+the same missing module, package or qualified declaration. Check
+`ungrouped_diagnostics`. If a diagnostic has no clear group or the
+evidence is incomplete, the cause count stays unknown.
 
 | Prove condition | Workers | Assignment | Discussion | After a merge |
 |---|---:|---|---|---|
@@ -831,9 +841,12 @@ observations. Check the pair counts before you interpret the means.
 
 Unity averages repetitions for each task, then tasks for each repository.
 Each repository has equal weight. The 95 percent interval uses 2,000
-bootstrap samples of the repositories with a fixed random seed. Fewer
-than two repositories give no interval. Small samples can give unstable
-estimates. The report does not change a pipeline decision.
+bootstrap samples with a fixed random seed. For a study of one repository,
+Unity samples the matched task means and reports `interval_unit` as
+`task`. For a study of multiple repositories, Unity samples repository
+means. Each measure requires at least two units for an interval. Repeated
+trials of one task cannot supply a second task. Small samples can give
+unstable estimates. The report does not change a pipeline decision.
 
 To run the ten local change and recovery checks from a source checkout,
 use the following command. The JSON report gives the scope of each check.
@@ -874,10 +887,33 @@ condition. It cannot isolate the provider effect in that case.
 
 For prepared Prove trials, C and D have the same proof instructions, tools
 for proof work, assignments and synchronization rules. D also permits
-discussion. Files on the host remain accessible. For Bump, supply any
+discussion. Prepared D and E use the same instructions, discussion tools
+and review steps. Only E keeps independent workers active after a merge.
+Files on the host remain accessible. For Bump, supply any
 nondefault inputs under `bump_options` in the task. Use lists of argument
 values for `dependency_values`, `lake_options` and `required_checks`.
 Each required check is a JSON string.
+
+To compare one factor, set `comparison` in the study file. Use the two
+labels in the specified order for `conditions`. Use the same labels as
+keys in `rosters`. Give both conditions the same workers, strengths,
+settings and allowance. Omit `provider_comparison`. Prove uses E for
+both conditions.
+
+| `comparison` | `conditions` | Commands | Difference |
+|---|---|---|---|
+| `scheduling` | `["fixed", "ranked"]` | All except Create and Verify | Use the controller order or rank tasks by progress, dependencies, resources and wait time. Both keep the load and priority rules. |
+| `reuse` | `["fresh", "reuse"]` | Prove, Solve, Formalize, Autoformalize | Repeat each check or reuse eligible results. Both repeat the final checks. |
+| `learning` | `["frozen", "learned"]` | All eight | Use the original library or a library saved after earlier tasks. |
+
+For `learning`, also set `"learned_library": "history"` to the directory
+of the saved library. A relative path starts at the study file directory.
+Preparation copies the original `~/.unity/library` and the saved library
+into the private study directory. The contents must differ. Set explicit
+worker strengths if the saved strengths differ. Keep both copies with
+the plan. Unity checks both copies at each start and continuation.
+Each invocation gets a separate working copy. The comparison records
+which library was available. It cannot show which files a worker read.
 
 Prepare one reference for each task. Use the exact original Git revision
 and the selection from the command. Give each item a unique identifier.

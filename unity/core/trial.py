@@ -18,6 +18,13 @@ import asyncclick as click
 
 from . import validation
 
+COMPARISONS = {
+    "scheduling": (("fixed", "ranked"), validation._COMMANDS - {"create", "verify"}),
+    "reuse": (("fresh", "reuse"), {"prove", "solve", "formalize", "autoformalize"}),
+    "learning": (("frozen", "learned"), validation._COMMANDS),
+}
+_profile_library = ContextVar("unity_profile_library", default=None)
+
 
 class TrialError(click.ClickException):
     """Stop a controlled command if its trial settings are missing or invalid."""
@@ -32,7 +39,17 @@ def condition():
     """Give the Prove condition only during a controlled Prove invocation."""
     run = _current()
     if run and run.command == "prove":
-        return run.header.get("trial", {}).get("condition")
+        labels = run.header.get("trial", {})
+        return "E" if labels.get("comparison") else labels.get("condition")
+
+
+def factor(name):
+    """Return the selected setting only in a prepared comparison of this factor."""
+    run = _current()
+    if run and planned():
+        labels = run.header["trial"]
+        if labels.get("comparison") == name:
+            return labels["condition"]
 
 
 def planned():
@@ -43,6 +60,8 @@ def planned():
 
 def library():
     """Give the private library path for this invocation."""
+    if (source := _profile_library.get()) is not None:
+        return source
     run = _current()
     if run and "trial" in run.header:
         return run.path.with_suffix(".library")
@@ -65,11 +84,16 @@ def _labels(command):
         limit = labels.get("worker_call_limit", 1)
         if type(limit) is not int or limit < 1:
             raise TrialError("Set worker_call_limit to a positive integer.")
-        if (labels.keys() - {"worker_call_limit", "plan_sha256"} != fields | {"trial"}
+        if (labels.keys() - {"worker_call_limit", "plan_sha256", "comparison"} != fields | {"trial"}
                 or type(labels["trial"]) is not int or labels["trial"] < 1
                 or any(not isinstance(labels[k], str) or not labels[k].strip() for k in fields)):
             raise ValueError
-    except (OSError, ValueError, KeyError):
+        if "comparison" in labels:
+            choices, commands = COMPARISONS[labels["comparison"]]
+            if command not in commands or labels["condition"] not in choices or not labels.get("plan_sha256"):
+                raise ValueError
+            return labels
+    except (OSError, ValueError, KeyError, TypeError):
         raise TrialError("Set UNITY_TRIAL to a JSON file with study, repository, task, condition and a positive trial number.") from None
     if command == "prove" and labels["condition"] not in {"A", "B", "C", "D", "E"}:
         raise TrialError("Select Prove condition A, B, C, D or E.")
@@ -163,15 +187,43 @@ def _bump_inputs(options, first):
     return dict(bump_options=fields, bump_inputs=validation._digest(validation._encode(fields)))
 
 
-def profile(root, command, roster_path, *, bind_provider=True):
+def profile(root, command, roster_path, *, bind_provider=True, source=None):
     """Read the same worker settings for preparation and execution."""
     from ..config import load_env, load_roster
 
     load_env(root / ".unity")
-    roster = load_roster(roster_path, use_learned_strength=command in {"create", "verify", "optimize"})
+    token = _profile_library.set(source)
+    try:
+        roster = load_roster(roster_path, use_learned_strength=command in {"create", "verify", "optimize"})
+    finally:
+        _profile_library.reset(token)
     package = Path(__file__).resolve().parents[1]
     return dict(roster=_roster(command, roster, bind_provider=bind_provider), settings=_settings(command), tools_sha256=_tools(),
                 prompts_sha256=validation._tree(package / "prompts"), **_versions(root))
+
+
+def copy_library(source, destination):
+    """Make a private copy and check its files against the source."""
+    before = validation._tree(source)
+    if before is None:
+        destination.mkdir(mode=0o700)
+    else:
+        shutil.copytree(source, destination, symlinks=True)
+        if before != validation._tree(destination):
+            raise TrialError("The initial library changed during the copy.")
+
+
+def _learning_source(labels):
+    """Check both saved libraries before the first call or a continuation."""
+    from ..publish import _verify_plan
+
+    directory = Path(os.environ["UNITY_TRIAL"]).expanduser().resolve().parent
+    plan = validation._record(directory / "plan.json")
+    _verify_plan(plan)
+    if (plan.get("comparison") != "learning" or plan["sha256"] != labels["plan_sha256"]
+            or any(validation._tree(directory / name) != expected for name, expected in plan["libraries"].items())):
+        raise TrialError("Restore the original plan and both learning libraries.")
+    return directory / labels["condition"]
 
 
 def prepare(run, original, options=None):
@@ -185,15 +237,9 @@ def prepare(run, original, options=None):
     if command == "bump":
         labels.update(_bump_inputs(options or {}, first))
     seed = run.path.parent / "initial-library"
+    source = _learning_source(labels) if labels.get("comparison") == "learning" else Path.home() / ".unity/library"
     if not run.header["continued"]:
-        source = Path.home() / ".unity/library"
-        before = validation._tree(source)
-        if before is None:
-            seed.mkdir(mode=0o700)
-        else:
-            shutil.copytree(source, seed, symlinks=True)
-            if before != validation._tree(seed):
-                raise TrialError("The initial library changed during the copy.")
+        copy_library(source, seed)
     digest = validation._tree(seed)
     if not digest or (first and first.get("library_sha256") != digest):
         raise TrialError("The initial library is missing or changed.")
@@ -365,17 +411,78 @@ def formal_time(result):
                 run.timings[key] = run.timings.get(key, 0) + seconds
 
 
+def _diagnostic_cause(row):
+    """Group only explicit module, package or qualified declaration errors."""
+    message = row.get("message")
+    if not isinstance(message, str):
+        return None
+    match = re.fullmatch(
+        r"(bad import|unknown module|unknown package|unknown identifier|unknown constant) "
+        r"(['`])([^\W\d][\w']*(?:\.[^\W\d][\w']*)*)\2", message.strip(), re.IGNORECASE)
+    if not match:
+        return None
+    kind, _, name = match.groups()
+    kind = kind.lower()
+    if kind in ("bad import", "unknown module"):
+        if row.get("module", name) != name:
+            return None
+        subject = "module"
+    elif kind == "unknown package":
+        subject = "package"
+    elif "." in name:
+        subject = "declaration"
+    else:
+        return None
+    return validation._digest(validation._encode([subject, name]))
+
+
+def diagnostic_counts(resources):
+    """Count each diagnostic once. Require complete evidence for a cause estimate."""
+    result = dict(distinct_diagnostics=None, probable_root_causes=None, ungrouped_diagnostics=None)
+    batches = [row.get("root_diagnostics") for row in resources]
+    if not batches or not all(isinstance(batch, list) for batch in batches):
+        return result
+    result["distinct_diagnostics"] = len({key for batch in batches for key in batch})
+    seen = {}
+    for row, batch in zip(resources, batches):
+        causes = row.get("diagnostic_causes")
+        if not isinstance(causes, dict) or causes.keys() != set(batch):
+            return result
+        for key, cause in causes.items():
+            if (not isinstance(cause, str) or not re.fullmatch("[0-9a-f]{64}", cause)
+                    or seen.setdefault(key, cause) != cause):
+                seen[key] = None
+    result["ungrouped_diagnostics"] = sum(cause is None for cause in seen.values())
+    if not result["ungrouped_diagnostics"]:
+        result["probable_root_causes"] = len(set(seen.values()))
+    return result
+
+
 def bump_diagnostics(state, build):
-    """Count each source diagnostic once across current full builds in a trial."""
+    """Retain diagnostic identities and evidence for probable causes from current full builds."""
     run = _current()
     if not run or run.command != "bump" or "trial" not in run.header:
         return
     files = build["source_identity"]["files"]
-    roots = {validation._digest(validation._encode([path, row["id"]]))
-             for row in build.get("diagnostics", ())
-             if row.get("severity", "error") == "error" and row.get("id")
-             and (path := row.get("path")) and path in files
-             and files[path] == state["files"].get(path, {}).get("sha256")}
+    roots = set()
+    causes = run.timings.setdefault("diagnostic_causes", {})
+    incomplete = bool(build.get("unmapped"))
+    for row in build.get("diagnostics", ()):
+        if row.get("severity", "error") != "error":
+            continue
+        path = row.get("path")
+        if (not row.get("id") or not path or path not in files
+                or files[path] != state["files"].get(path, {}).get("sha256")):
+            incomplete = True
+            continue
+        key = validation._digest(validation._encode([path, row["id"]]))
+        roots.add(key)
+        if causes is not None:
+            cause = _diagnostic_cause(row)
+            if causes.setdefault(key, cause) != cause:
+                causes[key] = None
+    if incomplete or (not roots and build["returncode"]):
+        run.timings["diagnostic_causes"] = None
     if roots or build["returncode"] == 0:
         run.timings.setdefault("root_diagnostics", set()).update(roots)
 
@@ -482,6 +589,7 @@ def resources(run, target):
         if roots is not None:
             result["root_diagnostics"] = sorted(roots)
             result["root_errors"] = len(roots)
+        result.update(diagnostic_counts([result]))
         with suppress(OSError, ValueError, KeyError, TypeError):
             state = validation._record(unity / "forum/bump/bump-workflow.json")
             plan = next((e for e in reversed(state["events"]) if e["kind"] in

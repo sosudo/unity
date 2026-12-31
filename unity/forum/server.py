@@ -1923,7 +1923,7 @@ def ledger_get(query: str = "", chunk: str = "", limit: int = 8) -> dict:
 def build_brief(author: str, chunk: str = "") -> str:
     """Compact digest of the workspace for one agent (also used by the dispatch
     injection). Empty string when there is nothing to show (e.g. a fresh run)."""
-    return _brief(author, chunk, discussion_only=trial.condition() == "D" and trial.planned())
+    return _brief(author, chunk, discussion_only=trial.condition() in ("D", "E") and trial.planned())
 
 
 def _brief(author, chunk, *, discussion_only):
@@ -2144,9 +2144,9 @@ def prove_server():
     """Give the native server and the shell bridge the same Prove tools."""
     condition = prove_store.load_state(FORUM_DIR).get("condition")
     requested = os.getenv("UNITY_PROVE_CONDITION")
-    discussion = requested == "D:planned"
+    discussion = requested in ("D:planned", "E:planned")
     if discussion:
-        requested = "D"
+        requested = requested.removesuffix(":planned")
     if requested and requested != condition:
         raise ValueError("The worker and the project have different Prove conditions.")
     if condition not in ("A", "B", "C") and not discussion:
