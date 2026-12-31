@@ -211,6 +211,17 @@ def prepare(run, original, options=None):
             raise TrialError(f"Prove condition {labels['condition']} requires {size} distinct workers with one primary.")
     if "plan_sha256" in labels:
         from ..publish import check_start
+        if run.header["continued"]:
+            # The parser supplies defaults before the controller reads the saved run.
+            # Keep explicit arguments for the plan check, even if they equal a default.
+            ctx = click.get_current_context(silent=True)
+            selection = run.header["selection"]
+            for key, value in original["selection"].items():
+                if key not in selection or (ctx and ctx.command.name == command
+                        and ctx.get_parameter_source(key) == click.core.ParameterSource.DEFAULT):
+                    selection[key] = value
+                    if options is not None and key in options:
+                        options[key] = tuple(value) if key == "modules" else value
         check_start(run, original, Path(os.environ["UNITY_TRIAL"]).expanduser().resolve().parent / "plan.json")
     if first and (labels != first or run.header["unity"] != original["unity"]):
         raise TrialError("The trial settings or Unity implementation changed. Check the original record.")

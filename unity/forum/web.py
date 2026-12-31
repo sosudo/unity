@@ -21,7 +21,7 @@ from ..blueprint import (
     source_stamp as _source_stamp_shared,
 )
 from ..config import project_entry, save_source
-from ..prove import prove_state
+from ..prove import _original_targets, prove_state
 from ..solve import solve_state
 
 _load_prove_state = prove_state.load_state
@@ -161,11 +161,13 @@ def _bump_command(*, active: bool = False) -> bool:
 
 def _bump_unity() -> Path:
     """Follow only this source project's exactly bound Bump target."""
-    pointer = ROOT_DIR / "bump" / "active.json"
-    if not pointer.exists():
+    from ..core.validation import _record
+
+    pointer = ROOT_DIR.resolve() / "bump" / "active.json"
+    if not pointer.exists() and not pointer.is_symlink():
         return ROOT_DIR
     try:
-        active = json.loads(pointer.read_text())
+        active = _record(pointer)
         source = ROOT_DIR.resolve().parent
         run_id = active["run_id"]
         if not isinstance(run_id, str) or not re.fullmatch(r"bump-[0-9a-f]{12}", run_id):
@@ -176,13 +178,24 @@ def _bump_unity() -> Path:
                 or active.get("target_path") != str(expected)
                 or expected.resolve() != expected):
             raise ValueError("Bump target pointer differs from its source project")
+        if "request" in active or "request_sha256" in active:
+            from ..bump import bump_setup
+            from ..config import Paths
+
+            bump_setup.pending_request(Paths.from_unity_dir(ROOT_DIR.resolve()), active)
+            return ROOT_DIR
         unity = expected / ".unity"
         if unity.is_symlink():
             raise ValueError("Bump target state must not redirect to another workspace")
-        origin = json.loads((unity / "bump-origin.json").read_text())
+        origin = _record(unity / "bump-origin.json")
         if any(origin.get(key) != value for key, value in (
                 ("project_root", str(source)), ("run_id", run_id), ("target_path", str(expected)))):
             raise ValueError("Bump target origin differs from its active pointer")
+        if "migration_sha256" in active:
+            from ..core.spec import digest
+
+            if digest(_record(unity / "bump/migration.json")) != active["migration_sha256"]:
+                raise ValueError("Bump migration differs from the saved request")
         return unity
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError("Bump workspace pointer or origin is incomplete") from exc
@@ -211,12 +224,14 @@ def _compiler_bump_state() -> dict | None:
 
 
 def _compiler_bump_workspace() -> bool:
-    # The origin is written before environment preparation / initial state.
-    # Stop requests in that window must not fall through to legacy job kills.
+    # Before checkout, only the source can receive a stop request.
+    unity = _bump_unity()
+    if unity == ROOT_DIR and (ROOT_DIR / "bump/active.json").exists():
+        return True
     if _compiler_bump_state() is not None:
         return True
     try:
-        origin = json.loads((_bump_unity() / "bump-origin.json").read_text())
+        origin = json.loads((unity / "bump-origin.json").read_text())
     except FileNotFoundError:
         return False
     return origin.get("schema") == "compiler-migration-v2"
@@ -2189,6 +2204,8 @@ def _saved_run(command: str) -> dict | None:
             if pointer.exists() or pointer.is_symlink():
                 owner = validation._record(pointer)
                 unity = _bump_unity().resolve()
+                if unity == ROOT_DIR.resolve():
+                    return {"id": integration.digest([str(unity), command, owner])}
             path = unity / "forum/bump/bump-workflow.json"
             if not path.exists() and not path.is_symlink():
                 path = path.with_name("bump-state.json")
@@ -2216,6 +2233,11 @@ def _saved_run(command: str) -> dict | None:
             state = {}
         else:
             return None
+        if command == "prove":
+            record = unity / "prove-targets.json"
+            if "targets_sha256" in state or record.exists() or record.is_symlink():
+                owner["graph"] = validation._record(unity / "dag.json")
+                owner["targets"] = _original_targets(unity, state=state or None, dag=owner["graph"])
         saved = {"id": integration.digest([str(unity), command, owner, marker, state])}
         if command == "optimize":
             saved.update(metric=state.get("metric", {}).get("name"), targets=state.get("scope", {}).get("targets"))
@@ -2822,6 +2844,8 @@ def api_run_start(payload: dict = Body(...)):
             "from unity.cli import main; main()")
     env = {**os.environ, "UNITY_WEB_ARGS": json.dumps(argv)}
     (ROOT_DIR / "stop-requested").unlink(missing_ok=True)  # clear any stale safe-stop flag
+    if command == "bump" and cont:
+        (_bump_unity() / "stop-requested").unlink(missing_ok=True)
     # own process group so stop can kill the whole agent tree, not just the wrapper
     with open(log_path, "ab") as lf:
         proc = subprocess.Popen([sys.executable, "-c", code], cwd=str(_project_root()),

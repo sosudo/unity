@@ -97,6 +97,10 @@ def _identity(root):
 
 def _bump(root, pointer):
     """Read the owned migration workspace without resuming the migration."""
+    from .spec import digest
+
+    if "request" in pointer or "request_sha256" in pointer:
+        raise ValueError("The Bump target is not yet available.")
     run = pointer["run_id"]
     if not re.fullmatch("bump-[0-9a-f]{12}", run) or pointer["status"] not in {"preparing", "ready"}:
         raise ValueError("Invalid migration identifier")
@@ -106,7 +110,8 @@ def _bump(root, pointer):
     if any(row.get(k) != v for row in (pointer, origin) for k, v in expected.items()):
         raise ValueError("Migration owner mismatch")
     migration = _record(target / ".unity/bump/migration.json")
-    if migration.get("target_root") != str(target) or any(migration.get(k) != v for k, v in expected.items()):
+    if (migration.get("target_root") != str(target) or any(migration.get(k) != v for k, v in expected.items())
+            or "migration_sha256" in pointer and digest(migration) != pointer["migration_sha256"]):
         raise ValueError("Migration target mismatch")
     return target, {"run_id": run, "source": _identity(root),
                     "ownership_sha256": _digest(_encode([pointer, origin, migration]))}
@@ -166,6 +171,11 @@ def _result(root, command, identity, marker, details=None, context=None):
         if command == "prove":
             state = _record(unity / "forum/prove-state.json")
             evidence.append(state)
+            record = unity / "prove-targets.json"
+            if "targets_sha256" in state or record.exists() or record.is_symlink():
+                from ..prove import _original_targets
+
+                evidence.append(_original_targets(unity, state=state))
             declarations = state["declarations"]
             inputs = declarations
             approved &= (status == "proven" and critic["reopen"] == [] and bool(declarations)

@@ -23,7 +23,7 @@ import asyncclick as click
 from .. import measure
 from ..artifacts import _atomic_write
 from ..config import Agent, require_unity_dir
-from . import trial
+from . import trial, validation
 
 
 CompletionCallback = Callable[[str | None], Awaitable[str | None]]
@@ -185,25 +185,105 @@ class _Costs:
     root: Path
     path: Path | None = None
     totals: dict | None = None
+    receipt: Path | None = None
+    limits: dict | None = None
+
+    def _recover(self, run, expected):
+        """Use each complete Claude session once. Check the total against the run receipt."""
+        history, calls, attempts = measure._load(run.path.parent, self.command)
+        prior = history[:-1]
+        if (history[-1]["invocation_id"] != run.path.stem or not prior
+                or prior[0]["invocation_id"] != run.path.parent.name
+                or any(row["seconds"] is None for row in prior)):
+            raise ValueError("Incomplete cost history")
+        charges = {}
+        for row in attempts:
+            name = row["agent"]
+            if row["backend"] != "claude_code" or name not in expected:
+                continue
+            if row["seconds"] is None or row["cost_usd"] != row["known_cost_usd"]:
+                raise ValueError("Incomplete Claude cost")
+            charges[name] = charges.get(name, 0) + _amount(row["cost_usd"])
+        if (any(c["seconds"] is None and c["invocation_id"] != run.path.stem for c in calls)
+                or charges != {name: _amount(value) for name, value in expected.items()}):
+            raise ValueError("The measured charges do not match the Claude cost receipt")
+
+    def _open(self, run, unlimited):
+        """Bind the original limits and charges to the command and its measurement run."""
+        unity = require_unity_dir(self.root)
+        path = unity / "logs" / f"{self.command}-budget.json"
+        lock_path = path.with_suffix(".lock")
+        receipt = run.path.parent / "claude-budget.json" if run else None
+        if unlimited and not (receipt and os.path.lexists(receipt)):
+            if not os.path.lexists(lock_path) and not os.path.lexists(path):
+                return
+            if run and run.path.stem != run.path.parent.name and lock_path.exists():
+                previous = validation._read(lock_path).decode()
+                if measure._ID.fullmatch(previous) and previous < run.path.parent.name:
+                    return
+        if (not run or run.command != self.command or run.root != unity.parent
+                or run.path.parent.resolve() != run.path.parent or path.parent.resolve() != path.parent):
+            raise ValueError("Missing Claude cost identity")
+        existed = lock_path.exists()
+        if lock_path.is_symlink() or path.is_symlink() or existed and not lock_path.is_file():
+            raise ValueError("Redirected Claude cost file")
+        lock = self.stack.enter_context(open(
+            lock_path, "a+b", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW, 0o600)))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.fstat(lock.fileno()).st_nlink != 1:
+            raise ValueError("Shared Claude cost lock")
+        run_id = run.path.parent.name
+        self.path, self.receipt = path, receipt
+        totals, limits = {}, {}
+        if self.resume:
+            if os.path.lexists(self.receipt):
+                lock.seek(0)
+                if lock.read() != run_id.encode():
+                    raise ValueError("The selected run does not match the Claude cost lock")
+                saved = validation._record(self.receipt)
+                checksum = saved.pop("sha256")
+                totals, limits = saved["totals"], saved["limits"]
+                if (checksum != validation._digest(validation._encode(saved))
+                        or saved["command"] != self.command or saved["run_id"] != run_id
+                        or not isinstance(totals, dict) or not isinstance(limits, dict)
+                        or not limits or limits.keys() != totals.keys()):
+                    raise ValueError("Invalid Claude cost receipt")
+                current = validation._record(path) if path.exists() else {}
+                for amount in current.values():
+                    if amount is not None:
+                        _amount(amount)
+                if current != totals:
+                    self._recover(run, totals)
+            elif (path.exists() or existed or (unity / "state.json").exists()
+                    or run.path.stem != run.path.parent.name):
+                raise ValueError("Missing original Claude cost receipt")
+        # Keep the current run identity even if all of its measurements disappear.
+        if not limits:
+            lock.truncate(0)
+            lock.write(run_id.encode())
+            lock.flush()
+            os.fsync(lock.fileno())
+        self.totals, self.limits = totals, limits
 
     def reserve(self, agent):
         """Lock the record on first use. Reserve the remaining allowance before each call."""
         try:
             if self.totals is None:
-                path = require_unity_dir(self.root) / "logs" / f"{self.command}-budget.json"
-                path.parent.mkdir(exist_ok=True)
-                lock = self.stack.enter_context(path.with_suffix(".lock").open("a"))
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                totals = json.loads(path.read_bytes()) if self.resume and path.exists() else {}
-                if not isinstance(totals, dict):
-                    raise ValueError("Invalid cost record")
-                self.path, self.totals = path, totals
-        except (ValueError, OSError, click.ClickException) as exc:
+                if agent.budget is None and not self.resume:
+                    return None
+                self._open(measure._run.get(), agent.budget is None)
+                if self.totals is None:
+                    return None
+        except (ValueError, KeyError, TypeError, OSError, click.ClickException) as exc:
             raise ProviderLimit(f"Cannot read or lock the Claude cost record: {exc}") from exc
+        if agent.budget is None and agent.name not in self.limits:
+            return None
+        limit = _amount(self.limits.get(agent.name, agent.budget))
         spent = _amount(self.totals.get(agent.name, 0))
-        available = _amount(agent.budget) - spent
+        available = (min(limit, _amount(agent.budget)) if agent.budget is not None else limit) - spent
         if available <= 0:
             raise ProviderLimit(f"The Claude budget for {agent.name} is exhausted.")
+        self.limits[agent.name] = str(limit)
         self.save(agent.name, None)
         return spent, available
 
@@ -211,6 +291,9 @@ class _Costs:
         """Save the complete record before another worker can start."""
         self.totals[name] = None if total is None else str(total)
         try:
+            record = dict(command=self.command, run_id=self.receipt.parent.name, limits=self.limits, totals=self.totals)
+            record["sha256"] = validation._digest(validation._encode(record))
+            _atomic_write(self.receipt, validation._encode(record))
             _atomic_write(self.path, json.dumps(self.totals, sort_keys=True).encode())
         except OSError as exc:
             self.totals[name] = None
@@ -220,9 +303,10 @@ class _Costs:
 def _reserve(agent, options, *, first=True):
     """Set the SDK session limit. Each subsequent result includes previous turns."""
     costs = _budget.get()
-    if costs is None or agent.budget is None:
+    reservation = costs.reserve(agent) if costs is not None else None
+    if reservation is None:
         return None
-    spent, available = costs.reserve(agent)
+    spent, available = reservation
     if first:
         options.max_budget_usd = float(available)
     return spent
@@ -677,7 +761,7 @@ async def run_claude(runtime, agent, system_prompt, prompt, cwd, mcp_servers, *,
             except Exception as e:
                 check_quota(e)
                 costs = _budget.get()
-                if agent.budget is not None and costs and (costs.totals or {}).get(agent.name) is None:
+                if costs and agent.name in (costs.limits or {}) and costs.totals[agent.name] is None:
                     limit = ProviderLimit("The Claude cost is unknown after an interrupted request.")
                     raise turn_error(limit, "timeout" if isinstance(e, TimeoutError) else "worker_crash") from e
                 if runtime._give_up(e, attempt):

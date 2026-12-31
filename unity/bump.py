@@ -45,7 +45,7 @@ from .core import representation as _representation_core
 from .core import runtime as _runtime_core
 from .core import schedule
 from .core import spawn as _spawn_core
-from .core import spec, trial, workspace
+from .core import spec, trial, validation, workspace
 from .core import state as _state_core
 from .core import workflow as _workflow_core
 from .core.command import (
@@ -3636,20 +3636,29 @@ dependencies."""
         return {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
                 for name in self._CONFIG if (root / name).is_file() and not (root / name).is_symlink()}
 
-    def _regular_runtime_inputs(self, source: 'Paths', target: 'Paths') -> 'dict':
-        hashes = {}
-        for before, after, required in ((source.unity_md, target.unity_md, True),
-                                        (source.agents_yaml, target.agents_yaml, True),
-                                        (source.env, target.env, False)):
-            if not required and not before.exists() and not before.is_symlink():
-                continue
-            if before.is_symlink() or not before.is_file() or after.exists() or after.is_symlink():
-                raise ValueError("invalid or already existing Bump runtime input: " + before.name)
-            data = before.read_bytes()
-            fd = os.open(after, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-            hashes[before.name] = hashlib.sha256(data).hexdigest()
+    def _regular_runtime_inputs(self, source: 'Paths', target=None, *, expected=None) -> 'dict':
+        """Identify the launch files. Complete only the missing copies of a saved request."""
+        inputs = {p.name: validation._read(p) for p in (source.unity_md, source.agents_yaml, source.env)
+                  if p != source.env or os.path.lexists(p)}
+        hashes = {name: validation._digest(data) for name, data in inputs.items()}
+        if expected is not None and hashes != expected:
+            raise ValueError("The requested Bump runtime configuration changed")
+        if target is None:
+            return hashes
+        missing = {}
+        for name, data in inputs.items():
+            after = target.unity / name
+            if not os.path.lexists(after):
+                missing[after] = data
+            elif (expected is None or validation._read(after) != data
+                    or after.stat().st_nlink != 1 or stat.S_IMODE(after.stat().st_mode) != 0o600):
+                raise ValueError("invalid or already existing Bump runtime input: " + name)
+        for after, data in missing.items():
+            with tempfile.NamedTemporaryFile(dir=after.parent) as pending:
+                pending.write(data)
+                pending.flush()
+                os.fsync(pending.fileno())
+                os.link(pending.name, after)
         return hashes
 
     def _actual_executable(self, name: 'str', version: 'str') -> 'Path':
@@ -3798,77 +3807,55 @@ dependencies."""
             raise ValueError("saved workspace is not a compiler-driven Bump migration")
         return data
 
-    def prepare(self, source_paths: 'Paths', version: 'str', pins: 'dict', *, modules=(), project_scope="build", lake_args=()) -> 'Paths':
-        source = self._safe_root(source_paths.project_root)
-        version = self.bump_dependencies.normalize_version(version)
-        if project_scope not in {"build", "all"}:
-            raise ValueError("Bump scope must be build or all")
-        self.bump_dependencies.parse_dependency_pins([name + "=" + pin for name, pin in pins.items()])
-        active = source_paths.unity / "bump" / "active.json"
-        if active.exists() or active.is_symlink():
-            raise ValueError("an existing Bump workspace is retained; use --continue")
-        # Do not silently discard unrelated edits by starting from HEAD. No old
-        # source build/index or full-project byte-preservation ledger is required.
+    def _source_head(self, source):
+        """Use a committed source revision. Keep all private changes in place."""
         if self._git(source, "status", "--porcelain", "--untracked-files=no"):
             raise ValueError("commit or stash tracked edits before creating the migration worktree")
         untracked = self._git(source, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
         if any(path and not path.startswith((".unity/", ".lake/", ".worktrees/")) for path in untracked):
             raise ValueError("commit or move untracked project inputs before creating the migration worktree")
-        for runtime_input in (source_paths.unity_md, source_paths.agents_yaml):
-            if runtime_input.is_symlink() or not runtime_input.is_file():
-                raise ValueError("initialize the existing project's runtime configuration before Bump")
-        head = self._git(source, "rev-parse", "HEAD")
-        run_id = "bump-" + uuid.uuid4().hex[:12]
-        target = source / ".unity" / "bump" / run_id / "target"
-        if target.resolve() != target or any(p.is_symlink() for p in target.parents):
-            raise ValueError("Bump target workspace has a redirected parent")
-        target.parent.mkdir(parents=True, exist_ok=False)
-        self._git(source, "worktree", "add", "-b", "unity/" + run_id, str(target), head)
-        paths = self._paths(target)
-        for directory in (paths.unity, paths.forum, paths.logs, paths.artifacts):
-            directory.mkdir(parents=True, exist_ok=True)
-        config = self._regular_runtime_inputs(source_paths, paths)
-        identity = {"schema": self.SCHEMA, "run_id": run_id, "source_root": str(source), "project_root": str(source),
-                    "target_path": str(target)}
-        migration = {**identity, "target_root": str(target), "original_commit": head, "target_version": version,
-                     "dependency_pins": dict(pins), "project_scope": project_scope, "modules": list(modules),
-                     "lake_args": list(lake_args)}
-        self._json(paths.unity / "bump-origin.json", identity)
-        self._json(paths.unity / "bump" / "migration.json", migration)
-        pointer = {**identity, "status": "preparing", "runtime_hashes": config}
-        self._json(active, pointer)
-        self.prepare_environment(target, version, pins, modules=modules, project_scope=project_scope, lake_args=lake_args)
-        self._json(active, {**pointer, "status": "ready"})
-        return paths
+        return self._git(source, "rev-parse", "HEAD")
 
-    def resume(self, source_paths: 'Paths', version: 'str | None' = None, pins: 'dict | None' = None, *,
-               modules=None, project_scope: 'str | None' = None, lake_args=None) -> 'Paths':
-        source = self._safe_root(source_paths.project_root)
-        pointer_path = source_paths.unity / "bump" / "active.json"
-        if pointer_path.is_symlink():
-            raise ValueError("Bump pointer cannot be a symlink")
-        pointer = json.loads(pointer_path.read_text())
-        run_id = pointer.get("run_id", "")
+    def _identity(self, source, run_id):
+        """Bind one migration to its exact location."""
         if not isinstance(run_id, str) or not re.fullmatch(r"bump-[0-9a-f]{12}", run_id):
             raise ValueError("invalid Bump workspace identity")
         target = source / ".unity" / "bump" / run_id / "target"
-        identity = {"schema": self.SCHEMA, "run_id": run_id, "source_root": str(source), "project_root": str(source),
-                    "target_path": str(target)}
-        if (any(pointer.get(key) != value for key, value in identity.items())
-                or pointer.get("status") not in {"preparing", "ready"}
-                or target.resolve() != target or any(p.is_symlink() for p in (target, *target.parents))):
-            raise ValueError("saved Bump workspace is not the exact owned compiler migration")
-        paths = self._paths(target)
-        origin_path = paths.unity / "bump-origin.json"
-        if origin_path.is_symlink() or json.loads(origin_path.read_text()) != identity:
-            raise ValueError("Bump origin disagrees with the source pointer")
-        migration_path = paths.unity / "bump" / "migration.json"
-        receipt = migration_path.with_name("setup.json")
-        if any(p.is_symlink() for p in (paths.unity, migration_path.parent, migration_path, receipt)):
-            raise ValueError("Bump setup records must belong to the saved target")
-        migration = json.loads(migration_path.read_text())
-        if any(migration.get(key) != value for key, value in identity.items()) or migration.get("target_root") != str(target):
-            raise ValueError("Bump migration disagrees with workspace ownership")
+        if target.resolve() != target or any(p.is_symlink() for p in (target, *target.parents)):
+            raise ValueError("Bump target workspace has a redirected parent")
+        return {"schema": self.SCHEMA, "run_id": run_id, "source_root": str(source), "project_root": str(source),
+                "target_path": str(target)}
+
+    def pending_request(self, source_paths, pointer):
+        """Check the saved request before reading an unfinished workspace."""
+        identity = self._identity(source_paths.project_root, pointer.get("run_id"))
+        request = pointer.get("request")
+        config = pointer.get("runtime_hashes")
+        if (pointer.get("status") != "preparing" or not isinstance(request, dict)
+                or pointer.get("request_sha256") != spec.digest({k: v for k, v in pointer.items() if k != "request_sha256"})
+                or any(row.get(k) != v for row in (request, pointer) for k, v in identity.items())
+                or request.get("target_root") != identity["target_path"]
+                or not isinstance(request.get("original_commit"), str)
+                or not validation._REVISION.fullmatch(request["original_commit"])
+                or not isinstance(config, dict)
+                or not {"UNITY.md", "agents.yaml"} <= config.keys() <= {"UNITY.md", "agents.yaml", ".env"}
+                or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in config.values())
+                or not isinstance(request.get("dependency_pins"), dict)
+                or any(not isinstance(v, str) for v in request["dependency_pins"].values())
+                or request.get("project_scope") not in ("build", "all")
+                or not isinstance(request.get("modules"), list)
+                or any(not isinstance(v, str) for v in request["modules"])
+                or not isinstance(request.get("lake_args"), list)
+                or not isinstance(request.get("target_version"), str)):
+            raise ValueError("Cannot verify the pending Bump request")
+        self.bump_dependencies.normalize_version(request["target_version"])
+        self.parse_dependency_pins([name + "=" + pin for name, pin in request["dependency_pins"].items()])
+        self.bump_dependencies.checked_lake_args(request["lake_args"])
+        bump_planner.normalize(request.get("required_checks", []))
+        return request
+
+    def _check_options(self, migration, version, pins, modules, project_scope, lake_args):
+        """Stop before any changes if the requested options differ."""
         if version and self.bump_dependencies.normalize_version(version) != migration["target_version"]:
             raise ValueError("--continue cannot change the saved Lean version")
         if pins is not None and pins and dict(pins) != migration["dependency_pins"]:
@@ -3876,6 +3863,133 @@ dependencies."""
         for key, value in (("modules", modules), ("project_scope", project_scope), ("lake_args", lake_args)):
             if value is not None and (list(value) if key != "project_scope" else value) != migration[key]:
                 raise ValueError("--continue cannot change the saved " + key)
+
+    def _check_target(self, source, target, migration):
+        """Check both ends of the Git link before any writes to the checkout."""
+        admin = Path(self._git(target, "rev-parse", "--absolute-git-dir"))
+        common = Path(self._git(source, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if (admin.parent != common / "worktrees" or (target / ".git").is_symlink()
+                or validation._read(admin / "gitdir").decode().rstrip("\n") != str(target / ".git")
+                or self._safe_root(target) != target
+                or self._git(target, "rev-parse", "HEAD") != migration["original_commit"]
+                or self._git(target, "branch", "--show-current") != "unity/" + migration["run_id"]):
+            raise ValueError("Bump target changed before initial preparation finished")
+
+    def _publish(self, active, previous, value):
+        """Keep an unrelated request intact."""
+        if validation._record(active) != previous:
+            raise ValueError("Bump request changed during workspace creation")
+        self._json(active, value)
+
+    def _prepare_workspace(self, source_paths, pointer):
+        """Complete the recorded checkout and copies. Never reset an existing worktree."""
+        migration = self.pending_request(source_paths, pointer)
+        source, run_id = source_paths.project_root, pointer["run_id"]
+        identity = self._identity(source, run_id)
+        target = Path(identity["target_path"])
+        head, branch = migration["original_commit"], "unity/" + run_id
+        config = pointer["runtime_hashes"]
+        if self._source_head(source) != head:
+            raise ValueError("Bump source revision changed during workspace creation")
+        self._regular_runtime_inputs(source_paths, expected=config)
+        target.parent.mkdir(exist_ok=True)
+        if any(p != target for p in target.parent.iterdir()):
+            raise ValueError("Unexpected files in the pending Bump directory")
+        if not target.exists():
+            # Git can create the branch before it starts the checkout.
+            saved_head = self._git(source, "for-each-ref", "--format=%(objectname)", "refs/heads/" + branch)
+            if saved_head and saved_head != head:
+                raise ValueError("Bump branch changed during workspace creation")
+            if saved_head:
+                self._git(source, "worktree", "add", str(target), branch)
+            else:
+                self._git(source, "worktree", "add", "-b", branch, str(target), head)
+        self._check_target(source, target, migration)
+        if self._git(target, "status", "--porcelain", "--untracked-files=no"):
+            raise ValueError("Bump target changed during workspace creation")
+        paths = self._paths(target)
+        records = {paths.unity / "bump-origin.json": identity, paths.unity / "bump/migration.json": migration}
+        allowed = {paths.unity / name for name in config} | records.keys()
+        if (any(target / p not in allowed for p in self._git(target, "ls-files", "--others", "-z").split("\0") if p)
+                or self._git(target, "ls-files", "--", *(str(p) for p in allowed))):
+            raise ValueError("Unexpected files in the pending Bump workspace")
+        for path, value in records.items():
+            if os.path.lexists(path) and validation._record(path) != value:
+                raise ValueError("Bump workspace records differ from the saved request")
+        for directory in (paths.unity, paths.forum, paths.logs, paths.artifacts, paths.unity / "bump"):
+            if directory.resolve() != directory:
+                raise ValueError("Redirected Bump workspace directory")
+            directory.mkdir(parents=True, exist_ok=True)
+        self._regular_runtime_inputs(source_paths, paths, expected=config)
+        for path, value in records.items():
+            if not path.exists():
+                self._json(path, value)
+        prepared = {**identity, "status": "preparing", "runtime_hashes": config,
+                    "migration_sha256": spec.digest(migration)}
+        self._publish(source_paths.unity / "bump/active.json", pointer, prepared)
+        return prepared
+
+    def prepare(self, source_paths: 'Paths', version: 'str', pins: 'dict', *, modules=(), project_scope="build",
+                lake_args=(), required_checks=None) -> 'Paths':
+        """Record the complete request before Git creates a migration worktree."""
+        source = self._safe_root(source_paths.project_root)
+        version = self.bump_dependencies.normalize_version(version)
+        if project_scope not in {"build", "all"}:
+            raise ValueError("Bump scope must be build or all")
+        self.bump_dependencies.parse_dependency_pins([name + "=" + pin for name, pin in pins.items()])
+        active = source_paths.unity / "bump/active.json"
+        if os.path.lexists(active):
+            raise ValueError("an existing Bump workspace is retained; use --continue")
+        head = self._source_head(source)
+        identity = self._identity(source, "bump-" + uuid.uuid4().hex[:12])
+        target = Path(identity["target_path"])
+        if target.parent.exists() or self._git(source, "for-each-ref", "refs/heads/unity/" + identity["run_id"]):
+            raise ValueError("Bump workspace already exists")
+        migration = {**identity, "target_root": str(target), "original_commit": head, "target_version": version,
+                     "dependency_pins": dict(pins), "project_scope": project_scope, "modules": list(modules),
+                     "lake_args": self.bump_dependencies.checked_lake_args(lake_args)}
+        if required_checks:
+            if migration["lake_args"]:
+                raise ValueError("exact required project checks cannot be combined with configured Lake options")
+            migration["required_checks"] = bump_planner.normalize(required_checks)
+        pointer = {**identity, "status": "preparing", "runtime_hashes": self._regular_runtime_inputs(source_paths),
+                   "request": migration}
+        pointer["request_sha256"] = spec.digest(pointer)
+        self._json(active, pointer)
+        self._json(source_paths.unity / "state.json", {"command": "bump", "phase": "preparing"})
+        pointer = self._prepare_workspace(source_paths, pointer)
+        self.prepare_environment(target, version, pins, modules=modules, project_scope=project_scope, lake_args=lake_args)
+        self._publish(active, pointer, {**pointer, "status": "ready"})
+        return self._paths(target)
+
+    def resume(self, source_paths: 'Paths', version: 'str | None' = None, pins: 'dict | None' = None, *,
+               modules=None, project_scope: 'str | None' = None, lake_args=None) -> 'Paths':
+        """Verify ownership and finish any incomplete preparation."""
+        source = self._safe_root(source_paths.project_root)
+        pointer_path = source_paths.unity / "bump/active.json"
+        pointer = validation._record(pointer_path)
+        run_id = pointer.get("run_id")
+        identity = self._identity(source, run_id)
+        target = Path(identity["target_path"])
+        if (any(pointer.get(k) != v for k, v in identity.items()) or pointer.get("status") not in {"preparing", "ready"}):
+            raise ValueError("saved Bump workspace is not the exact owned compiler migration")
+        pending = "request" in pointer or "request_sha256" in pointer
+        if pending:
+            migration = self.pending_request(source_paths, pointer)
+            self._check_options(migration, version, pins, modules, project_scope, lake_args)
+            pointer = self._prepare_workspace(source_paths, pointer)
+        paths = self._paths(target)
+        if validation._record(paths.unity / "bump-origin.json") != identity:
+            raise ValueError("Bump origin disagrees with the source pointer")
+        migration_path = paths.unity / "bump" / "migration.json"
+        receipt = migration_path.with_name("setup.json")
+        if receipt.is_symlink():
+            raise ValueError("Bump setup records must belong to the saved target")
+        migration = validation._record(migration_path)
+        if (any(migration.get(k) != v for k, v in identity.items()) or migration.get("target_root") != str(target)
+                or "migration_sha256" in pointer and spec.digest(migration) != pointer["migration_sha256"]):
+            raise ValueError("Bump migration disagrees with workspace ownership")
+        self._check_options(migration, version, pins, modules, project_scope, lake_args)
         if Path(self._git(target, "rev-parse", "--show-toplevel")).resolve() != target:
             raise ValueError("saved Bump target is not its own Git worktree")
         # Runtime source edits are not silently copied over an active run. Unlike
@@ -3890,17 +4004,34 @@ dependencies."""
         # unfinished preparation only before the workflow takes ownership.
         started = (paths.forum / bump_tasks.STATE_FILE).exists()
         setup = self.read_setup(paths) if started or receipt.exists() else None
-        if not started and (setup is None or setup.get("phase") == "preparing"):
-            if (self._git(target, "rev-parse", "HEAD") != migration["original_commit"]
-                    or self._git(target, "branch", "--show-current") != "unity/" + run_id):
-                raise ValueError("Bump target changed before initial preparation finished")
-            _assert_resume_jobs_closed(target)
+        if not started and setup is not None and "migration_sha256" in pointer:
+            fields = ("target_version", "dependency_pins", "project_scope", "modules", "lake_args")
+            if any(setup.get(key) != migration[key] for key in fields):
+                raise ValueError("Bump setup differs from the original migration request")
+        prepare = not started and (setup is None or setup.get("phase") == "preparing")
+        if prepare:
+            self._check_target(source, target, migration)
+            if "migration_sha256" in pointer:
+                # Only the toolchain write can precede the first setup receipt.
+                toolchain = target / "lean-toolchain"
+                check_version = True
+                if setup is None:
+                    changed = self._git(target, "status", "--porcelain", "--untracked-files=no")
+                    if changed not in ("", "M lean-toolchain") or self._git(target, "diff", "--cached", "--name-only"):
+                        raise ValueError("Bump target changed before the first setup record")
+                    tracked = self._git(target, "ls-files", "--", "lean-toolchain")
+                    check_version = bool(changed) or (not tracked and os.path.lexists(toolchain))
+                if check_version and validation._read(toolchain) != (migration["target_version"] + "\n").encode():
+                    raise ValueError("The Lean version changed during Bump setup")
+        _assert_resume_jobs_closed(target)
+        if not pending and "UNITY_WEB_ARGS" not in os.environ:
             (paths.unity / "stop-requested").unlink(missing_ok=True)
+        if prepare:
             self.prepare_environment(target, migration["target_version"], migration["dependency_pins"],
                                      modules=migration["modules"], project_scope=migration["project_scope"],
                                      lake_args=migration["lake_args"])
         if pointer["status"] == "preparing":
-            self._json(pointer_path, {**pointer, "status": "ready"})
+            self._publish(pointer_path, pointer, {**pointer, "status": "ready"})
         return paths
 
 
@@ -4108,7 +4239,7 @@ class Tasks:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
     def initialize(self, forum_dir: 'Path', root: 'Path', *, run_id: 'str', base_sha: 'str',
-                   version: 'str', config: 'dict | None' = None) -> 'dict':
+                   version: 'str', config: 'dict | None' = None, setup=None, head=None) -> 'dict':
         forum_dir = Path(forum_dir)
         forum_dir.mkdir(parents=True, exist_ok=True)
         with (forum_dir / "bump-workflow.lock").open("a+") as handle:
@@ -4125,6 +4256,9 @@ class Tasks:
                      "config_requests": {}, "workflow_changes": [], "review": {},
                      "required_project_checks": [], "project_check_revision": 0,
                      "diagnostics": [], "limitations": [], "chunk_attempts": {}}
+            if setup is not None:
+                # Publish the setup and the initial workflow revision together.
+                state.update(setup=setup, main_sha=head, revision=1, updated_at=self.now())
             self._write(forum_dir, state)
             return deepcopy(state)
 
@@ -8133,14 +8267,12 @@ worktrees."""
         migration = json.loads((paths.unity / "bump" / "migration.json").read_text())
         existing = (paths.forum / bump_tasks.STATE_FILE).exists()
         if not existing:
-            bump_tasks.initialize(paths.forum, paths.project_root, run_id=migration["run_id"],
+            state = bump_tasks.initialize(paths.forum, paths.project_root, run_id=migration["run_id"],
                 base_sha=migration["original_commit"], version=migration["target_version"],
+                setup=setup, head=self.git(paths.project_root, "rev-parse", "HEAD"),
                 config={"revision": 0, "scope": setup.get("scope", {}), "pins": migration.get("dependency_pins", {}),
                         "modules": migration.get("modules", []), "project_scope": migration.get("project_scope", "build"),
                         "lake_args": migration.get("lake_args", [])})
-            with bump_tasks.transaction(paths.forum) as state:
-                state["main_sha"] = self.git(paths.project_root, "rev-parse", "HEAD")
-                state["setup"] = setup
         else:
             assert_closed(paths.project_root)
             # The CLI/child controller has established closure without signaling any
@@ -8158,6 +8290,10 @@ worktrees."""
                     raise ValueError("Completed migration changed since its accepted report")
                 bump_verification.completion_report(state)
                 return True
+        # A stop after setup or initial state publication must not drop checks.
+        saved_checks = migration.get("required_checks", [])
+        if saved_checks and state["phase"] == "preparing" and not state.get("required_project_checks"):
+            required_checks = saved_checks + [cmd for cmd in required_checks or [] if cmd not in saved_checks]
         if required_checks:
             bump_project_checks = bump_planner
             with bump_tasks.transaction(paths.forum) as state:
@@ -8399,22 +8535,24 @@ async def _run_bump(source_paths, continue_, version=None, dependency_pins=None,
         names = [agent.name.strip().casefold() for agent in roster.agents]
         if not names or any(not name for name in names) or len(names) != len(set(names)):
             raise click.ClickException("bump agent names must be nonempty and unique ignoring case")
+        source_stop = source_paths.unity / "stop-requested"
+        if "UNITY_WEB_ARGS" not in os.environ:
+            source_stop.unlink(missing_ok=True)
         if continue_:
             paths = bump_setup.resume(source_paths, version, dependency_pins,
                                       project_scope=project_scope, modules=modules, lake_args=lake_args)
             _assert_resume_jobs_closed(paths.project_root)
         else:
-            bump_setup._json(source_paths.unity / "state.json",
-                                 {"command": "bump", "phase": "preparing"})
-            (source_paths.unity / "stop-requested").unlink(missing_ok=True)
             paths = bump_setup.prepare(source_paths, version, dependency_pins or {},
-                                      project_scope=project_scope or "build", modules=modules or (), lake_args=lake_args or ())
+                                      project_scope=project_scope or "build", modules=modules or (), lake_args=lake_args or (),
+                                      **({"required_checks": required_checks} if required_checks else {}))
         root = paths.project_root
         os.chdir(root)
-        if continue_:
-            (paths.unity / "stop-requested").unlink(missing_ok=True)
-        elif (source_paths.unity / "stop-requested").exists():
-            (paths.unity / "stop-requested").touch()
+        if source_stop.exists():
+            try:
+                (paths.unity / "stop-requested").touch(exist_ok=False)
+            except FileExistsError:
+                pass  # Keep a later request in the target.
         await bump_workflow.run(paths, roster, max_attempts=max_attempts, **({"required_checks": required_checks} if required_checks else {}))
         final_state = bump_tasks.load(paths.forum)
         bump_setup._json(source_paths.unity / "state.json",

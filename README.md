@@ -200,8 +200,12 @@ This keeps each check in the import environment of the owning module.
 
 Unity checks the original statements and the project definitions that give them meaning.
 It checks the final proofs again, including dependencies that the task list hides.
-An older contract can lack the original definitions. If this occurs, preserve your work and
-start from the original problem revision to obtain a new contract.
+Prove saves the selection, files and contracts in `.unity/prove-targets.json`.
+Keep this file with `.unity/dag.json` and `.unity/forum/prove-state.json`.
+On continuation, omit `--targets` or use the original selection. Unity requires
+every original target at completion. If Unity cannot verify the original scope,
+it stops. Restore the matching files. If an older run lacks the records or the
+original definitions, save your work and start from the original problem revision.
 
 First, go to the agents tab and set up your agent roster. There are some presets you can use to quickly add common agents (e.g. Claude via your Claude Code subscription, GPT via your Codex subscription, OpenRouter API models); if you want to use a model without a preset, you can press the `new` button and fill the fields in yourself. Check [Roster Configuration](#roster-configuration) for more information on how to fill them in yourself.
 Make sure to save your agents before continuing!
@@ -359,8 +363,11 @@ During the first build, Bump reads new compiler messages as complete lines
 become available. It can start repairs from these preliminary diagnostics.
 The full build result determines the final list of errors.
 
-If initial preparation stops, use `unity bump --continue`. Unity checks the saved target,
-Git revision and active jobs before it repeats incomplete setup in the same workspace.
+Bump saves the migration request in `.unity/bump/active.json` before Git
+creates the worktree. If setup stops, use `unity bump --continue`. Unity
+checks the request, revision and existing files before it completes the
+checkout. It checks active jobs before it repeats incomplete setup.
+If Unity cannot identify the work, it stops. Keep the files for inspection.
 
 First, go to the agents tab and set up your agent roster. There are some presets you can use to quickly add common agents (e.g. Claude via your Claude Code subscription, GPT via your Codex subscription, OpenRouter API models); if you want to use a model without a preset, you can press the `new` button and fill the fields in yourself. Check [Roster Configuration](#roster-configuration) for more information on how to fill them in yourself.
 Make sure to save your agents before continuing!
@@ -913,6 +920,9 @@ Use the printed order. Unity checks each number against its place in the
 plan. It does not start or schedule the trials. For each trial, restore
 the specified initial inputs, learning state and roster. Run the ordinary
 command with the numbered file. Use the same file for continuation.
+With `--continue`, Unity restores omitted selection options from the first
+invocation. It rejects an explicit change, even if you give the default value.
+For Optimize, supply the original metric name.
 Collect the result before you change the project.
 
 ```sh
@@ -1032,7 +1042,16 @@ Your roster lives in `.unity/agents.yaml` — one entry per agent. The easiest w
 
 Unity gives each Claude session the remaining allowance for that agent. It uses the costs that the SDK reports, including costs for failed turns. The SDK can finish a turn above the limit. Unity blocks further calls when the agent uses its allowance.
 
-`--continue` reuses the costs in `.unity/logs/<command>-budget.json`. A fresh run starts a new cost record on its first budgeted call. For older runs without this record, Unity can only count new charges. If an interruption leaves a charge unknown, Unity blocks the next call for that agent. Check the provider account before starting a new run.
+Keep `.unity/logs/<command>-budget.json`, its lock file and the measurement
+directory for the run. The first call with a budget starts a cost record.
+The file `.unity/logs/measure/<command>/<run-id>/claude-budget.json` records
+each agent's original limit and charges. A higher limit in the roster cannot
+increase that allowance on continuation.
+
+If totals are missing or differ, Unity can restore them from complete
+measurements that agree with the run record. If Unity cannot verify a charge
+or the original limit, it blocks the next paid call. This can affect older
+runs. Check the provider account before you start a new run.
 
 The **primary** agent leads the run: it prepares context on continuations, acts as the critic, merges consensus results, and writes the retrospective — so make it your strongest model.
 

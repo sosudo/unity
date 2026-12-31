@@ -20,12 +20,12 @@ from typing import Iterator
 import asyncclick as click
 from rich.console import Console
 
-from . import library, worktree
+from . import artifacts, library, worktree
 from . import orchestrator as _shared_orchestrator
 from . import spawn as _shared_spawn
 from .blueprint import build_prove_dag
 from .config import load_paths, load_roster
-from .core import integration, schedule, state as _state_core, trial
+from .core import integration, schedule, state as _state_core, trial, validation
 from .core.command import _retrospective_enabled
 from .lake import architect
 from .orchestrator import (
@@ -38,6 +38,46 @@ from .orchestrator import (
     stop_requested,
     toposort,
 )
+
+
+def _target_record(dag, selection):
+    """Keep the original target identities separate from the working task graph."""
+    targets = {}
+    for row in dag["chunks"]:
+        name = row.get("lean_decl") or row.get("id")
+        if (not isinstance(name, str) or not name.strip() or name != name.strip()
+                or name in targets or row.get("id", name) != name):
+            raise ValueError("Invalid or duplicate Prove target.")
+        targets[name] = dict(file=row.get("lean_file", ""), type_contract=row.get("type_contract"))
+    body = dict(selection=selection, targets=targets)
+    return dict(body, sha256=integration.digest(body))
+
+
+def _original_targets(unity, *, state=None, dag=None, expected=None):
+    """Check the saved selection, graph and frozen contracts before using the targets."""
+    try:
+        unity = unity.resolve()
+        record = validation._record(unity / "prove-targets.json")
+        selection = record["selection"]
+        if dag is None and state is not None:
+            dag = validation._record(unity / "dag.json")
+        if (set(record) != {"selection", "targets", "sha256"} or not isinstance(selection, str)
+                or not isinstance(record["targets"], dict) or not record["targets"]
+                or record["sha256"] != integration.digest(dict(selection=selection, targets=record["targets"]))
+                or dag is not None and record != _target_record(dag, selection)
+                or expected is not None and record != expected):
+            raise ValueError
+        if state is not None:
+            targets = {name: dict(file=row["file"], type_contract=row["type_contract"])
+                       for name, row in state["declarations"].items() if row["decl"] == name}
+            if (state["targets_sha256"] != record["sha256"] or targets.keys() != state["declarations"].keys()
+                    or integration.digest(dict(selection=selection, targets=targets)) != record["sha256"]):
+                raise ValueError
+        return record
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, RecursionError) as exc:
+        raise ValueError(
+            "Cannot verify the original Prove targets. Restore the matching target record, graph and state."
+        ) from exc
 
 
 class State:
@@ -93,9 +133,16 @@ class State:
             base["events"] = []
         return base
 
-    def load_state(self, forum_dir: 'Path') -> 'dict':
+    def load_state(self, forum_dir: 'Path', original=None) -> 'dict':
         """Read current state. Mutations must use :func:`transaction`."""
-        return self._read_unlocked(Path(forum_dir))
+        if original is None:
+            return self._read_unlocked(Path(forum_dir))
+        try:
+            state = validation._record(self.state_path(Path(forum_dir).resolve()))
+            _original_targets(Path(forum_dir).parent, state=state, expected=original)
+            return state
+        except (OSError, ValueError, RecursionError) as exc:
+            raise click.ClickException(f"Cannot verify the original Prove state. {exc}") from exc
 
     def _write_unlocked(self, forum_dir: 'Path', state: 'dict') -> 'None':
         forum_dir = Path(forum_dir)
@@ -138,12 +185,17 @@ class State:
         *,
         reset: 'bool' = False,
     ) -> 'dict':
-        dag = json.loads(Path(dag_path).read_text())
+        dag = validation._record(Path(dag_path).parent.resolve() / Path(dag_path).name)
         chunks = dag.get("chunks", [])
         with self.transaction(forum_dir) as state:
             if reset:
                 state.clear()
                 state.update(self._default_state())
+            unity = Path(dag_path).parent
+            if "targets_sha256" in state or os.path.lexists(unity / "prove-targets.json"):
+                bound = not reset and os.path.lexists(self.state_path(forum_dir))
+                original = _original_targets(unity, dag=dag, state=state if bound else None)
+                state["targets_sha256"] = original["sha256"]
             condition = trial.condition()
             if state.get("condition") and state["condition"] != condition:
                 raise ValueError("The Prove condition changed. Check the saved run.")
@@ -180,7 +232,7 @@ class State:
                     declarations[decl]["dependency_files"] = scope["dependency_files"]
             for decl in list(declarations):
                 if decl not in wanted and declarations[decl].get("status") != "solved":
-                    del declarations[decl]
+                    raise ValueError(f"Missing unresolved Prove target: {decl}")
                 elif decl not in wanted and not retained:
                     declarations[decl].pop("dependency_files", None)
             state["main_sha"] = main_sha
@@ -2333,9 +2385,12 @@ class Runtime:
             worktrees[agent.name] = agent_tree
 
         main_sha = self.worktree.main_commit(root)
-        initial_state = self.prove_state.initialize_from_dag(
-            paths.forum, paths.unity / "dag.json", main_sha, reset=reset_state
-        )
+        try:
+            initial_state = self.prove_state.initialize_from_dag(
+                paths.forum, paths.unity / "dag.json", main_sha, reset=reset_state
+            )
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(f"Cannot initialize Prove: {exc}") from exc
         condition = trial.condition()
         independent = condition in ("A", "B")
         quiet = independent or condition == "C"
@@ -2805,7 +2860,7 @@ def _check_stop(root) -> None:
         raise click.ClickException("prove stopped before completion")
 
 
-def _approved_result(paths) -> bool:
+def _approved_result(paths, state=None) -> bool:
     """Require the persisted critic decision and a nonempty solved workspace."""
     try:
         critic = json.loads((paths.unity / "critic.json").read_text())
@@ -2816,7 +2871,7 @@ def _approved_result(paths) -> bool:
         and critic.get("approved") is True
         and critic.get("verdict") == "proven"
         and critic.get("reopen") == []
-        and prove_state.all_solved(prove_state.load_state(paths.forum))
+        and prove_state.all_solved(state if state is not None else prove_state.load_state(paths.forum))
     )
 
 
@@ -2850,12 +2905,38 @@ async def prove(targets, continue_):
     max_attempts = float(os.getenv("MAX_ATTEMPTS") or "inf")  # blank/unset = indefinite
 
     if resume is None and not continue_:
+        # A failed discovery must not let this run use an earlier selection.
+        try:
+            prior = _original_targets(paths.unity)
+        except ValueError:
+            pass  # No usable record exists.
+        else:
+            try:
+                artifacts._atomic_write(paths.unity / "prove-targets.json",
+                                        validation._encode(dict(prior, superseded=True)))
+            except OSError as exc:
+                raise click.ClickException(f"Cannot retire the prior Prove targets: {exc}") from exc
         mark_phase("prove", "architect")
         architect(root)
 
     _check_stop(root)
 
-    if _do("chunking"):
+    if continue_:
+        if resume == "retrospective" and not _approved_result(paths):
+            raise click.ClickException("prove did not reach an approved proven result")
+        initial = resume == "chunking" and not os.path.lexists(prove_state.state_path(paths.forum))
+        try:
+            dag = validation._record(paths.unity.resolve() / "dag.json") if initial else None
+            original = _original_targets(paths.unity, dag=dag)
+        except (ValueError, OSError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        ctx = click.get_current_context(silent=True)
+        omitted = ctx and ctx.get_parameter_source("targets") == click.core.ParameterSource.DEFAULT
+        if (trial.planned() or not omitted) and targets != original["selection"]:
+            raise click.ClickException("Continue with the original Prove target selection.")
+        if not initial:
+            prove_state.load_state(paths.forum, original)
+    else:
         mark_phase("prove", "chunking")
         try:
             dag = build_prove_dag(root, paths.unity, targets)
@@ -2866,6 +2947,12 @@ async def prove(targets, continue_):
             raise click.ClickException(
                 "no unresolved prove targets were discovered; verify the project build and target selection"
             )
+        try:
+            original = _target_record(dag, targets)
+            artifacts._atomic_write(paths.unity / "prove-targets.json", validation._encode(original))
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(f"Cannot save the original Prove targets: {exc}") from exc
+    if _do("chunking"):
         toposort(paths)
 
     _check_stop(root)
@@ -2906,7 +2993,7 @@ async def prove(targets, continue_):
             approved = _c.get("approved") is True
             verdict = _c.get("verdict", "stalled")
             reopen = _c.get("reopen", [])
-            current_state = prove_state.load_state(paths.forum)
+            current_state = prove_state.load_state(paths.forum, original)
             unresolved_state = [
                 decl for decl, item in current_state.get("declarations", {}).items()
                 if item.get("status") != "solved"
@@ -2948,12 +3035,12 @@ async def prove(targets, continue_):
             run_provers = not approved
 
     _check_stop(root)
-    if not _approved_result(paths):
+    state = prove_state.load_state(paths.forum, original)
+    if not _approved_result(paths, state):
         raise click.ClickException(
             "prove did not reach an approved proven result; inspect the critic and Forum state"
         )
 
-    original = prove_state.load_state(paths.forum)["declarations"]
     if _retrospective_enabled():
         await dispatch([roster.primary], roster, load_prompt("prove/RETROSPECTIVE"),
                        "Distill lessons from this run into the library.",
@@ -2962,10 +3049,12 @@ async def prove(targets, continue_):
     _check_stop(root)
     try:
         with trial.observe("verification"):
-            prove_contract.verify_final(root, original)
+            prove_contract.verify_final(root, state["declarations"])
     except ValueError as exc:
         raise click.ClickException(f"Final Prove check failed: {exc}") from exc
     _check_stop(root)
+    if not _approved_result(paths, prove_state.load_state(paths.forum, original)):
+        raise click.ClickException("The approval of the original Prove targets changed.")
     mark_done(paths, "prove")
 
 

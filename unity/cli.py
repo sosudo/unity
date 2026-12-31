@@ -100,7 +100,7 @@ def _check_init(unity: Path) -> None:
         path = project_entry(unity, "", name)
         if path.exists() and path.is_dir() != (name in ("forum", "logs", "artifacts", "metrics")):
             raise ValueError(f"Unexpected file type: {path}")
-    records = ("state.json", "dag.json", "critic.json", "finalized.json", "verify-input.json",
+    records = ("state.json", "dag.json", "prove-targets.json", "critic.json", "finalized.json", "verify-input.json",
                "create-input.json", "bump", "bump-origin.json", "stop-requested")
     if (any(os.path.lexists(unity / name) for name in records) or any(unity.glob("*-worktree.json"))
             or any(p.is_symlink() or not p.is_dir() for p in (unity / "forum").rglob("*"))):
@@ -265,7 +265,8 @@ async def create(continue_):
 async def verify(targets, continue_):
     """For software/program verification"""
     ctx = click.get_current_context(silent=True)
-    if continue_ and ctx and ctx.get_parameter_source("targets") == click.core.ParameterSource.DEFAULT:
+    if (continue_ and ctx and not trial.planned()
+            and ctx.get_parameter_source("targets") == click.core.ParameterSource.DEFAULT):
         targets = None
     await _run("verify", continue_, targets)
 
@@ -709,7 +710,7 @@ def _diagnostics(paths):
         issues.append("Check agents.yaml and its environment variables.")
     if not _is_lean_project(root):
         issues.append("The Lake project file is missing.")
-    for name in ("state.json", "dag.json", "critic.json", "finalized.json"):
+    for name in ("state.json", "dag.json", "prove-targets.json", "critic.json", "finalized.json"):
         file = paths.unity / name
         if file.exists() or file.is_symlink():
             try:
