@@ -183,12 +183,16 @@ def _result(root, command, identity, marker, details=None, context=None):
                          and all(row["status"] == "solved" for row in declarations.values()))
         else:
             from ..config import Paths
-            from ..orchestrator import review_identity
+            from ..orchestrator import completed_graph, review_identity
             receipt = _record(unity / f"{command}-approval.json")
             state = {}
             mechanical = None
             inputs = receipt
             evidence.append(receipt)
+            if (unity / f"{command}-transition.json").exists():
+                approved = False
+            if "history" in receipt or (unity / f"{command}-graph.json").exists():
+                approved &= receipt.get("history") == completed_graph(Paths.from_unity_dir(unity), command)
             approved &= (status == ("created" if command == "create" else "verified")
                          and receipt["identity"] == review_identity(Paths.from_unity_dir(unity), command, critic))
         if status not in {"created", "verified", "proven", "advanced", "stalled"}:
@@ -290,6 +294,11 @@ def item_status(items, required):
     statuses = set()
     for item in items:
         spec = remaining.pop(item["id"])
+        if spec["kind"] == "review_pair":
+            if (item != dict(spec, original=item["original"], changed=item["changed"])
+                    or any(item[k] not in ("pass", "fail", "unknown") for k in ("original", "changed"))):
+                raise ValueError("Invalid paired review")
+            continue
         status = item["status"]
         if item["kind"] != spec["kind"] or status not in ("pass", "fail", "unknown"):
             raise ValueError("Unexpected benchmark item")

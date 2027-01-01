@@ -273,7 +273,10 @@ Use unique task IDs. Put mutually dependent declarations in one task.
 Unity rejects missing dependencies and cycles. The primary agent checks
 consensus and makes a squash commit with the subject
 `UNITY: merge chunk <id>`. A claim for a dependent task requires all its
-prerequisite commits on the project branch.
+prerequisite commits on the project branch. Each task must have a
+matching nonempty commit. This includes the last task and a task with
+no dependents. Unity checks the commits before acceptance and again
+after the retrospective. A direct edit cannot replace the commit.
 
 Read `.unity/create-result.json` or `.unity/verify-result.json` after the run.
 Only `accepted` sets the phase to `done`. A final negative critic decision
@@ -682,6 +685,16 @@ the journal and local changes until you identify the difference.
 
 Create and Verify keep the primary agent in control of merges. Their
 evidence identifies the review decision and its approval record.
+Use `--continue` after an interruption during publication of a plan,
+an approval or a result. Unity checks the saved files and the project
+revision before it completes the interrupted operation.
+
+Bump also checks the saved migration request, dependency changes and
+initial plan during setup. Before Unity creates a worker directory, it
+records the intended location, branch and starting revision. On
+continuation, Unity checks ownership and the contents of the directory.
+If a check cannot identify the work, Unity stops. Keep the files and
+Git records for inspection.
 
 ### Optional independent check
 
@@ -933,7 +946,7 @@ Use opaque identifiers if a name could disclose a hidden test.
 | Prove | `theorem` | Give the module, full declaration name and proposition in `module`, `name` and `type`. |
 | Formalize | `theorem`, `protected` | Give the original module and name for each protected declaration. |
 | Solve and Autoformalize | `theorem`, `expert` | Describe the independent solution or source claim in `description`. Supply the expert finding separately. |
-| Bump | `module`, `downstream` | List the required modules in build order. Give the module name in `module`. Supply downstream findings separately. |
+| Bump | `module`, `downstream` | List the required modules in build order. Give the module name in `module`. Supply a downstream Lean test or a separate finding. |
 | Optimize | `protected`, `score` | Give a numeric `baseline` and a `direction` of `lower` or `higher`. Supply each independent candidate score separately. |
 | Create | `consumer` | Give the absolute external Lean file `path` and its raw `sha256`. List the project `modules` in the reference. |
 | Verify | `property`, `correspondence` | Use the theorem fields for each property. Supply the check of the program and model separately. |
@@ -941,11 +954,34 @@ Use opaque identifiers if a name could disclose a hidden test.
 For Lean checks, list any additional project `modules` in build order.
 Use `imports` for the separate reference propositions. Use `libraries`
 for trusted prebuilt library directories. Give each absolute `path` and
-the `sha256` from `unity.core.validation._tree`. Bump uses its own
-migration checker. The Lean checker supports closed propositions without
-universe parameters. It checks ownership, kernel equality and axioms.
-It can only assess listed declarations. A missing toolchain, library or
-finding can give an unknown result.
+the `sha256` from `unity.core.validation._tree`. The Lean checker tests ownership,
+kernel equality and axioms for the listed declarations. Give universe
+names in order in the optional `level_params` list. To check a definition,
+add an item with `kind` set to `definition`. Give its `id`, `module`,
+`name`, expected `type` and expected `value`. The separate
+`docs/check-lean.py` checker uses a `definitions` list. Keep all required
+theorem targets.
+
+For Bump, use separate `original` and `target` lists in `libraries`.
+Identify each local library by its absolute path and hash. To request
+a build, give the absolute external `path` and raw `sha256` of a trusted
+Lean file in a `downstream` item. The file must import a project module.
+Unity checks it against both revisions. If the original passes and the
+migration breaks the test, the result is `fail`. Missing dependencies
+or an inconclusive original check give `unknown`. A finding cannot
+replace a requested build.
+
+For Autoformalize, add a `claim` item for each independent source claim.
+Include claims without labels. Keep the required expert check.
+
+```json
+{"id":"c1","kind":"claim","source_ref":"source:paper.md","sha256":"<file hash>","location":"L2-L3","excerpt":"Every finite set is bounded.","scope":"target"}
+```
+
+Use `target`, `reference` or `excluded` for the scope. The excerpt must
+occur once in the specified lines. Unity compares the claim with the
+final plan. For a figure, set `nontext` to `true`. Give the location
+and description from the plan and an expert finding for the claim ID.
 
 ```sh
 python -m unity.publish prepare study.json prepared
@@ -987,6 +1023,18 @@ reported observations. Unity cannot authenticate their author.
  "items":[{"id":"e1","kind":"expert","status":"pass","reviewer":"reviewer-2",
            "reason":"The argument covers the listed claim and all assumptions."}]}
 ```
+
+To compare two versions of a statement, add a private reference item.
+
+```json
+{"id":"r1","kind":"review_pair","prompt":"Check the claim for natural numbers.","original":"n + 0 = n","changed":"n + 1 = n"}
+```
+
+Give the reviewer only the numbered `reviews-00001.json` file for the
+task. Keep the reference and plan private. Use each exact case ID in
+a `review` finding. Include the reviewer, reason and decision in
+`reviewer`, `reason` and `status`. The report shows missed changes,
+false rejections and missing decisions in `paired_reviews`.
 
 To test reviewer accuracy, include optional `review` items with an
 `expected` decision of `pass` or `fail` in the reference. Supply actual

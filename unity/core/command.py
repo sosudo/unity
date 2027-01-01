@@ -968,18 +968,15 @@ def create_worktree(owned, name, project_path, *, base, error):
     If the worktree or the branch exists, the function raises ValueError(error).
     It does not overwrite existing work. If base is empty, Git uses its default start point.
     """
-    path = owned.agent_worktree(project_path, name)
-    branch = owned.agent_branch(name)
-    if path.exists() or path.is_symlink() or owned._shared._git(
-        project_path, "show-ref", "--verify", "--quiet", "refs/heads/" + branch,
-    ).returncode == 0:
+    worker = owned._name(name)
+    if not owned._shared._request_path(project_path, worker).exists() and (
+            owned.agent_worktree(project_path, name).exists()
+            or owned.agent_worktree(project_path, name).is_symlink()
+            or owned._shared._git(project_path, "show-ref", "--verify", "--quiet",
+                                  "refs/heads/" + owned.agent_branch(name)).returncode == 0):
         raise ValueError(error)
-    owned._shared.ensure_git_excludes(project_path, (".worktrees", ".unity/"))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    owned._shared._git(project_path, "worktree", "add", "-b", branch, str(path), *([base] if base else []), check=True)
-    owned.link_runtime_state(path, project_path)
-    owned._shared.record_worktree(project_path, path)
-    return path
+    return owned._shared.create_worktree(worker, project_path, preserve_existing=True, base=base,
+                                         runtime_linker=owned.link_runtime_state)
 
 
 def role_view(owned, project_path, role, *, error):

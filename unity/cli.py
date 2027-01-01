@@ -28,8 +28,8 @@ from .library import (
     ensure_library, library_context, library_dir, library_subagents, removal_plan, restore_library, save_library,
 )
 from .orchestrator import (
-    _preamble, build_mcp, critic_result, dispatch, load_prompt, mark_done, mark_phase, read_finalized,
-    resume_point, review_identity, run_worktree_phase, stop_requested, toposort,
+    _preamble, build_mcp, critic_result, dispatch, load_prompt, mark_phase, read_finalized,
+    resume_point, review_identity, run_worktree_phase, stop_requested,
     verify_evidence, verify_inputs, verify_properties,
 )
 from .worktree import complete_worktrees, ensure_git_excludes
@@ -303,6 +303,8 @@ async def _run(pipeline, continue_, targets=None):
     finally:
         artifacts._atomic_write(record, json.dumps({"command": pipeline, "outcome": outcome}).encode())
         measure.record_terminal(pipeline, outcome)
+        if outcome == "accepted":
+            (record.parent / f"{pipeline}-transition.json").unlink(missing_ok=True)
 
 
 def _requirements(paths, creating, targets):
@@ -361,6 +363,10 @@ async def _run_reviewed(pipeline, continue_, targets):
     (paths.unity / "stop-requested").unlink(missing_ok=True)  # stale safe-stop flag
     roster = load_roster(paths.agents_yaml)
     mcp = build_mcp(paths)
+    transition = paths.unity / f"{pipeline}-transition.json"
+    for command in ("create", "verify"):
+        if (command != pipeline or not continue_) and os.path.lexists(paths.unity / f"{command}-transition.json"):
+            raise ValueError(f"Continue the interrupted {command} publication before starting a new run.")
     resume = resume_point(paths, pipeline, continue_)
     if creating:
         _order = ["preparation", "architect", "exploration", "creation", "chunking", "recreation",
@@ -378,7 +384,7 @@ async def _run_reviewed(pipeline, continue_, targets):
     receipt = paths.unity / f"{pipeline}-approval.json"
     scope = paths.unity / f"{pipeline}-input.json"
     diagnostics = paths.unity / "verify-diagnostics.json"
-    if continue_ and (scope.exists() or resume):
+    if continue_ and (scope.exists() or resume or transition.exists()):
         saved = validation._record(scope)
         if not isinstance(saved.get("inputs"), dict) or "requirements" not in saved:
             raise ValueError(f"{pipeline} requires the original requirements. Start a fresh run.")
@@ -388,6 +394,14 @@ async def _run_reviewed(pipeline, continue_, targets):
         targets = targets or "All"
         saved = _requirements(paths, creating, targets)
         artifacts._atomic_write(scope, json.dumps(saved).encode())
+
+    publication = None
+    if continue_ and os.path.lexists(transition):
+        if any(saved.get(k) != v for k, v in _requirements(paths, creating, targets).items()):
+            raise ValueError("The original requirements changed during publication.")
+        publication = reviewed.recover_review(paths, pipeline)
+        resume = "retrospective" if publication == "done" else publication
+        saved = validation._record(scope)
 
     if not creating and not _do("semiformalization") and not saved.get("properties"):
         raise ValueError("Verify requires the original property list. Start a fresh run.")
@@ -439,7 +453,9 @@ async def _run_reviewed(pipeline, continue_, targets):
                 raise ValueError("Create requires a specification")
             revising = False
             saved["specification"] = text
-            artifacts._atomic_write(scope, json.dumps(saved).encode())
+            phase = validation._record(paths.unity / "state.json")["phase"]
+            next_phase = "rechunking" if phase == "recreation" else "chunking"
+            reviewed._publish_review(paths, pipeline, next_phase, {scope.name: json.dumps(saved)})
         _check_inputs()
 
     async def _plan(phase, task, *, specification=False):
@@ -453,12 +469,18 @@ async def _run_reviewed(pipeline, continue_, targets):
         await _run_phase(dispatch, [roster.primary], roster, prompt, task, root, mcp, publish=output)
         if specification:
             return
-        toposort(paths)
-        if not creating:
+        graph = validation._record(paths.unity / "dag.json")
+        graph["layers"] = reviewed.graph_layers(graph)
+        record = reviewed.graph_record(paths, pipeline, graph, fresh=phase != "rechunking")
+        changes = {"dag.json": json.dumps(graph, indent=2),
+                   f"{pipeline}-graph.json": validation._encode(record).decode()}
+        if creating:
+            changes["finalized.json"] = json.dumps({"finalized": True})
+        else:
             saved["properties"] = verify_properties(paths, saved["inputs"]["files"], saved.get("properties"),
                                                     targets=targets)
-            artifacts._atomic_write(scope, json.dumps(saved).encode())
-        reviewed.start_graph(paths, pipeline, fresh=phase != "rechunking")
+            changes[scope.name] = json.dumps(saved)
+        reviewed._publish_review(paths, pipeline, "formalizing" if creating else "exploration", changes)
 
     if resume is None:
         if continue_:
@@ -506,15 +528,17 @@ async def _run_reviewed(pipeline, continue_, targets):
         while (not approved) and (i < max_attempts) and not stop_requested(root):
             if creating:
                 if not finalized:
-                    await _plan("recreation", "Revise .unity/source/SPEC.md to address the reported issues.",
-                                specification=True)
+                    if publication != "rechunking" or i:
+                        await _plan("recreation", "Revise .unity/source/SPEC.md to address the reported issues.",
+                                    specification=True)
                     await _plan("rechunking", "Update .unity/dag.json for the revised specification.")
-                (paths.unity / "finalized.json").write_text(json.dumps({"finalized": True}))
+                artifacts._atomic_write(paths.unity / "finalized.json", json.dumps({"finalized": True}).encode())
                 await _run_phase(run_worktree_phase, roster, paths, mcp, load_prompt("create/FORMALIZING"), "Formalize")
             else:
                 await _run_phase(run_worktree_phase, roster, paths, mcp, load_prompt("verify/VERIFYING"), "Verify")
             reviewed.graph_progress(paths, pipeline)
-            (paths.unity / "critic.json").write_text(json.dumps({"approved": False, "verdict": "stalled"}))
+            artifacts._atomic_write(paths.unity / "critic.json", json.dumps(
+                {"approved": False, "verdict": "stalled"}).encode())
             await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/CRITIC"),
                            "Review the project. Write remaining issues to .unity/CRITIC.md. "
                            "Write the decision and all required evidence to .unity/critic.json. "
@@ -542,10 +566,11 @@ async def _run_reviewed(pipeline, continue_, targets):
 
     with trial.observe("verification"):
         reviewed.graph_progress(paths, pipeline, require_dependencies=True)
+        revision = reviewed._graph_head(paths, {})
         identity = review_identity(paths, pipeline, decision)
         if resume == "retrospective":
-            previous = json.loads(receipt.read_bytes())
-            if not isinstance(previous, dict) or previous.get("identity") != identity:
+            previous = validation._record(receipt)
+            if previous.get("identity") != identity:
                 raise ValueError("The original review no longer matches this project")
         with trial.observe("build"):
             lake.build(root)
@@ -558,15 +583,19 @@ async def _run_reviewed(pipeline, continue_, targets):
             reviewed.require_verify_levels(evidence, report["levels"])
         _check_inputs()
         _check_stop()
-        if review_identity(paths, pipeline, critic_result(paths)) != identity:
+        history = report["history"] = reviewed.completed_graph(paths, pipeline)
+        if resume == "retrospective" and previous.get("history") != history:
+            raise ValueError("The original review no longer matches the merged tasks.")
+        if (review_identity(paths, pipeline, critic_result(paths)) != identity
+                or revision != (history["branch"], history["head"])):
             raise ValueError("The project changed during the final checks")
     report_bytes = json.dumps(report, indent=2).encode()
-    artifacts._atomic_write(receipt, report_bytes)
-    await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/RETROSPECTIVE"),
-                   "Distill lessons from this run into the library.",
-                   root, mcp)
-    reviewed.graph_progress(paths, pipeline, require_dependencies=True)
-    if receipt.read_bytes() != report_bytes or review_identity(paths, pipeline, critic_result(paths)) != identity:
+    if publication != "done":
+        reviewed._publish_review(paths, pipeline, "retrospective", {receipt.name: report_bytes.decode()})
+        await _run_phase(dispatch, [roster.primary], roster, load_prompt(f"{pipeline}/RETROSPECTIVE"),
+                         "Distill lessons from this run into the library.", root, mcp)
+    if (validation._read(receipt) != report_bytes or review_identity(paths, pipeline, critic_result(paths)) != identity
+            or reviewed.completed_graph(paths, pipeline) != history):
         raise ValueError("The project changed during the retrospective")
     if not creating:
         for key, entry in evidence.items():
@@ -574,7 +603,11 @@ async def _run_reviewed(pipeline, continue_, targets):
             click.echo(f"{key}  {entry['kind']}  (critic review)  {record['level'] or ''}  {record['scope']}")
         click.echo("The critic assesses the semantics. Unity did not execute the supplied program.")
         click.echo(f"Verify evidence in {receipt}")
-    mark_done(paths, pipeline)
+    if publication == "done":
+        if reviewed.recover_review(paths, pipeline, checked=True) != "done":
+            raise ValueError("The completion record is missing.")
+    else:
+        reviewed._publish_review(paths, pipeline, "done", {})
 
 
 _AGENT_SYSTEM = """You are the primary agent of this Unity project, in an interactive session with the user.

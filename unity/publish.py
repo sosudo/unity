@@ -136,9 +136,9 @@ def _profiles(spec, base, root, libraries):
     return rows
 
 
-def _prepare_task(spec, item, base, output, libraries):
+def _prepare_task(spec, item, base, output, libraries, reviews):
     """Read one project. Do not start a worker or execute a reference."""
-    from .benchmark import requirements
+    from .benchmark import requirements, review_cases
 
     command = spec["command"]
     root, path = [(base / item[k]).resolve() for k in ("project", "reference")]
@@ -148,6 +148,9 @@ def _prepare_task(spec, item, base, output, libraries):
     raw = validation._read(path)
     reference = json.loads(raw, object_pairs_hook=validation._object)
     required = requirements(command, reference)
+    # Do not disclose the pair identifiers, order, answers or other reference items.
+    cases = [case for row in reference["items"] if row["kind"] == "review_pair" for case in review_cases(row)]
+    reviews.append(sorted(cases, key=lambda case: case["id"]))
     initial = validation.snapshot(root, command)
     if initial["revision"] != reference["revision"] or initial.get("bump"):
         raise ValueError("Use the initial project revision before migration")
@@ -203,7 +206,8 @@ def prepare(spec_path, output):
             raise ValueError("The learning comparison requires two different libraries.")
     elif "learned_library" in spec:
         raise ValueError("Use learned_library only for a learning comparison.")
-    tasks = [_prepare_task(spec, t, spec_path.parent, output, libraries) for t in spec["tasks"]]
+    reviews = []
+    tasks = [_prepare_task(spec, t, spec_path.parent, output, libraries, reviews) for t in spec["tasks"]]
     plan = dict(schema=2, **{k: spec[k] for k in ("study", "command", "conditions", "trials", "seed")},
                 provider_comparison=spec.get("provider_comparison", False), **allowance,
                 tasks=tasks, order=[list(s) for s in slots], unity=measure._implementation(), checker_sha256=_checker_id())
@@ -218,6 +222,10 @@ def prepare(spec_path, output):
         if validation._tree(output / label) != hashes[label]:
             raise ValueError("A library changed during study preparation.")
     (output / "plan.json").write_bytes(validation._encode(plan) + b"\n")
+    for i, cases in enumerate(reviews, 1):
+        if cases:
+            material = dict(reference_sha256=tasks[i-1]["reference_sha256"], items=cases)
+            (output / f"reviews-{i:05}.json").write_bytes(validation._encode(material) + b"\n")
     for i, slot in enumerate(slots, 1):
         labels = dict(zip(_LABELS, [spec["study"], *slot], strict=True), plan_sha256=plan["sha256"])
         if "comparison" in plan:
@@ -674,9 +682,10 @@ def _verify_record(plan, record):
         raise ValueError("The timing method changed")
 
 
-def _study_summary(group, planned_reviews):
+def _study_summary(group, planned_reviews, pairs=0, claims=0):
     """Include failed runs in the cost. Report missing reviewer decisions separately."""
     correct = Counter()
+    decisions = Counter()
     theorems = 0
     for row in group:
         if not row:
@@ -686,12 +695,28 @@ def _study_summary(group, planned_reviews):
                 theorems += 1
             if item["kind"] == "review" and item["actual"] != "unknown":
                 correct[item["expected"], item["actual"]] += 1
+            if item["kind"] == "review_pair":
+                for key in ("original", "changed"):
+                    decisions[key, item[key]] += 1
+            if item["kind"] == "claim":
+                decisions["claim", item["status"]] += 1
     costs = [measure._cost(r["cost_usd"]) if r else None for r in group]
     complete = all(_confirmed(r) is not None for r in group) and None not in costs
     per_theorem = str(sum(map(Decimal, costs)) / theorems) if complete and theorems else None
     good = correct["pass", "pass"] + correct["pass", "fail"]
     bad = correct["fail", "pass"] + correct["fail", "fail"]
-    return dict(confirmed_theorems=theorems, cost_per_theorem_usd=per_theorem,
+    extra = {}
+    if pairs:
+        known = sum(decisions[key, s] for key in ("original", "changed") for s in ("pass", "fail"))
+        extra["paired_reviews"] = dict(planned_pairs=pairs, detected=decisions["changed", "fail"],
+                                       missed_changes=decisions["changed", "pass"],
+                                       false_rejections=decisions["original", "fail"],
+                                       accepted_originals=decisions["original", "pass"],
+                                       missing_decisions=2*pairs-known)
+    if claims:
+        passed, failed = decisions["claim", "pass"], decisions["claim", "fail"]
+        extra["claims"] = dict(planned=claims, passed=passed, failed=failed, unknown=claims-passed-failed)
+    return dict(confirmed_theorems=theorems, cost_per_theorem_usd=per_theorem, **extra,
                 reviewers=dict(valid=good, invalid=bad, unknown=planned_reviews-good-bad,
                                detected=correct["fail", "fail"], false_rejections=correct["pass", "fail"],
                                detection_rate=correct["fail", "fail"] / bad if bad else None,
@@ -887,8 +912,9 @@ def _compare(plan, records, *, analysis):
                               bounds=[values[1]/count, (values[1]+values[None])/count],
                               outcomes=dict(Counter(r["outcome"] for r in group if r)))
         if prepared:
-            reviews = sum(item["kind"] == "review" for task in plan["tasks"] for item in task["requirements"])
-            summary[label].update(_study_summary(group, reviews * trials))
+            kinds = Counter(item["kind"] for task in plan["tasks"] for item in task["requirements"])
+            summary[label].update(_study_summary(group, kinds["review"] * trials, kinds["review_pair"] * trials,
+                                                 kinds["claim"] * trials))
         if analysis:
             summary[label]["analysis"] = _analysis_group(group, extra, timings, trials, measurements)
     metrics = (*_PRIMARY, *extra)

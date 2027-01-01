@@ -45,7 +45,7 @@ from .core import representation as _representation_core
 from .core import runtime as _runtime_core
 from .core import schedule
 from .core import spawn as _spawn_core
-from .core import spec, trial, validation, workspace
+from .core import integration, spec, trial, validation, workspace
 from .core import state as _state_core
 from .core import workflow as _workflow_core
 from .core.command import (
@@ -997,6 +997,117 @@ class DependencyError(ValueError):
     """A dependency/configuration task needs intervention before continuing."""
 
 
+class _UncertainSetup(ValueError):
+    """Keep the checkout intact when a saved preparation step no longer matches."""
+
+
+class _Preparation:
+    """Identify each file that the controller can change before it publishes the first plan."""
+
+    active = ContextVar("bump_preparation", default=None)
+    setup = ".unity/bump/setup.json"
+    history = ".unity/bump/dependency-resolution.json"
+
+    def __init__(self, root, migration):
+        self.root = root
+        self.path = root / ".unity/bump/preparation.json"
+        self.request = spec.digest(migration)
+        self.saved = validation._record(self.path) if os.path.lexists(self.path) else {}
+        if os.path.lexists(self.path) and (self.saved.get("request") != self.request or self.saved.get("sha256") !=
+                           spec.digest({k: v for k, v in self.saved.items() if k != "sha256"})):
+            raise _UncertainSetup("The saved Bump preparation record changed")
+        if self.saved.get("unconfirmed"):
+            raise _UncertainSetup("Lake changed the manifest without a confirmed dependency receipt")
+
+    @staticmethod
+    def branch(root, request):
+        """Check that the migration still owns the current branch."""
+        branch = integration._branch(root)
+        if ((request.get("preparation") == 1 or request.get("initial_request"))
+                and branch != "refs/heads/unity/" + request["run_id"]):
+            raise _UncertainSetup("The Bump target branch changed")
+        return branch
+
+    def files(self):
+        """Reject redirected inputs. Record absence separately from empty contents."""
+        return {name: validation._digest(validation._read(self.root / name))
+                for name in (*bump_setup._CONFIG, self.setup, self.history) if os.path.lexists(self.root / name)}
+
+    def check(self, *, missing_setup=False):
+        """Accept only the inputs before or after one recorded atomic write."""
+        current = self.files()
+        if self.saved:
+            expected = dict(self.saved["files"])
+            if missing_setup:
+                expected.pop(self.setup, None)
+            if current != expected and current != expected | self.saved.get("write", {}):
+                raise _UncertainSetup("The Bump preparation files changed. Keep the checkout for inspection.")
+        return current
+
+    def verify_initial(self, migration, setup, *, publishing):
+        """Check the request, receipt and index before the workflow takes ownership."""
+        self.branch(self.root, migration)
+        if (not self.saved and setup and migration.get("preparation") == 1
+                or integration._git(self.root, "rev-parse", "HEAD") != migration["original_commit"]
+                or integration._git(self.root, "diff", "--cached", "--name-only")):
+            raise _UncertainSetup("The initial Bump configuration, checkout or index changed")
+        self.check(missing_setup=setup is None)
+        if setup is not None and setup.get("phase") != "preparing":
+            if (setup.get("phase") not in ("ready", "blocked")
+                    or setup.get("config_hashes") != bump_setup._config_hashes(self.root)
+                    or setup != validation._record(self.root / self.setup)):
+                raise _UncertainSetup("The initial Bump setup changed before publication")
+        elif publishing:
+            raise _UncertainSetup("The initial Bump setup is incomplete")
+        if publishing or not setup or setup.get("phase") == "preparing":
+            changed = integration._git(self.root, "diff", "--name-only", "-z").split("\0")
+            if set(changed) - {"", *bump_setup._CONFIG}:
+                raise _UncertainSetup("Project files changed during Bump preparation")
+
+    def save(self, files, **fields):
+        """Save the exact inputs before the next operation."""
+        if (validation._record(self.path) if os.path.lexists(self.path) else {}) != self.saved:
+            raise _UncertainSetup("The Bump preparation record changed during setup")
+        row = dict(request=self.request, files=files, **fields)
+        row["sha256"] = spec.digest(row)
+        bump_setup._json(self.path, row)
+        self.saved = row
+
+    def write(self, path, data, action, **fields):
+        """Record the expected result before replacing one file."""
+        name = str(path.relative_to(self.root))
+        files = self.check()
+        after = {name: validation._digest(data)}
+        self.save(files, write=after, **fields)
+        action()
+        if self.files() != files | after:
+            raise _UncertainSetup("Bump could not verify a preparation write")
+
+    def publish(self, record):
+        """Publish an exact configuration receipt."""
+        path = self.root / self.setup
+        data = (json.dumps(record, sort_keys=True, indent=2) + "\n").encode()
+        fields = {"receipt": deepcopy(record)} if record["phase"] in ("ready", "blocked") else {}
+        self.write(path, data, lambda: bump_setup._json(path, record), **fields)
+
+    def resolution(self):
+        """Reuse a finished update only while its files and exact receipt still match."""
+        files = self.check()
+        if self.saved.get("resolved"):
+            if files != self.saved["files"] | self.saved["write"]:
+                raise _UncertainSetup("The Bump dependency receipt was not published")
+            return validation._record(self.root / self.history)
+
+    def lake_result(self):
+        """Only the manifest may change during Lake update."""
+        current = self.files()
+        allowed = self.saved["files"] | self.saved.get("write", {})
+        if {k: v for k, v in current.items() if k != "lake-manifest.json"} != {
+                k: v for k, v in allowed.items() if k != "lake-manifest.json"}:
+            raise _UncertainSetup("Lake update changed other Bump preparation files")
+        self.save(current, unconfirmed=True)
+
+
 class Dependencies:
     """Resolve Bump dependencies and coordinate changes to dependent projects. Use the build lock
 during configuration changes."""
@@ -1248,7 +1359,11 @@ during configuration changes."""
             start, end, content = replacements[0]
             source = source[:start] + content + source[end:]
             tomllib.loads(source)
-        self.artifacts._atomic_write(config, source.encode())
+        data = source.encode()
+        if progress := _Preparation.active.get():
+            progress.write(config, data, lambda: self.artifacts._atomic_write(config, data))
+        else:
+            self.artifacts._atomic_write(config, data)
 
     def _check_pins(self, manifest: 'dict', pins: 'dict[str, str]') -> 'None':
         rows = {row["name"]: row for row in manifest["packages"]}
@@ -1305,7 +1420,12 @@ during configuration changes."""
             # Dependency resolution must not restart under a newer compiler or
             # trigger an implicit global toolchain installation behind Bump's back.
             command = ["lake", "--keep-toolchain", *lake_args, "update"]
+            progress = _Preparation.active.get()
+            if progress:
+                progress.check()
             result = self._run(root, command, task_id="migration-dependencies")
+            if progress:
+                progress.lake_result()
             receipt.update(command=command, returncode=result.returncode)
             log = self.artifacts.store_text(root / ".unity" / "artifacts", result.stdout + "\n" + result.stderr,
                                        kind="bump_dependency_update", producer="Unity")
@@ -1331,7 +1451,11 @@ during configuration changes."""
                                       "changed": sorted(name for name in new.keys() & old.keys() if new[name] != old[name])}
                 receipt["status"] = "resolved"
             history = root / ".unity" / "bump" / "dependency-resolution.json"
-            self._write_json(history, receipt)
+            if progress:
+                data = (json.dumps(receipt, sort_keys=True, indent=2) + "\n").encode()
+                progress.write(history, data, lambda: self._write_json(history, receipt), resolved=True)
+            else:
+                self._write_json(history, receipt)
         return receipt
 
     def dependency_task(self, registry: 'dict', name: 'str', repository: 'str', revision: 'str', version: 'str', *, parent_id=None) -> 'dict':
@@ -3765,6 +3889,21 @@ dependencies."""
         for directory in (paths.forum, paths.logs, paths.artifacts, paths.unity / "bump"):
             directory.mkdir(parents=True, exist_ok=True)
         previous = self.read_setup(paths) if (paths.unity / "bump" / "setup.json").is_file() else {}
+        migration_path = paths.unity / "bump/migration.json"
+        progress = None
+        if (migration_path.is_file() and not paths.unity.is_symlink()
+                and not (paths.forum / bump_tasks.STATE_FILE).exists()):
+            migration = validation._record(migration_path)
+            if migration.get("target_root") == str(root):
+                progress = _Preparation(root, migration)
+                if previous.get("phase") != "preparing":
+                    progress.save(progress.check(missing_setup=not previous))
+                elif progress.saved.get("receipt", {}).get("phase") in ("ready", "blocked"):
+                    with self.configuration_transaction(root):
+                        receipt = progress.saved["receipt"]
+                        progress.publish(receipt)
+                        return receipt
+        resolution = progress.resolution() if progress and resolve else None
         setup = {"schema": self.SCHEMA, "phase": "preparing", "target_version": version, "dependency_pins": dict(pins),
                  "project_scope": project_scope, "modules": list(modules), "lake_args": list(lake_args),
                  "configuration_revision": previous.get("configuration_revision", 0) + 1,
@@ -3775,14 +3914,32 @@ dependencies."""
                 toolchain = root / "lean-toolchain"
                 if toolchain.is_symlink():
                     raise ValueError("lean-toolchain must be a regular project file")
-                toolchain.write_text(version + "\n")
+                if progress:
+                    progress.check()
+                    if not resolution:
+                        data = (version + "\n").encode()
+                        progress.write(toolchain, data, lambda: artifacts._atomic_write(toolchain, data))
+                else:
+                    toolchain.write_text(version + "\n")
                 setup["toolchain"] = self.verify_toolchain(root, version)
                 # Authoritative jobs resolve their exact Lean/Lake binaries from
                 # this receipt rather than an unrelated PATH proxy or installation.
-                self._json(paths.unity / "bump" / "setup.json", setup)
+                if progress:
+                    if resolution:
+                        if previous.get("toolchain") != setup["toolchain"]:
+                            raise _UncertainSetup("The compiler changed after the Bump dependency check")
+                    else:
+                        progress.publish(setup)
+                else:
+                    self._json(paths.unity / "bump" / "setup.json", setup)
                 step = "dependencies"
                 if resolve:
-                    setup["dependencies"] = self.bump_dependencies.resolve_dependencies(root, version, pins, lake_args=lake_args)
+                    token = _Preparation.active.set(progress)
+                    try:
+                        setup["dependencies"] = resolution or self.bump_dependencies.resolve_dependencies(
+                            root, version, pins, lake_args=lake_args)
+                    finally:
+                        _Preparation.active.reset(token)
                     if setup["dependencies"]["status"] != "resolved":
                         raise ValueError(setup["dependencies"]["reason"])
                 # Bump's build lock is reentrant on this controller thread. Keep
@@ -3790,7 +3947,7 @@ dependencies."""
                 step = "scope"
                 setup["scope"] = self.discover_scope(root, modules=modules, project_scope=project_scope, lake_args=lake_args)
                 setup["phase"] = "ready"
-        except self.bump_jobs.JobCancelled:
+        except (self.bump_jobs.JobCancelled, _UncertainSetup):
             raise
         except (ValueError, OSError, json.JSONDecodeError) as exc:
             setup["phase"] = "blocked"
@@ -3798,7 +3955,10 @@ dependencies."""
                 "status": "pending" if step != "toolchain" else "blocked", "step": step,
                 "reason": str(exc)[:2000], "retryable": step != "toolchain"})
         setup["config_hashes"] = self._config_hashes(root)
-        self._json(paths.unity / "bump" / "setup.json", setup)
+        if progress:
+            progress.publish(setup)
+        else:
+            self._json(paths.unity / "bump" / "setup.json", setup)
         return setup
 
     def read_setup(self, paths: 'Paths') -> 'dict':
@@ -3946,6 +4106,7 @@ dependencies."""
         if target.parent.exists() or self._git(source, "for-each-ref", "refs/heads/unity/" + identity["run_id"]):
             raise ValueError("Bump workspace already exists")
         migration = {**identity, "target_root": str(target), "original_commit": head, "target_version": version,
+                     "preparation": 1,
                      "dependency_pins": dict(pins), "project_scope": project_scope, "modules": list(modules),
                      "lake_args": self.bump_dependencies.checked_lake_args(lake_args)}
         if required_checks:
@@ -3958,7 +4119,9 @@ dependencies."""
         self._json(active, pointer)
         self._json(source_paths.unity / "state.json", {"command": "bump", "phase": "preparing"})
         pointer = self._prepare_workspace(source_paths, pointer)
-        self.prepare_environment(target, version, pins, modules=modules, project_scope=project_scope, lake_args=lake_args)
+        setup = self.prepare_environment(target, version, pins, modules=modules, project_scope=project_scope, lake_args=lake_args)
+        self._check_target(source, target, migration)
+        _Preparation(target, migration).verify_initial(migration, setup, publishing=True)
         self._publish(active, pointer, {**pointer, "status": "ready"})
         return self._paths(target)
 
@@ -4003,14 +4166,20 @@ dependencies."""
         # Earlier versions wrote ready before the first setup record. Repeat
         # unfinished preparation only before the workflow takes ownership.
         started = (paths.forum / bump_tasks.STATE_FILE).exists()
+        if started and migration.get("preparation") == 1:
+            _Preparation.branch(target, migration)
         setup = self.read_setup(paths) if started or receipt.exists() else None
         if not started and setup is not None and "migration_sha256" in pointer:
             fields = ("target_version", "dependency_pins", "project_scope", "modules", "lake_args")
             if any(setup.get(key) != migration[key] for key in fields):
                 raise ValueError("Bump setup differs from the original migration request")
         prepare = not started and (setup is None or setup.get("phase") == "preparing")
-        if prepare:
+        if not started and "migration_sha256" in pointer:
             self._check_target(source, target, migration)
+            _Preparation(target, migration).verify_initial(migration, setup, publishing=False)
+        if prepare:
+            if "migration_sha256" not in pointer:
+                self._check_target(source, target, migration)
             if "migration_sha256" in pointer:
                 # Only the toolchain write can precede the first setup receipt.
                 toolchain = target / "lean-toolchain"
@@ -4027,10 +4196,13 @@ dependencies."""
         if not pending and "UNITY_WEB_ARGS" not in os.environ:
             (paths.unity / "stop-requested").unlink(missing_ok=True)
         if prepare:
-            self.prepare_environment(target, migration["target_version"], migration["dependency_pins"],
+            setup = self.prepare_environment(target, migration["target_version"], migration["dependency_pins"],
                                      modules=migration["modules"], project_scope=migration["project_scope"],
                                      lake_args=migration["lake_args"])
         if pointer["status"] == "preparing":
+            if not started:
+                self._check_target(source, target, migration)
+                _Preparation(target, migration).verify_initial(migration, setup, publishing=True)
             self._publish(pointer_path, pointer, {**pointer, "status": "ready"})
         return paths
 
@@ -4239,7 +4411,7 @@ class Tasks:
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
     def initialize(self, forum_dir: 'Path', root: 'Path', *, run_id: 'str', base_sha: 'str',
-                   version: 'str', config: 'dict | None' = None, setup=None, head=None) -> 'dict':
+                   version: 'str', config: 'dict | None' = None, setup=None, head=None, initial_request=None) -> 'dict':
         forum_dir = Path(forum_dir)
         forum_dir.mkdir(parents=True, exist_ok=True)
         with (forum_dir / "bump-workflow.lock").open("a+") as handle:
@@ -4259,6 +4431,8 @@ class Tasks:
             if setup is not None:
                 # Publish the setup and the initial workflow revision together.
                 state.update(setup=setup, main_sha=head, revision=1, updated_at=self.now())
+            if initial_request:
+                state["initial_request"] = initial_request
             self._write(forum_dir, state)
             return deepcopy(state)
 
@@ -7517,61 +7691,132 @@ class Controller:
                     state["config_requests"][key]["status"] = "scheduled"
         return bool(requests)
 
-    def commit_setup(self, setup):
-        """Checkpoint only controller-owned configuration/vendor edits."""
+    def _setup_files(self, setup):
+        """Limit staging to exact configuration inputs and verified dependency exports."""
+        root = self.paths.project_root
+        files = {key: validation._digest(validation._read(root / key))
+                 for key in bump_workflow.CONFIG_FILES if os.path.lexists(root / key)}
+        if files != setup.get("config_hashes", files):
+            raise _UncertainSetup("The saved configuration changed before the Bump commit")
+        paths = sorted(files)
+        if "config_hashes" not in setup:
+            if paths and integration._git(root, "status", "--porcelain", "--", *paths):
+                raise _UncertainSetup("Cannot identify the Bump configuration edits")
+            paths = []
+        registry = bump_recursive._registry_path(self.paths)
+        if os.path.lexists(registry):
+            for task in validation._record(registry)["tasks"].values():
+                for key, record in task.get("integrations", {}).items():
+                    if json.loads(key) == [str(root), record["name"]]:
+                        bump_dependencies.validate_vendor_publication(root, record)
+                        paths.append(record["path"])
+        return sorted(set(paths))
 
-        paths = [name for name in bump_workflow.CONFIG_FILES if (self.paths.project_root / name).exists()]
-        if (self.paths.project_root / "vendor").exists():
-            paths.append("vendor")
-        if paths:
-            bump_workflow.git(self.paths.project_root, "add", "--", *paths)
-        staged = bump_workflow.git(self.paths.project_root, "diff", "--cached", "--name-only")
-        before = self.state()["main_sha"]
-        if staged:
-            bump_workflow.write_json(self.paths.forum / "setup-integration.json", {
-                "before": before, "tree": bump_workflow.git(self.paths.project_root, "write-tree"), "setup": setup})
-            bump_workflow.git(self.paths.project_root, "-c", "user.name=Unity", "-c", "user.email=unity@localhost",
-                "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "commit", "-m",
-                "Bump: resolve target toolchain and dependency configuration")
-        head = bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
-        with bump_tasks.transaction(self.paths.forum) as state:
-            state["main_sha"] = head
-            state["setup"] = setup
-            state["dependencies"] = setup.get("dependencies", {})
-            state["config"]["scope"] = setup.get("scope", {})
-            if head != before:
-                state["config"]["revision"] += 1
-                state["events"].append({"kind": "configuration", "before": before, "after": head,
-                                        "reason": "Target toolchain/dependency preparation"})
-        bump_workflow.write_json(self.paths.unity / "bump" / "setup.json", setup)
-        bump_workflow.write_json(self.paths.forum / "setup-integration.json", {"status": "complete", "after": head})
+    def commit_setup(self, setup):
+        """Record the exact request before staging any configuration file."""
+        root = self.paths.project_root
+        state = self.state()
+        path = self.paths.forum / "setup-integration.json"
+        if os.path.lexists(path) and validation._record(path).get("status") != "complete":
+            raise _UncertainSetup("Recover the pending Bump configuration before another commit")
+        if (integration._git(root, "rev-parse", "HEAD") != state["main_sha"]
+                or integration._git(root, "diff", "--cached", "--name-only")):
+            raise _UncertainSetup("The Bump branch or index changed before configuration staging")
+        receipt = self.paths.unity / "bump/setup.json"
+        journal = dict(status="staging", run_id=state["run_id"], root=str(root), branch=_Preparation.branch(root, state),
+                       before=state["main_sha"], setup=setup, paths=self._setup_files(setup),
+                       previous=spec.digest(state.get("setup")), revision=state["config"]["revision"],
+                       receipt=spec.digest(validation._record(receipt)) if os.path.lexists(receipt) else None)
+        journal["sha256"] = spec.digest(journal)
+        bump_workflow.write_json(path, journal)
+        self._finish_setup(path, journal)
+
+    def _finish_setup(self, path, journal):
+        """Commit the recorded tree once. Do not include later edits to the index."""
+        root = self.paths.project_root
+        receipt = self.paths.unity / "bump/setup.json"
+        before, setup = journal["before"], journal["setup"]
+        state = self.state()
+        head = integration._git(root, "rev-parse", "HEAD")
+        if "status" in journal:
+            if (journal.get("sha256") != spec.digest({k: v for k, v in journal.items() if k != "sha256"})
+                    or journal["run_id"] != state["run_id"] or journal["root"] != str(root)
+                    or journal["branch"] != _Preparation.branch(root, state)
+                    or head not in (before, journal.get("after")) or state["main_sha"] not in (before, head)
+                    or self._setup_files(setup) != journal["paths"]
+                    or (spec.digest(validation._record(receipt)) if os.path.lexists(receipt) else None)
+                    not in (journal["receipt"], spec.digest(setup))):
+                raise _UncertainSetup("The Bump configuration journal no longer matches the project")
+            applied = (head == journal.get("after") and state["main_sha"] == head and state.get("setup") == setup
+                       and state.get("dependencies") == setup.get("dependencies", {})
+                       and state["config"]["scope"] == setup.get("scope", {})
+                       and state["config"]["revision"] == journal["revision"] + (head != before))
+            if not applied and (state["main_sha"] != before or state["config"]["revision"] != journal["revision"]
+                                or spec.digest(state.get("setup")) != journal["previous"]):
+                raise _UncertainSetup("Configuration journal conflicts with Bump state")
+            if journal["status"] == "staging":
+                paths = journal["paths"]
+                staged = integration._git(root, "diff", "--cached", "--no-renames", "--name-only", "-z").split("\0")
+                if any(name and not any(name == k or name.startswith(k + "/") for k in paths) for name in staged):
+                    raise _UncertainSetup("The Bump index contains other staged files")
+                if staged != [""] and integration._git(root, "diff", "--name-only", "--", *filter(None, staged)):
+                    raise _UncertainSetup("The Bump index contains separate staged edits")
+                if paths:
+                    bump_workflow.git(root, "add", "--", *paths)
+                tree = bump_workflow.git(root, "write-tree")
+                changed = integration._git(root, "diff", "--no-renames", "--name-only", "-z", before, tree).split("\0")
+                if (any(name and not any(name == k or name.startswith(k + "/") for k in paths) for name in changed)
+                        or self._setup_files(setup) != paths):
+                    raise _UncertainSetup("Unexpected changes in the Bump configuration tree")
+                after = before if changed == [""] else bump_workflow.git(
+                    root, "-c", "user.name=Unity", "-c", "user.email=unity@localhost", "commit-tree", tree,
+                    "-p", before, "-m", "Bump: resolve target toolchain and dependency configuration")
+                journal = dict(journal, status="prepared", tree=tree, after=after)
+                del journal["sha256"]
+                journal["sha256"] = spec.digest(journal)
+                bump_workflow.write_json(path, journal)
+            if (journal["status"] != "prepared" or validation._record(path) != journal
+                    or integration._branch(root) != journal["branch"]
+                    or self.state() != state
+                    or bump_workflow.git(root, "write-tree") != journal["tree"]):
+                raise _UncertainSetup("The Bump configuration index or branch changed")
+            if head == before and head != journal["after"]:
+                bump_workflow.git(root, "update-ref", journal["branch"], journal["after"], before)
+                head = journal["after"]
+        elif head == before:
+            # Earlier versions wrote a tree after staging. Keep those exact inputs.
+            if (set(journal) != {"before", "tree", "setup"}
+                    or bump_workflow.git(root, "write-tree") != journal["tree"]):
+                raise _UncertainSetup("Cannot confirm the earlier Bump configuration index")
+            raise _UncertainSetup("Inspect the earlier staged Bump configuration before continuation")
+        if (integration._git(root, "rev-parse", "HEAD") != head or state["main_sha"] not in {before, head}
+                or integration._git(root, "rev-parse", "HEAD^{tree}") != journal["tree"]
+                or head != before and integration._git(root, "show", "-s", "--format=%P", head) != before):
+            raise _UncertainSetup("Current main does not match the interrupted configuration checkpoint")
+        if state["main_sha"] != head or state.get("setup") != setup or "dependencies" not in state:
+            with bump_tasks.transaction(self.paths.forum) as current:
+                if (current["main_sha"] != before or "status" in journal and (
+                        current["config"]["revision"] != journal["revision"]
+                        or spec.digest(current.get("setup")) != journal["previous"])):
+                    raise _UncertainSetup("Configuration journal conflicts with Bump state")
+                current["main_sha"], current["setup"] = head, setup
+                current["dependencies"] = setup.get("dependencies", {})
+                current["config"]["scope"] = setup.get("scope", {})
+                if head != before:
+                    current["config"]["revision"] += 1
+                    current["events"].append({"kind": "configuration", "before": before, "after": head,
+                                              "reason": "Target toolchain/dependency preparation"})
+        bump_workflow.write_json(receipt, setup)
+        bump_workflow.write_json(path, {"status": "complete", "after": head})
 
     def recover_setup(self):
-
+        """Finish a saved configuration before the controller launches workers."""
         path = self.paths.forum / "setup-integration.json"
-        if not path.exists():
-            return
-        journal = json.loads(path.read_text())
-        if journal.get("status") == "complete":
-            return
-        with trial.observe("recovery"):
-            head = bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD")
-            if head == journal["before"]:
-                return
-            if (bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD^") != journal["before"]
-                    or bump_workflow.git(self.paths.project_root, "rev-parse", "HEAD^{tree}") != journal["tree"]):
-                raise ValueError("Current main does not match the interrupted configuration checkpoint")
-            setup = journal["setup"]
-            with bump_tasks.transaction(self.paths.forum) as state:
-                if state["main_sha"] not in {head, journal["before"]}:
-                    raise ValueError("Configuration journal conflicts with Bump state")
-                if state["main_sha"] != head:
-                    state["config"]["revision"] += 1
-                state["main_sha"], state["setup"] = head, setup
-                state["dependencies"] = setup.get("dependencies", {})
-                state["config"]["scope"] = setup.get("scope", {})
-            bump_workflow.write_json(self.paths.unity / "bump" / "setup.json", setup)
-            bump_workflow.write_json(path, {"status": "complete", "after": head})
+        if os.path.lexists(path):
+            journal = validation._record(path)
+            if journal.get("status") != "complete":
+                with trial.observe("recovery"):
+                    self._finish_setup(path, journal)
 
     async def prepare(self):
         """Dependencies finish first; recoverable setup failures become Forum work."""
@@ -8264,12 +8509,16 @@ worktrees."""
 
         assert_closed = bump_spawn.assert_closed
         setup = setup or bump_setup.read_setup(paths)
-        migration = json.loads((paths.unity / "bump" / "migration.json").read_text())
+        migration = validation._record(paths.unity / "bump" / "migration.json")
         existing = (paths.forum / bump_tasks.STATE_FILE).exists()
+        request = spec.digest(migration) if migration.get("preparation") == 1 else None
+        saved_checks = migration.get("required_checks", [])
         if not existing:
+            if request:
+                _Preparation(paths.project_root, migration).verify_initial(migration, setup, publishing=True)
             state = bump_tasks.initialize(paths.forum, paths.project_root, run_id=migration["run_id"],
                 base_sha=migration["original_commit"], version=migration["target_version"],
-                setup=setup, head=self.git(paths.project_root, "rev-parse", "HEAD"),
+                setup=setup, head=self.git(paths.project_root, "rev-parse", "HEAD"), initial_request=request,
                 config={"revision": 0, "scope": setup.get("scope", {}), "pins": migration.get("dependency_pins", {}),
                         "modules": migration.get("modules", []), "project_scope": migration.get("project_scope", "build"),
                         "lake_args": migration.get("lake_args", [])})
@@ -8278,6 +8527,25 @@ worktrees."""
             # The CLI/child controller has established closure without signaling any
             # saved PID. Only now may stopped attempts yield their writer leases.
             state = bump_tasks.load(paths.forum)
+            if request or state.get("initial_request"):
+                if (state.get("initial_request") != request or state["run_id"] != migration["run_id"]
+                        or state["root"] != str(paths.project_root) or state["base_sha"] != migration["original_commit"]
+                        or state["target_version"] != migration["target_version"]):
+                    raise _UncertainSetup("The initial Bump plan belongs to a different request")
+                _Preparation.branch(paths.project_root, migration)
+                if not (paths.forum / "setup-integration.json").exists():
+                    _Preparation(paths.project_root, migration).verify_initial(migration, setup, publishing=True)
+                    requests = [event for event in state["events"] if event["kind"] == "project_checks_requested"]
+                    checks = [command for event in requests for command in event["commands"]]
+                    if (state["setup"] != setup or state["main_sha"] != state["base_sha"]
+                            or state["config"]["revision"] != 0 or state["project_check_revision"] != len(requests)
+                            or state["required_project_checks"] != checks
+                            or state["revision"] == 1 and (checks or state["phase"] != "preparing")
+                            or state["revision"] != 1 and any(command not in checks for command in saved_checks)
+                            or state["config"]["scope"] != setup.get("scope", {})
+                            or state["config"]["pins"] != migration["dependency_pins"]
+                            or any(state["config"][k] != migration[k] for k in ("modules", "project_scope", "lake_args"))):
+                        raise _UncertainSetup("The Bump plan changed during publication")
             for task in state["tasks"].values():
                 if task.get("owner") and task["status"] == "running":
                     bump_tasks.release(paths.forum, task["owner"], task["task_id"],
@@ -8291,7 +8559,6 @@ worktrees."""
                 bump_verification.completion_report(state)
                 return True
         # A stop after setup or initial state publication must not drop checks.
-        saved_checks = migration.get("required_checks", [])
         if saved_checks and state["phase"] == "preparing" and not state.get("required_project_checks"):
             required_checks = saved_checks + [cmd for cmd in required_checks or [] if cmd not in saved_checks]
         if required_checks:
@@ -8539,9 +8806,12 @@ async def _run_bump(source_paths, continue_, version=None, dependency_pins=None,
         if "UNITY_WEB_ARGS" not in os.environ:
             source_stop.unlink(missing_ok=True)
         if continue_:
+            from .worktree import recover_worktrees
+
             paths = bump_setup.resume(source_paths, version, dependency_pins,
                                       project_scope=project_scope, modules=modules, lake_args=lake_args)
             _assert_resume_jobs_closed(paths.project_root)
+            recover_worktrees(paths.project_root, "bump")
         else:
             paths = bump_setup.prepare(source_paths, version, dependency_pins or {},
                                       project_scope=project_scope or "build", modules=modules or (), lake_args=lake_args or (),

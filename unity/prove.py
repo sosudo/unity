@@ -2215,7 +2215,7 @@ class Runtime:
         path = self.worktree.agent_worktree(root, name)
         branch = self.worktree.agent_branch(name)
         marker = Path(unity_dir) / "prove-workspaces" / (self.worktree._safe(name) + ".json")
-        if marker.exists():
+        if marker.exists() and not self.worktree._request_path(root, name).exists():
             if fresh:
                 raise RuntimeError(f"existing Prove workspace for {name} requires recovery: {path}")
             try:
@@ -2235,10 +2235,7 @@ class Runtime:
                 raise RuntimeError(f"Prove workspace is not registered on its expected branch: {path}")
         else:
             # preserve_existing rejects both unowned directories and existing branch names.
-            path = self.worktree.create_worktree(name, root, preserve_existing=True)
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(json.dumps({"name": name, "root": str(root), "path": str(path),
-                                          "branch": branch}, indent=2) + "\n")
+            path = self.worktree.create_worktree(name, root, preserve_existing=True, prove=True)
         self.worktree.symlink_lake_cache(path, root)
         self.worktree.link_runtime_state(path, root)
         return path

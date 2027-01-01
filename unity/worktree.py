@@ -3,6 +3,8 @@ branch.
 """
 
 import logging
+import os
+import uuid
 import json
 import re
 import subprocess
@@ -51,8 +53,131 @@ def ensure_git_excludes(repo_path: Path, patterns: tuple[str, ...]) -> None:
         handle.write("".join(pattern + "\n" for pattern in missing))
 
 
+def _request_path(root, name):
+    """Keep the request outside the checkout that Git will create."""
+    return Path(root).resolve() / ".unity" / "worktree-requests" / (_safe(name) + ".json")
+
+
+def _request(path):
+    """Read a complete request from its original location."""
+    data = validation._record(path)
+    if (data.pop("sha256", None) != integration.digest(data)
+            or not isinstance(data.get("name"), str)
+            or path != _request_path(data["root"], data["name"])):
+        raise ValueError("Inspect the interrupted worker request.")
+    return data
+
+
+def _save_request(path, data):
+    """Publish the worktree identity before the next Git operation."""
+    artifacts._atomic_write(path, validation._encode(dict(data, sha256=integration.digest(data))))
+
+
+def recover_worktrees(root, command):
+    """Complete only requests for this command. Keep disputed work in place."""
+    directory = _request_path(root, "").parent
+    if not directory.exists():
+        return
+    if directory.resolve() != directory:
+        raise ValueError("Inspect the redirected worker requests.")
+    for path in sorted(directory.glob("*.json")):
+        request = _request(path)
+        if request["command"] != command:
+            continue
+        linker = None
+        if request["runtime"] == "private" and command == "optimize":
+            from .optimize import optimize_worktree
+            linker = optimize_worktree.link_runtime_state
+        create_worktree(request["name"], root, preserve_existing=True, runtime_linker=linker,
+                        base=request["base"], prove=request["prove"])
+
+
+def _start_worker(project_path, name, *, linker, base, prove, command):
+    """Finish an identified Git operation. Never reset an existing worker."""
+    from . import worktree
+    from .core.runtime import _tracked_tree_matches
+
+    root = Path(project_path).resolve()
+    tree = agent_worktree(root, name)
+    path = _request_path(root, name)
+    branch = agent_branch(name)
+    ref = "refs/heads/" + branch
+    if path.parent.resolve() != path.parent or tree.parent.resolve() != tree.parent or tree.is_symlink():
+        raise ValueError("Inspect the redirected worker directory.")
+    path.parent.mkdir(exist_ok=True)
+    start = integration._git(root, "rev-parse", "--verify", (base or "HEAD") + "^{commit}")
+    info = dict(name=name, root=str(root), path=str(tree), branch=branch)
+    private = linker is not None and linker is not link_runtime_state
+    expected = dict(**info, start=start, base=base, command=command, prove=prove,
+                    runtime="private" if private else "shared", parent=integration._branch(root))
+    pending = os.path.lexists(path)
+    if pending:
+        record = _request(path)
+        if any(record.get(k) != v for k, v in expected.items()):
+            raise ValueError("The pending worker request does not match this checkout.")
+    else:
+        if os.path.lexists(tree) or not _git(root, "show-ref", "--quiet", "--verify", ref).returncode:
+            raise ValueError("Existing work must be recovered, not overwritten.")
+        record = dict(expected, token="Unity-" + uuid.uuid4().hex)
+        _save_request(path, record)
+    # Keep proof of ownership if Git creates the branch but no checkout.
+    token = record["token"]
+    if _git(root, "show-ref", "--quiet", "--verify", ref).returncode:
+        if tree.exists() or "binding" in record:
+            raise ValueError("The worker branch disappeared during setup.")
+        _git(root, "update-ref", "--create-reflog", "-m", token, ref, start, "0" * len(start), check=True)
+    if pending and (integration._git(root, "rev-parse", ref) != start
+                    or integration._git(root, "reflog", "show", "--format=%gs", ref) != token):
+        raise ValueError("The worker branch changed during setup.")
+    if not tree.exists():
+        if "binding" in record or integration._git(root, "for-each-ref", "--format=%(worktreepath)", ref):
+            raise ValueError("Inspect the previous worktree registration.")
+        lake.run(["git", "worktree", "add", "--lock", "--reason", token, str(tree), branch], cwd=root)
+    _owned_tree(name, tree, root)
+    admin = Path(integration._git(tree, "rev-parse", "--absolute-git-dir"))
+    lock = admin / "locked"
+    marker = admin / "unity-worktree.json"
+    if os.path.lexists(lock):
+        if validation._read(lock).decode().rstrip("\n") != token:
+            raise ValueError("The worktree lock belongs to another operation.")
+    elif "binding" not in record or validation._record(marker) != record["binding"]:
+        raise ValueError("Cannot confirm ownership of the interrupted checkout.")
+    if pending and (main_commit(tree) != start
+                    or integration._git(tree, "write-tree") != integration._git(root, "rev-parse", start + "^{tree}")
+                    or not _tracked_tree_matches(worktree, tree, start)
+                    or integration._git(tree, "ls-files", "--others", "-z", "--", ".", ":!.unity")):
+        raise ValueError("The worker files changed during setup. Inspect the checkout.")
+    if pending and private and os.path.lexists(tree / ".unity") and "binding" not in record:
+        raise ValueError("Inspect the incomplete private runtime.")
+    (linker or link_runtime_state)(agent_worktree(project_path, name), project_path)
+    if (tree / ".unity").exists():
+        target, binding = _binding(root, tree)
+        if target != marker or record.get("binding", binding) != binding:
+            raise ValueError("The worker runtime changed during setup.")
+        if "binding" not in record:
+            record["binding"] = binding
+            _save_request(path, record)
+        if not os.path.lexists(marker):
+            record_worktree(root, tree)
+        if validation._record(marker) != binding:
+            raise ValueError("The worktree ownership record changed.")
+    if prove:
+        proof = root / ".unity" / "prove-workspaces" / (tree.name + ".json")
+        if proof.parent.resolve() != proof.parent:
+            raise ValueError("Inspect the redirected Prove record.")
+        proof.parent.mkdir(exist_ok=True)
+        if os.path.lexists(proof):
+            if validation._record(proof) != info:
+                raise ValueError("The Prove workspace record changed.")
+        else:
+            artifacts._atomic_write(proof, (json.dumps(info, indent=2) + "\n").encode())
+    if os.path.lexists(lock):
+        _git(root, "worktree", "unlock", str(tree), check=True)
+    path.unlink()
+
+
 def create_worktree(name: str, project_path: Path, *, preserve_existing: bool = False,
-                    runtime_linker=None) -> Path:
+                    runtime_linker=None, base=None, prove=False) -> Path:
     """Create a git worktree for `name` under <project>/.worktrees/; return its path.
     By default stale worktrees/branches are pruned first. ``preserve_existing``
     rejects collisions without cleanup. ``runtime_linker`` opts into a caller's
@@ -61,15 +186,22 @@ def create_worktree(name: str, project_path: Path, *, preserve_existing: bool = 
     safe = _safe(name)
     worktree_path = agent_worktree(project_path, name)
     branch = agent_branch(name)
-    if preserve_existing and (worktree_path.exists() or worktree_path.is_symlink() or
+    pending = os.path.lexists(_request_path(project_path, name))
+    if not pending and preserve_existing and (worktree_path.exists() or worktree_path.is_symlink() or
             _git(project_path, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0):
         raise ValueError("existing work must be recovered, not overwritten")
     ensure_git_excludes(project_path, (".worktrees", ".unity/"))
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Apply the same recovery checks after a crash as during normal cleanup.
-    if not preserve_existing:
+    if not pending and not preserve_existing:
         _remove_worktree(name, worktree_path, project_path)
+
+    if pending or (Path(project_path) / ".unity").is_dir():
+        run = trial._current()
+        _start_worker(project_path, name, linker=runtime_linker, base=base, prove=prove,
+                      command=run.command if run else None)
+        return worktree_path
 
     lake.run(["git", "worktree", "add", "-b", f"worktree/{safe}", str(worktree_path)], cwd=project_path)
     (runtime_linker or link_runtime_state)(worktree_path, project_path)
@@ -454,8 +586,8 @@ def record_worktree(root: Path, tree: Path) -> None:
         return
     try:
         marker, record = _binding(root.resolve(), tree.resolve())
-        with marker.open("x") as file:
-            json.dump(record, file)
+        if not os.path.lexists(marker):
+            artifacts._atomic_write(marker, json.dumps(record).encode())
     except (OSError, RuntimeError, ValueError) as exc:
         logging.warning("Cannot record the worktree at %s. Keep it for inspection. %s", tree, exc)
 

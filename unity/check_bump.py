@@ -31,12 +31,21 @@ def _git(root, *args):
                                    cwd=root, stderr=subprocess.DEVNULL)
 
 
-def _inventory(raw, module, compiled):
+def _check_imports(data, project, temp):
+    """Require fresh build products for project modules on the import path."""
+    for module, compiled in zip(data["imported_modules"], data["compiled_modules"], strict=True):
+        if module in project and Path(compiled) != temp.joinpath(*module.split(".")).with_suffix(".olean"):
+            raise ValueError("A library supplied a project module")
+
+
+def _inventory(raw, module, compiled, project=None):
     """Keep typed names, types, definition data and proof assumptions separate."""
     data = json.loads(raw, object_pairs_hook=validation._object)
     if (data["module"] != module or data["imported_modules"][-1:] != [module]
             or data["compiled_modules"][-1:] != [str(compiled)]):
         raise ValueError("Wrong compiled module")
+    if project:
+        _check_imports(data, project, compiled.parents[module.count(".")])
     fields = {key: {} for key in _FIELDS}
     for name, row in bump_migration._rows(data).items():
         meaning = row["meaning"]
@@ -54,7 +63,44 @@ def _inventory(raw, module, compiled):
     return fields
 
 
-def _inspect(root, revision, paths):
+def consumer_status(data, modules):
+    """Require a project dependency. Reject unsupported proof assumptions."""
+    rows = bump_migration._rows(data).values()
+    if not any(dep["module"] in modules for row in rows for dep in row["dependencies"]):
+        return "unknown"
+    return "fail" if any(ax["display_name"] not in {"propext", "Classical.choice", "Quot.sound"}
+                         for row in rows for ax in row["axioms"]) else "pass"
+
+
+def _downstream(source, lean, env, temp, paths, project):
+    """Build a separate Lean test. Require a declaration that uses a checked module."""
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory).resolve()
+        local = work / "UnityConsumer.lean"
+        local.write_bytes(source)
+        env = dict(env, LEAN_PATH=str(work) + os.pathsep + env["LEAN_PATH"])
+
+        def run(*args):
+            return subprocess.check_output([lean, *args], cwd=work, env=env, stderr=subprocess.DEVNULL)
+
+        # Lean can list a nonexistent .olean when only the module prefix exists.
+        dependencies = run("--deps", local).decode().splitlines()
+        if any(not (work / path).is_file() for path in dependencies):
+            return "unknown"
+        compiled = local.with_suffix(".olean")
+        try:
+            run("-DwarningAsError=true", "-o", compiled, local)
+        except subprocess.CalledProcessError as exc:
+            return "fail" if exc.returncode == 1 and b"error:" in exc.output else "unknown"
+        data = json.loads(run("--run", _INSPECTOR, "UnityConsumer", "--local-meanings"),
+                          object_pairs_hook=validation._object)
+        _check_imports(data, project, temp)
+        if data["module"] != "UnityConsumer" or data["compiled_modules"][-1:] != [str(compiled)]:
+            return "unknown"
+        return consumer_status(data, paths)
+
+
+def _inspect(root, revision, paths, libraries=(), consumers=None, project=None):
     """Compile each source in a new directory. Keep partial evidence if an input is missing."""
     rows = {module: {"status": "unknown"} for module in paths}
     side = dict(revision=revision, modules=rows)
@@ -78,7 +124,7 @@ def _inspect(root, revision, paths):
         return side
     with tempfile.TemporaryDirectory() as directory:
         temp = Path(directory).resolve()
-        env = dict(os.environ, LEAN_SYSROOT=str(chain), LEAN_PATH=str(temp),
+        env = dict(os.environ, LEAN_SYSROOT=str(chain), LEAN_PATH=os.pathsep.join([str(temp), *libraries]),
                    PATH=str(chain / "bin") + os.pathsep + os.environ.get("PATH", ""))
         for module, path in paths.items():
             row = rows[module]
@@ -98,9 +144,16 @@ def _inspect(root, revision, paths):
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 raw = subprocess.check_output([lean, "--run", _INSPECTOR, module, "--local-meanings"],
                                               cwd=temp, env=env, stderr=subprocess.DEVNULL)
-                row.update(status="checked", **_inventory(raw, module, compiled))
+                row.update(status="checked", **_inventory(raw, module, compiled, project))
             except _ERRORS:
                 row["reason"] = "Cannot compile or inspect this module."
+        if consumers and all(row["status"] == "checked" for row in rows.values()):
+            side["downstream"] = {}
+            for key, source in consumers.items():
+                try:
+                    side["downstream"][key] = _downstream(source, lean, env, temp, paths, project)
+                except _ERRORS:
+                    side["downstream"][key] = "unknown"
     return side
 
 
@@ -151,7 +204,7 @@ def _repairs(root, changes, paths):
         yield example
 
 
-def compare(root, request, modules):
+def compare(root, request, modules, *, libraries=None, consumers=None):
     """Bind the comparison to the recorded revisions and the accepted migration."""
     source, final = request["initial"], request["final"]
     old, new = source["revision"], final["revision"]
@@ -175,15 +228,25 @@ def compare(root, request, modules):
         if (not path.endswith(".lean") or Path(path).is_absolute() or ".." in Path(path).parts
                 or name not in selected and _git(target, "ls-tree", new, "--", path)):
             raise ValueError("Module outside the review")
-    original = _inspect(root, old, paths)
-    current = _inspect(target, new, paths)
+    libraries = libraries or {}
+    project = set(selected) | set(paths) if libraries or consumers else None
+    original = _inspect(root, old, paths, libraries.get("original", []), consumers, project)
+    current = _inspect(target, new, paths, libraries.get("target", []), consumers, project)
     results = {m: _compare(original["modules"][m], current["modules"][m]) for m in paths}
     statuses = {s for row in results.values() for s in row["checks"].values()}
+    downstream = "unknown"
+    if consumers:
+        downstream = {key: (current.get("downstream", {}).get(key, "unknown")
+                            if original.get("downstream", {}).get(key) == "pass" else "unknown")
+                      for key in consumers}
+        statuses.update(downstream.values())
     return dict(status="fail" if "fail" in statuses else "unknown" if "unknown" in statuses else "pass",
                 original=original, target=current, modules=results, paths=paths,
                 report_sha256=record["sha256"], inspector_sha256=validation._digest(_INSPECTOR.read_bytes()),
-                repairs=list(_repairs(target, changes, paths)), downstream="unknown",
-                scope="Local declaration structure and transitive axioms. Imported definitions and downstream builds are unchecked.")
+                repairs=list(_repairs(target, changes, paths)), downstream=downstream,
+                scope=("Listed local declarations, transitive axioms and downstream Lean tests. Imported definitions are unchecked."
+                       if consumers else
+                       "Local declaration structure and transitive axioms. Imported definitions and downstream builds are unchecked."))
 
 
 def main():

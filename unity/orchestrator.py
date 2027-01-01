@@ -12,11 +12,17 @@ from pathlib import Path
 from rich.console import Console
 
 from .spawn import FailedTurn, ProviderLimit, solve_mcp_with_runtime_env, spawn
-from . import worktree, library
+from . import artifacts, worktree, library
 from .core import integration, spec, trial, validation
 
 _console = Console()
 _PROMPTS = Path(__file__).parent / "prompts"
+
+
+def _save_phase(unity, command, phase):
+    """Replace the phase record in one operation."""
+    artifacts._atomic_write(unity / "state.json", json.dumps(
+        dict(command=command, phase=phase, ts=time.time())).encode())
 
 
 def mark_phase(command: str, phase: str) -> None:
@@ -28,8 +34,7 @@ def mark_phase(command: str, phase: str) -> None:
         from .config import find_unity_dir
         u = find_unity_dir(Path.cwd())
         if u is not None:
-            (u / "state.json").write_text(json.dumps(
-                {"command": command, "phase": phase, "ts": time.time()}))
+            _save_phase(u, command, phase)
     except OSError:
         pass
 
@@ -56,10 +61,10 @@ def resume_point(paths, command: str, continue_: bool) -> str | None:
 def mark_done(paths, command: str) -> None:
     """Record clean completion so the next --continue starts fresh instead of resuming."""
     try:
-        (paths.unity / "state.json").write_text(
-            json.dumps({"command": command, "phase": "done", "ts": time.time()}))
+        _save_phase(paths.unity, command, "done")
     except OSError:
-        pass
+        if command in ("create", "verify"):
+            raise
 
 
 def load_prompt(name: str) -> str:
@@ -847,6 +852,12 @@ def start_graph(paths, command, *, fresh=False):
     from .artifacts import _atomic_write
 
     graph = validation._record(paths.unity / "dag.json")
+    saved = graph_record(paths, command, graph, fresh=fresh)
+    artifacts._atomic_write(paths.unity / f"{command}-graph.json", validation._encode(saved))
+
+
+def graph_record(paths, command, graph, *, fresh):
+    """Compute the graph record before the controller publishes the plan."""
     edges = _dependencies(graph)
     layers = _layers(edges)
     tasks = {row["id"]: row for row in graph["chunks"]}
@@ -862,7 +873,7 @@ def start_graph(paths, command, *, fresh=False):
     saved = dict(command=command, root=str(paths.project_root), branch=branch, graph=integration.digest(graph),
                  base=previous.get("base", head), published=head, tasks=hashes, after=after)
     saved["sha256"] = integration.digest(saved)
-    _atomic_write(paths.unity / f"{command}-graph.json", validation._encode(saved))
+    return saved
 
 
 def _graph_merges(root, record, edges, head):
@@ -916,6 +927,86 @@ def graph_progress(paths, command, *, require_dependencies=False):
     if blocked and require_dependencies:
         raise ValueError("Missing prerequisite merges for " + ", ".join(blocked))
     return {"merged": merged, "pending": pending, "blocked": blocked, "ready": sorted(set(pending) - set(blocked))}
+
+
+def completed_graph(paths, command):
+    """Require a current merge for each task. Bind the accepted history to the project branch."""
+    branch, head = _graph_head(paths, {})
+    progress = graph_progress(paths, command, require_dependencies=True)
+    if progress["pending"]:
+        raise ValueError("Missing task merges for " + ", ".join(progress["pending"]))
+    if not progress["merged"] or not branch or not branch.startswith("refs/heads/"):
+        raise ValueError("Completion requires a published graph and a project branch.")
+    if _graph_head(paths, {}) != (branch, head):
+        raise ValueError("The branch changed during the merge check.")
+    return dict(branch=branch, head=head, merged=progress["merged"])
+
+
+def _file_id(path):
+    """Identify the exact file or its absence. Reject links."""
+    return validation._digest(validation._read(path)) if os.path.lexists(path) else None
+
+
+def _publish_review(paths, command, next_phase, changes):
+    """Save the completed step before publishing any of its records."""
+    unity = paths.unity
+    path = unity / f"{command}-transition.json"
+    if os.path.lexists(path):
+        raise ValueError("Recover the previous publication before continuing.")
+    files = {"dag.json", "source/SPEC.md", f"{command}-input.json", f"{command}-graph.json",
+             "critic.json", "finalized.json", f"{command}-approval.json", "state.json"}
+    before = {name: _file_id(unity / name) for name in files}
+    record = dict(command=command, root=str(paths.project_root), revision=list(_graph_head(paths, {})),
+                  phase=next_phase, before=before, changes=changes,
+                  state=json.dumps(dict(command=command, phase=next_phase, ts=time.time())))
+    if next_phase == "done":
+        record["prior_state"] = validation._read(unity / "state.json").decode()
+    artifacts._atomic_write(path, validation._encode(dict(record, sha256=integration.digest(record))))
+    return recover_review(paths, command, checked=True)
+
+
+def recover_review(paths, command, *, checked=False):
+    """Finish an interrupted publication. Leave a conflicting file in place."""
+    unity = paths.unity
+    path = unity / f"{command}-transition.json"
+    if not os.path.lexists(path):
+        return None
+    record = validation._record(path)
+    if (record.pop("sha256", None) != integration.digest(record) or record.get("command") != command
+            or record.get("root") != str(paths.project_root)
+            or record.get("revision") != list(_graph_head(paths, {}))):
+        raise ValueError("The saved publication does not match this command and revision.")
+    phase = record.get("phase")
+    changes = record.get("changes")
+    permitted = {"dag.json", f"{command}-input.json", f"{command}-graph.json",
+                 f"{command}-approval.json", "finalized.json"}
+    if (not isinstance(changes, dict) or not changes.keys() <= permitted
+            or phase not in ("chunking", "rechunking", "formalizing", "exploration", "retrospective", "done")
+            or not isinstance(record.get("before"), dict)
+            or set(record["before"]) != permitted | {"state.json", "source/SPEC.md", "critic.json"}):
+        raise ValueError("Invalid publication record.")
+    writes = {key: text.encode() for key, text in changes.items()}
+    writes["state.json"] = record["state"].encode()
+    current = {key: _file_id(unity / key) for key in record["before"]}
+    for key, previous in record["before"].items():
+        if current[key] != previous and (key not in writes or current[key] != validation._digest(writes[key])):
+            raise ValueError(f"Inspect {key}. It changed during an interrupted publication.")
+    if phase == "done" and not checked:
+        # Recheck the accepted result before publishing completion again.
+        prior = record["prior_state"].encode()
+        if validation._digest(prior) != record["before"]["state.json"]:
+            raise ValueError("The previous phase record changed.")
+        if current["state.json"] != validation._digest(prior):
+            artifacts._atomic_write(unity / "state.json", prior)
+        return phase
+    for key, data in writes.items():
+        if current[key] != validation._digest(data):
+            if _file_id(unity / key) != current[key]:
+                raise ValueError(f"Inspect {key}. It changed during publication.")
+            artifacts._atomic_write(unity / key, data)
+    if phase != "done":
+        path.unlink()
+    return phase
 
 
 async def run_worktree_phase(roster, paths, mcp, base_prompt, verb):

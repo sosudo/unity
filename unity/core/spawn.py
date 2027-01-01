@@ -176,6 +176,10 @@ def budgeted_command(command, callback):
             token = _budget.set(_Costs(command, kwargs.get("continue_", False), stack, Path.cwd()))
             try:
                 stack.enter_context(measure.record(command, Path.cwd(), kwargs))
+                if kwargs.get("continue_") and command != "bump":
+                    from ..worktree import recover_worktrees
+                    if run := measure._run.get():
+                        recover_worktrees(run.root, command)
                 return await callback(*args, **kwargs)
             finally:
                 _budget.reset(token)

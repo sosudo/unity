@@ -115,12 +115,33 @@ class CompletionFixture:
         self.enterContext(patch.object(cli, "build_mcp", return_value={}))
         self.build = self.enterContext(patch.object(cli.lake, "build"))
         self.enterContext(patch.object(cli, "dispatch", side_effect=self.worker))
-        self.enterContext(patch.object(cli, "run_worktree_phase", new=AsyncMock(return_value=[])))
+        self.git("init", "-q")
+        self.git("add", "Project.lean")
+        self.git("commit", "-qm", "Initial project")
+        self.enterContext(patch.object(cli, "run_worktree_phase", new=AsyncMock(side_effect=self.merge_tasks)))
         self.evidence = None
         self.approval = False
         self.failure = False
         self.stop = False
         self.phases = []
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                                        "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
+                                       cwd=self.paths.project_root, text=True).strip()
+
+    async def merge_tasks(self, *args):
+        """Give the simulated primary a real nonempty commit for each task."""
+        command = self.record()["command"]
+        for layer in json.loads((self.paths.unity / "dag.json").read_bytes())["layers"]:
+            progress = cli.reviewed.graph_progress(self.paths, command)
+            for key in layer:
+                if key in progress["ready"]:
+                    with (self.paths.project_root / "Merged.txt").open("a") as stream:
+                        stream.write(f"Completed {key}\n")
+                    self.git("add", "Merged.txt")
+                    self.git("commit", "-qm", "UNITY: merge chunk " + key, "--", "Merged.txt")
+        return []
 
     def record(self):
         return json.loads((self.paths.unity / "state.json").read_text())
