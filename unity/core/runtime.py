@@ -21,6 +21,7 @@ from threading import Event
 
 from asyncclick import ClickException
 
+from . import contract as verification_contract
 from . import integration, schedule, spec, trial
 from .spawn import ProviderLimit
 
@@ -765,12 +766,13 @@ def _apply_candidate(
     if provisional:
         verification = hooks._review_provisional_candidate(root, contract, task, candidate, current, build, layout)
     else:
-        verification = hooks._review_new_declaration(
-            root, task, staged, contract=contract,
-            formal_tasks=list(current["formal_tasks"].values()),
-            layout=layout, environment=checked_source["environment"], timings=timings,
-            candidate=candidate,
-        )
+        with verification_contract.study_revision(before, checked_tree):
+            verification = hooks._review_new_declaration(
+                root, task, staged, contract=contract,
+                formal_tasks=list(current["formal_tasks"].values()),
+                layout=layout, environment=checked_source["environment"], timings=timings,
+                candidate=candidate,
+            )
     verification["environment_sha256"] = contract_api.digest(checked_source["environment"])
     with contract_api.measure(timings, "postcheck_identity_seconds"):
         reviewed_source = contract_api.source_identity(root)

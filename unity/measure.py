@@ -175,6 +175,14 @@ class _Run:
                 original = next(_rows(self.path.parent / (self.header["run_id"] + ".jsonl")))
         if "UNITY_TRIAL" in os.environ:
             trial.prepare(self, original, options)
+            if self.reuse is not None and trial.factor("reuse"):
+                self.header["study_project_sha256"] = contract.digest(str(self.root.resolve()))
+                self.header["reuse_study"] = None
+                previous = ()
+                if self.header["continued"]:
+                    with suppress(Exception):
+                        previous, _, _ = _load(self.path.parent, self.command)
+                self.reuse.study = contract.ReuseStudy(self.header, previous)
             if self.header["trial"].get("worker_call_limit") and not self.header["continued"]:
                 _atomic_write(self.path.parent / "worker-calls.json", b'{"ids":[]}')
             self.count = 1
@@ -265,6 +273,9 @@ class _Run:
         if self.reuse is not None:
             with suppress(Exception):
                 extra["reuse"] = self.reuse.comparisons()
+            if hasattr(self.reuse, "study"):
+                with suppress(Exception):
+                    extra["reuse_study"] = self.reuse.study.record()
         if "trial" in self.header:
             with suppress(Exception):
                 extra["resources"] = trial.resources(self, target)
@@ -450,6 +461,11 @@ def _load(directory, command, *, history=None):
             else:
                 row["invocation_id"] = path.stem
                 (calls if event == "call" else attempts)[row[event + "_id"]] = row
+        if "reuse_study" in start or end and "reuse_study" in end:
+            saved = end.pop("reuse_study", None) if end else None
+            complete = (end and end.get("outcome") and end["outcome"] != "unfinished"
+                        and type(end.get("seconds")) in (int, float) and end["seconds"] >= 0)
+            start["reuse_study"] = saved if complete and contract.ReuseStudy.valid(start, saved) else None
         start.update(end or dict(outcome="unfinished", seconds=None, final=None))
         invocations.append(start)
     if not invocations:

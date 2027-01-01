@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from . import blueprint
-from .core.contract import active_reuse
+from .core import contract
 
 
 _DECL_HEAD_RE = re.compile(
@@ -98,11 +98,8 @@ def _proof_dependencies(inputs):
     return not unsafe, tuple(unsafe)
 
 
-def _check_dependencies(kernel, target):
-    """Bind the check to every reachable edge, module and trust flag in this inspection."""
-    reuse = active_reuse()
-    if reuse is None:
-        return _unsafe_dependency_closure(kernel, target)
+def _dependency_inputs(kernel, target):
+    """Include the owner, trust flags and edges of every reachable declaration."""
     records = {}
     pending = [target]
     while pending:
@@ -113,10 +110,27 @@ def _check_dependencies(kernel, target):
         if (not row or not all(isinstance(row.get(k), str) and row[k] for k in ("name", "module", "kind"))
                 or type(row.get("sorried")) is not bool or not isinstance(row.get("deps"), list)
                 or not all(isinstance(dep, str) and dep for dep in row["deps"])):
-            return _unsafe_dependency_closure(kernel, target)
+            return None
         records[name] = {key: row[key] for key in ("name", "module", "kind", "sorried", "deps")}
         pending.extend(row["deps"])
-    return list(reuse.check(_proof_dependencies, [records, target]))
+    return [records, target]
+
+
+def _check_dependencies(kernel, target, *, valid=True):
+    """Check the current kernel independently of the proposed reuse inputs."""
+    reuse = contract.active_reuse()
+    if reuse is None:
+        return _unsafe_dependency_closure(kernel, target)
+    study = contract.active_study()
+    if study is not None and not valid:
+        return _unsafe_dependency_closure(kernel, target)
+    inputs = _dependency_inputs(kernel, target)
+    if study is not None:
+        return list(study.check(_proof_dependencies, target, inputs,
+                                lambda: _proof_dependencies([kernel, target])))
+    if inputs is None:
+        return _unsafe_dependency_closure(kernel, target)
+    return list(reuse.check(_proof_dependencies, inputs))
 
 
 def review_candidate(
@@ -184,7 +198,7 @@ def review_candidate(
         issues.append("target declaration still depends directly on sorryAx")
 
     unsafe_dependencies = (
-        _check_dependencies(kernel, kernel_target[0])
+        _check_dependencies(kernel, kernel_target[0], valid=not issues)
         if kernel_available and kernel_target else []
     )
     if any(row["kind"] == "missing" for row in unsafe_dependencies):

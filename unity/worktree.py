@@ -15,7 +15,7 @@ from pathlib import Path
 import fcntl
 
 from . import artifacts, candidate_review, lake
-from .core import integration, trial, validation
+from .core import contract, integration, trial, validation
 
 
 def _safe(name: str) -> str:
@@ -442,13 +442,14 @@ def _sync_candidate(project_path, candidate, declaration, journal=None):
             candidate_diff = _git(
                 project_path, "diff", "--cached", "--no-ext-diff", before, check=True
             ).stdout
-            verification = candidate_review.review_candidate(
-                project_path,
-                candidate,
-                declaration,
-                base_main_sha=before,
-                candidate_diff=candidate_diff,
-            )
+            with contract.study_revision(before, review_index_tree):
+                verification = candidate_review.review_candidate(
+                    project_path,
+                    candidate,
+                    declaration,
+                    base_main_sha=before,
+                    candidate_diff=candidate_diff,
+                )
             scopes = verification.pop("_dependency_files", None)
             # Prove inspection builds the complete project module inventory.
             # Its checked sources and staged merge must remain the same candidate.

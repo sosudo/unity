@@ -653,7 +653,7 @@ skip a check or change the command decision.
 
 ### Reuse of successful checks
 
-Unity can reuse two deterministic results within one invocation. For an
+In an ordinary run, Unity can reuse two deterministic results within one invocation. For an
 adopted declaration, Unity can reuse the type and definition check. It
 checks the current proof dependencies and axioms separately. For a Prove
 candidate, Unity can reuse a successful dependency check if every reachable
@@ -666,7 +666,37 @@ acceptance check. At the end of the invocation, Unity repeats each reused
 check once. See `invocations[].reuse` for counts, input hashes and comparisons.
 The value of `matches` is `true` for agreement, `false` for disagreement
 and `null` if the check could not finish. The [Lean proof](docs/Reuse.lean)
-states the assumptions for the rule.
+states the assumptions for the rule. It covers the recorded declaration
+inputs, reachable dependencies, invalidation and recovery. It assumes that
+the inspector reports the current declarations and their dependencies.
+It does not certify the inspector or the storage system.
+
+In a prepared `reuse` study, the fresh check always determines the result.
+Both conditions also check the proposed input record against the full
+current inspection. The `fresh` condition makes no reuse proposals.
+The `reuse` condition compares each eligible result with the last confirmed
+success for the same check, task and input. If only the input changed,
+Unity compares the new result with the last success for the task.
+An incomplete input or an unknown revision cannot supply a proposal.
+
+Unity identifies each candidate by its base commit and staged Git tree.
+On continuation, Unity reads completed observation records for the same
+project, run, trial, selection and implementation. An interruption before
+publication cannot supply a new record. A failed check or a disagreement
+between the recorded inputs and the current inspection cannot supply
+new evidence. Unity stores hashes and outcomes in `invocations[].reuse_study`.
+It does not store the inspected declarations in this record.
+
+Read `reuse_study` in the captured result and in each condition's
+`analysis` summary. A false acceptance is a proposed success that fails
+the fresh check. A changed successful result is a separate disagreement.
+An unnecessary invalidation means the input changed but the fresh result
+still matched. It does not authorize Unity to skip a future check.
+Rates use only completed comparisons. Missing evidence stays unknown.
+The report measures lookup, fresh checking and comparison time separately.
+Estimated gross savings sum the fresh check times for confirmed matches.
+The estimate excludes builds, inspections, logging and other overhead.
+The study performs all checks, so it cannot establish actual time savings.
 
 During idle worker polls, Autoformalize and Formalize compare file details
 and the Forum revision. They read the complete source after a change, on
@@ -916,7 +946,7 @@ both conditions.
 | `comparison` | `conditions` | Commands | Difference |
 |---|---|---|---|
 | `scheduling` | `["fixed", "ranked"]` | All except Create and Verify | Use the controller order or rank tasks by progress, dependencies, resources and wait time. Both keep the load and priority rules. |
-| `reuse` | `["fresh", "reuse"]` | Prove, Solve, Formalize, Autoformalize | Repeat each check or reuse eligible results. Both repeat the final checks. |
+| `reuse` | `["fresh", "reuse"]` | Prove, Solve, Formalize, Autoformalize | Run fresh checks alone or compare reuse proposals with fresh checks. Both keep the final checks. |
 | `learning` | `["frozen", "learned"]` | All eight | Use the original library or a library saved after earlier tasks. |
 
 For `learning`, also set `"learned_library": "history"` to the directory

@@ -448,6 +448,128 @@ def _timing(root, report, task, program):
                 scope="Fresh Git archive, then the same directory. Host caches and other processes are shared.")
 
 
+_REUSE_DECISIONS = ("reuse", "invalidate", "cold", "unknown", "fresh")
+_REUSE_COUNTS = ("invocations", "missing_invocations", "incomplete_histories", "matched_reuse", "false_acceptances",
+                 "changed_successes", "compared_invalidations", "unnecessary_invalidations",
+                 "cross_revision", "cross_invocation", "unknown_revision", "unknown_invocation",
+                 "projection_disagreements", "projection_unavailable")
+_REUSE_TIMES = ("fresh_ns", "lookup_ns", "comparison_ns", "estimated_gross_savings_ns")
+
+
+def _reuse_summary(counts):
+    """Report observed counts. Keep estimates separate from time spent on the checks."""
+    def rate(n, total):
+        return dict(numerator=n, denominator=total, rate=n / total if total else None)
+
+    decisions = {k: counts[k] for k in _REUSE_DECISIONS}
+    disagreements = counts["false_acceptances"] + counts["changed_successes"]
+    compared = counts["matched_reuse"] + disagreements
+    invalidations = counts["compared_invalidations"]
+    proposals = decisions["reuse"] + decisions["invalidate"]
+    unavailable = proposals - compared - invalidations
+    if (compared > decisions["reuse"] or not counts["unnecessary_invalidations"] <= invalidations <= decisions["invalidate"]
+            or any(counts["cross_" + k] + counts["unknown_" + k] > proposals for k in ("revision", "invocation"))
+            or counts["projection_disagreements"] + counts["projection_unavailable"] > sum(decisions.values())
+            or counts["missing_invocations"] > counts["invocations"]):
+        raise ValueError("Inconsistent comparison counts")
+    timing = {}
+    for key in _REUSE_TIMES:
+        observed, missing = counts[key, "observed"], counts[key, "missing"]
+        if (observed + missing > counts["matched_reuse"] if key == "estimated_gross_savings_ns"
+                else observed + missing != sum(decisions.values())):
+            raise ValueError("Inconsistent timing counts")
+        value = counts[key, "ns"] if observed else None
+        partial = missing or counts["missing_invocations"] or counts["missing_trials"] or counts["incomplete_histories"]
+        timing[key] = dict(observed=observed, missing=missing, observed_ns=value,
+                           total_ns=None if partial else value)
+    return dict(schema=1, events=sum(decisions.values()), decisions=decisions, timing=timing,
+                missing_trials=counts["missing_trials"], compared_reuse=compared,
+                disagreements=disagreements, unavailable=unavailable,
+                rates=dict(false_acceptance=rate(counts["false_acceptances"], compared),
+                           unnecessary_invalidation=rate(counts["unnecessary_invalidations"], invalidations)),
+                **{k: counts[k] for k in _REUSE_COUNTS})
+
+
+def _reuse_study(rows, *, complete=True):
+    """Count each proposed decision once. The current check always runs."""
+    counts = Counter(invocations=len(rows), incomplete_histories=int(not complete))
+    for row in rows:
+        study = row.get("reuse_study")
+        if (not isinstance(study, dict) or type(study.get("schema")) is not int
+                or study["schema"] != 1 or not isinstance(study.get("events"), list)):
+            counts["missing_invocations"] += 1
+            continue
+        for event in study["events"]:
+            if not isinstance(event, dict):
+                event = {}
+            decision = event.get("decision")
+            if decision not in _REUSE_DECISIONS:
+                decision = "unknown"
+            counts[decision] += 1
+            projection = event.get("projection_matches")
+            counts["projection_disagreements"] += projection is False
+            counts["projection_unavailable"] += type(projection) is not bool
+            passed, matches = event.get("fresh_passed"), event.get("matches")
+            if decision in ("reuse", "invalidate"):
+                for key in ("revision", "invocation"):
+                    changed = event.get("cross_" + key)
+                    counts["cross_" + key] += changed is True
+                    counts["unknown_" + key] += type(changed) is not bool
+                if type(matches) is bool and type(passed) is bool and (passed or not matches):
+                    if decision == "invalidate":
+                        counts["compared_invalidations"] += 1
+                        counts["unnecessary_invalidations"] += matches
+                    elif matches:
+                        counts["matched_reuse"] += 1
+                    elif passed:
+                        counts["changed_successes"] += 1
+                    else:
+                        counts["false_acceptances"] += 1
+            for key in _REUSE_TIMES:
+                if key == "estimated_gross_savings_ns":
+                    if decision != "reuse" or passed is not True or matches is not True or projection is not True:
+                        continue
+                    value = event.get("fresh_ns")
+                else:
+                    value = event.get(key)
+                if type(value) is int and value >= 0:
+                    counts[key, "observed"] += 1
+                    counts[key, "ns"] += value
+                else:
+                    counts[key, "missing"] += 1
+    return _reuse_summary(counts)
+
+
+def _pool_reuse(group):
+    """Pool event counts before computing rates. Keep missing trials visible."""
+    counts = Counter()
+    for row in group:
+        if row is None:
+            counts["missing_trials"] += 1
+            continue
+        study = row.get("reuse_study")
+        size = len(row["invocations"])
+        try:
+            part = Counter({key: study[key] for key in _REUSE_COUNTS})
+            for key in _REUSE_DECISIONS:
+                part[key] = study["decisions"][key]
+            for key in _REUSE_TIMES:
+                timing = study["timing"][key]
+                for field in ("observed", "missing"):
+                    part[key, field] = timing[field]
+                if timing["observed"]:
+                    part[key, "ns"] = timing["observed_ns"]
+            if (type(study["schema"]) is not int or any(type(n) is not int or n < 0 for n in part.values())
+                    or part["invocations"] != size or part["incomplete_histories"] > 1
+                    or _reuse_summary(part) != study):
+                raise ValueError
+            counts.update(part)
+        except (KeyError, TypeError, ValueError):
+            counts["invocations"] += size
+            counts["missing_invocations"] += size
+    return _reuse_summary(counts)
+
+
 def _observations(report, result):
     """Keep retries separate from calls. Include failures and incomplete observations."""
     for key in ("calls", "attempts"):
@@ -552,6 +674,8 @@ def capture(root, command, run_id=None, *, human_edits=None, checker=None, plan=
         result.update(schema=2, reference_sha256=task["reference_sha256"], timing=timing,
                       position=plan["order"].index([labels[k] for k in _LABELS[1:]]) + 1)
         _observations(report, result)
+        if plan.get("comparison") == "reuse" and any("reuse_study" in row for row in rows):
+            result["reuse_study"] = _reuse_study(rows, complete=report["history_complete"])
     record = dict(result, sha256=digest(result))
     path = measure._directory(root, command, report["run_id"]) / f"publication-{record['sha256']}.json"
     try:
@@ -900,6 +1024,7 @@ def _compare(plan, records, *, analysis):
     summary, contrasts, measurements = {}, [], {}
     timings, extra = {}, []
     if analysis:
+        reuse_study = plan.get("comparison") == "reuse" and any("reuse_study" in row for row in indexed.values())
         if prepared:
             timings = {(t["repository"], t["task"]): t["timing"]["pairs"] for t in plan["tasks"] if t["timing"]}
         extra = _analysis_metrics(command, timings)
@@ -917,6 +1042,8 @@ def _compare(plan, records, *, analysis):
                                                  kinds["claim"] * trials))
         if analysis:
             summary[label]["analysis"] = _analysis_group(group, extra, timings, trials, measurements)
+            if reuse_study:
+                summary[label]["analysis"]["reuse_study"] = _pool_reuse(group)
     metrics = (*_PRIMARY, *extra)
     for left, right in combinations(labels, 2):
         groups = defaultdict(lambda: ([], {key: defaultdict(list) for key in metrics}))

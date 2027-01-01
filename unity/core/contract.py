@@ -11,11 +11,12 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
 
-from . import trial
+from . import trial, validation
 
 
 class Reuse:
@@ -65,6 +66,9 @@ class Reuse:
             results, self._results = self._results, {}
             self._remaining = 0
             counts = copy.deepcopy(self._counts)
+        if study := getattr(self, "study", None):
+            for event in study.events:
+                counts.setdefault(event["check"], dict(fresh=0, reused=0))["fresh"] += 1
         rows = []
         for (checker, data), (value, hits) in results.items():
             if hits:
@@ -81,6 +85,162 @@ def active_reuse():
     """Return the current checks. Never load results from a saved run."""
     from ..measure import _run
     return getattr(_run.get(), "reuse", None)
+
+
+_revision = ContextVar("verification_revision", default=None)
+
+
+@contextmanager
+def study_revision(base, tree):
+    """Identify the candidate by the parent commit and the staged Git tree."""
+    token = _revision.set((base, tree))
+    try:
+        yield
+    finally:
+        _revision.reset(token)
+
+
+def active_study():
+    """Return the observer only during a prepared comparison of reuse."""
+    return getattr(active_reuse(), "study", None)
+
+
+class ReuseStudy:
+    """Compare proposals with fresh checks. Never return a stored result."""
+
+    def __init__(self, header, previous=()):
+        self.invocation = header["invocation_id"]
+        self.control = header["trial"]["condition"] == "fresh"
+        self.scope = self._scope(header)
+        self.events = []
+        self._lock = Lock()
+        self._latest = {}
+        self._exact = {}
+        if not self.control:
+            for row in previous:
+                saved = row.get("reuse_study")
+                if self.valid(row, saved) and saved["scope_sha256"] == self.scope:
+                    for event in saved["events"]:
+                        self._remember(event, row["invocation_id"])
+
+    @staticmethod
+    def _scope(header):
+        """Bind both invocations to the same project, plan, tools and checker policy."""
+        return digest({k: header[k] for k in ("command", "run_id", "selection", "trial", "unity",
+                                               "study_project_sha256")})
+
+    @classmethod
+    def valid(cls, header, saved):
+        """Reject partial, changed or foreign records before recovery or reporting."""
+        try:
+            if (type(saved) is not dict or type(saved["schema"]) is not int or saved["schema"] != 1
+                    or saved["invocation_id"] != header["invocation_id"]
+                    or header["trial"]["comparison"] != "reuse"
+                    or header["trial"]["condition"] not in ("reuse", "fresh")
+                    or saved["scope_sha256"] != cls._scope(header)
+                    or type(saved["events"]) is not list
+                    or saved["sha256"] != digest({k: v for k, v in saved.items() if k != "sha256"})):
+                return False
+            expected = "_proof_dependencies" if header["command"] == "prove" else "_declaration_meaning"
+            for event in saved["events"]:
+                known = event["decision"] != "unknown"
+                compared = event["decision"] in ("reuse", "invalidate")
+                if (event["check"] != expected
+                        or event["decision"] not in ("reuse", "invalidate", "fresh", "cold", "unknown")
+                        or known and (event["decision"] == "fresh") != (header["trial"]["condition"] == "fresh")
+                        or any(type(event[k]) is not int or event[k] < 0
+                               for k in ("lookup_ns", "fresh_ns", "comparison_ns"))
+                        or any(event[k] is not None and type(event[k]) is not bool
+                               for k in ("matches", "fresh_passed", "projection_matches",
+                                         "cross_invocation", "cross_revision"))
+                        or any((event[k] is not None) != compared for k in ("cross_invocation", "cross_revision"))
+                        or any(not re.fullmatch("[a-f0-9]{64}", event[k]) for k in ("task_sha256", "inputs_sha256")
+                               if known or event[k] is not None)
+                        or any(not validation._REVISION.fullmatch(event[k]) for k in ("base", "tree")
+                               if known or event[k] is not None)
+                        or (event["fresh_passed"] is not None) != (event["result_sha256"] is not None)
+                        or event["result_sha256"] is not None and not re.fullmatch("[a-f0-9]{64}", event["result_sha256"])):
+                    return False
+                if compared:
+                    invocation, base, tree, inputs, result = event["producer"]
+                    if (not re.fullmatch(r"[0-9]{19}-[a-f0-9]{32}", invocation)
+                            or not all(validation._REVISION.fullmatch(x) for x in (base, tree))
+                            or not all(re.fullmatch("[a-f0-9]{64}", x) for x in (inputs, result))
+                            or event["cross_invocation"] != (invocation != header["invocation_id"])
+                            or event["cross_revision"] != ((base, tree) != (event["base"], event["tree"]))
+                            or (event["decision"] == "reuse") != (inputs == event["inputs_sha256"])
+                            or event["matches"] != (event["fresh_passed"] and result == event["result_sha256"])):
+                        return False
+                elif event["producer"] is not None or event["matches"] is not None:
+                    return False
+            return True
+        except (KeyError, ValueError, TypeError, RecursionError):
+            return False
+
+    def record(self):
+        """Publish only identities, outcomes and durations at the end of an invocation."""
+        with self._lock:
+            row = dict(schema=1, scope_sha256=self.scope, invocation_id=self.invocation, events=list(self.events))
+        return dict(row, sha256=digest(row))
+
+    def _remember(self, event, invocation):
+        """Keep exact successes. Use the last success to assess a changed input."""
+        if (event["decision"] not in ("unknown", "fresh") and event["fresh_passed"] is True
+                and event["projection_matches"] is True):
+            self._latest[event["check"], event["task_sha256"]] = event, invocation
+            self._exact[event["check"], event["task_sha256"], event["inputs_sha256"]] = event, invocation
+
+    def check(self, checker, task, inputs, fresh):
+        """Check the full current input once. Test the recorded projection separately."""
+        start = time.monotonic_ns()
+        base, tree = _revision.get() or (None, None)
+        if not all(isinstance(x, str) and validation._REVISION.fullmatch(x) for x in (base, tree)):
+            base = tree = None
+        name = checker.__name__
+        task_id = key = data = None
+        with suppress(ValueError, TypeError, RecursionError):
+            if task is not None:
+                task_id = validation._digest(validation._encode(task))
+            if inputs is not None:
+                data = validation._encode(inputs)
+                key = validation._digest(data)
+        prior = None
+        decision = "unknown"
+        if base and key and task_id:
+            with self._lock:
+                prior = self._exact.get((name, task_id, key)) or self._latest.get((name, task_id))
+            decision = "fresh" if self.control else "cold"
+            if prior:
+                decision = "reuse" if key == prior[0]["inputs_sha256"] else "invalidate"
+        checked = time.monotonic_ns()
+        result = None
+        try:
+            result = fresh()
+            return result[1]
+        finally:
+            # A failed measurement must not hide or replace a checker exception.
+            end = time.monotonic_ns()
+            passed = output = projection = matches = None
+            if result is not None:
+                with suppress(ValueError, TypeError, RecursionError):
+                    output = validation._digest(validation._encode(result))
+                    passed = result[0]
+                    if prior:
+                        matches = passed and prior[0]["result_sha256"] == output
+                if data is not None:
+                    with suppress(Exception):
+                        projection = checker(json.loads(data)) == result
+            event = dict(check=name, task_sha256=task_id, inputs_sha256=key, base=base, tree=tree,
+                         decision=decision, result_sha256=output, fresh_passed=passed, matches=matches,
+                         projection_matches=projection, fresh_ns=end-checked, lookup_ns=checked-start,
+                         cross_revision=prior and (base, tree) != (prior[0]["base"], prior[0]["tree"]),
+                         cross_invocation=prior and prior[1] != self.invocation,
+                         producer=prior and [prior[1], prior[0]["base"], prior[0]["tree"],
+                                             prior[0]["inputs_sha256"], prior[0]["result_sha256"]])
+            with self._lock:
+                self._remember(event, self.invocation)
+                event["comparison_ns"] = time.monotonic_ns() - end
+                self.events.append(event)
 
 
 def _native_axioms(axioms: list[str]) -> set[str]:
@@ -711,13 +871,23 @@ def _declaration_meaning(inputs):
 def _check_meaning(task, row, version, expected, reuse):
     """Use only a complete Lean record for an adopted target with a known fingerprint."""
     inputs = [task, version, expected, _semantic_record(row)]
-    if (reuse is not None and type(version) is int and version in (1, 2)
-            and isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected)
-            and row.get("name") == task["lean_decl"] and isinstance(row.get("module"), str) and row["module"]
-            and row.get("target_kind") in ("theorem", "def", "opaque", "inductive", "constructor", "recursor", "quot")
-            and isinstance(row.get("type"), list) and row["type"]
-            and isinstance(row.get("level_params"), list) and isinstance(row.get("meanings"), dict)
-            and isinstance(row.get("proof_dependencies"), list) and isinstance(row.get("axioms"), list)):
+    study = active_study() if reuse is not None else None
+    complete = (
+        reuse is not None and type(version) is int and version in (1, 2)
+        and isinstance(expected, str) and re.fullmatch("[0-9a-f]{64}", expected)
+        and (study is None or "lean_decl" in task)
+        and row.get("name") == task["lean_decl"] and isinstance(row.get("module"), str) and row["module"]
+        and row.get("target_kind") in ("theorem", "def", "opaque", "inductive", "constructor", "recursor", "quot")
+        and isinstance(row.get("type"), list) and row["type"]
+        and isinstance(row.get("level_params"), list) and isinstance(row.get("meanings"), dict)
+        and isinstance(row.get("proof_dependencies"), list) and isinstance(row.get("axioms"), list)
+    )
+    if study is not None:
+        output = [task.get("task_id"), task.get("lean_decl")]
+        complete = complete and all(isinstance(v, str) and v for v in (*output, task.get("lean_file")))
+        return study.check(_declaration_meaning, output, inputs if complete else None,
+                           lambda: _declaration_meaning([task, version, expected, _semantic_record(row)]))
+    if complete:
         return reuse.check(_declaration_meaning, inputs)
     return _declaration_meaning(inputs)[1]
 
